@@ -21,7 +21,7 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 | 通知 | libnotify 対応の通知デーモン |
 | VRChat | Steam 版 VRChat、GE-Proton 11 系 |
 | 映像ブリッジ | メンテナンス済みの Spout2PW |
-| GStreamer | 1.24 以降（パッケージ版は同梱または依存として導入） |
+| GStreamer | 1.24 以降（提供予定のパッケージ版は同梱または依存として導入する想定） |
 
 アプリは GStreamer の次の要素を使います。
 
@@ -39,15 +39,17 @@ CPU フォールバックの `x264enc` は必須です。ハードウェア enco
 
 ### パッケージから導入する場合
 
-deb パッケージが提供されている場合は、依存パッケージ（GStreamer、
-PipeWire、libnotify など）も apt が自動で導入します。
+Plan 3 で提供予定の deb は、依存パッケージ（GStreamer、PipeWire、libnotify
+など）を apt の依存として導入する想定です。現時点ではパッケージは未提供の
+ため、実際の依存解決は未検証です。
 
 ```bash
+# 提供開始後の想定コマンド
 sudo apt install ./vrc-stream-recorder_*_amd64.deb
 ```
 
-GStreamer を別途手動でインストールする必要はありません。Ubuntu 24.04 の
-GStreamer は 1.24 系です。
+提供予定の deb では、GStreamer を別途手動でインストールする必要はない想定
+です。Ubuntu 24.04 の GStreamer は 1.24 系です。
 
 ### ソースからビルドする場合
 
@@ -56,15 +58,29 @@ GStreamer は 1.24 系です。
 ```bash
 sudo apt update
 sudo apt install -y \
-  build-essential pkg-config \
+  build-essential pkg-config curl clang libclang-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  gstreamer1.0-pipewire \
   libpipewire-0.3-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
   libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
   libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   ffmpeg
+```
+
+`gstreamer1.0-pipewire` は `pipewiresrc` を提供します。`libpipewire-0.3-dev`
+だけでは GStreamer の PipeWire プラグインは入りません。`clang` /
+`libclang-dev` は `pipewire-sys` の bindgen に必要です。
+
+Ubuntu 24.04 のパッケージ版 Rust は edition 2024 / Rust 1.85 に足りないため、
+rustup でツールチェーンを導入します。
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustup component add rustfmt clippy
 ```
 
 `ffmpeg` / `ffprobe` はテストと録画ファイルの確認用です。通常の録画には
@@ -73,6 +89,7 @@ sudo apt install -y \
 ```bash
 git clone https://github.com/TommyZ-7/vrc-stream-recorder.git
 cd vrc-stream-recorder
+source "$HOME/.cargo/env"
 cargo build --release
 ./target/release/vrc-stream-recorder
 ```
@@ -90,20 +107,31 @@ sudo apt install gnome-shell-extension-appindicator
 
 ## 3. Arch Linux
 
-Arch のシステム GStreamer は 1.28 系です。パッケージが提供されている場合は
-依存関係として GStreamer と PipeWire が入ります。
+Arch のシステム GStreamer は 1.28 系です。提供予定のパッケージでは、
+依存関係として GStreamer と PipeWire が入る想定です（Plan 3、未検証）。
 
 ```bash
 sudo pacman -S --needed \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-  gst-plugins-ugly pipewire libnotify
+  gst-plugins-ugly gst-plugin-pipewire pipewire libnotify
 
 # 配布パッケージを使う場合
 sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst
 ```
 
-ソースからビルドする場合は `base-devel`、`rust`、`pkgconf` と、Ubuntu と
-同じ GStreamer / PipeWire / X11 / Wayland の開発パッケージを入れます。
+ソースからビルドする場合:
+
+```bash
+sudo pacman -S --needed \
+  base-devel rust pkgconf clang \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+  gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+  wireplumber libnotify libxkbcommon wayland libx11 libxcursor libxrandr \
+  libxi libxcb mesa libglvnd ffmpeg
+```
+
+`gst-plugin-pipewire` は `pipewiresrc` を提供します。VAAPI を使う場合は
+`gst-plugin-va` も追加してください（任意）。
 
 Arch では GStreamer 1.28 の `vulkanh264enc` が利用できる場合があります。
 ただし Vulkan Video はドライバと GPU の対応に依存し、自動選択された場合も
@@ -138,12 +166,20 @@ Spout2PW が Spout2 の映像を PipeWire の映像ノードに変換します�
 1. Steam に GE-Proton 11 系を導入します。ProtonUp-Qt などを使う場合、GE-Proton
    は `~/.steam/root/compatibilitytools.d/` 配下に配置されます。
 2. VRChat のプロパティ → 互換性で GE-Proton 11 系を選択します。
-3. Spout2PW の最新リリースを取得し、上流の Wiki
-   (<https://github.com/hoshinolina/spout2pw/wiki>) の手順に従って VRChat の
-   Proton プレフィックスへ導入します。Spout2PW は Wine / Proton の拡張であり、
-   単体のアプリではありません。
-4. Spout2PW が指定する起動方法（ラッパースクリプトや Steam 起動オプション）で
-   VRChat を起動します。
+3. メンテナンスされている Spout2PW フォーク
+   (<https://github.com/tasokait/spout2pw>) のリリースを取得し、README の
+   手順に従います。Spout2PW は Wine / Proton 用のラッパーであり、単体の
+   アプリではありません。
+4. Steam の VRChat 起動オプションに、Spout2PW 同梱のラッパーを設定します。
+
+   ```text
+   /path/to/spout2pw.sh %command%
+   ```
+
+   `%command%` は Steam が VRChat の起動コマンドに置き換えます。ラッパーが
+   Wine / Proton の環境を設定して VRChat を起動します。手動で Proton
+   プレフィックスへ DLL をコピーするのではなく、フォークの README が指定する
+   ラッパー方式を使ってください。
 5. VRChat のカメラを開き、Stream Camera を Spout 出力で有効にします。Spout
    の送信名は `VRCSender1` です。
 6. PipeWire にノードが見えることを確認します。
@@ -159,8 +195,8 @@ pw-dump | grep -i -E 'VRCSender1|Spout2PW'
 > 構成はサポートしません。Spout2PW + PipeWire の構成を使ってください。
 
 GE-Proton や Spout2PW の更新でノード名や起動方法が変わる場合があります。
-うまくいかないときは、まず上流の Spout2PW Wiki と GE-Proton のリリースノートを
-確認してください。
+うまくいかないときは、まず Spout2PW フォークの README と GE-Proton の
+リリースノートを確認してください。
 
 ## 6. VRChat のカメラ設定
 
@@ -215,14 +251,15 @@ root でアプリを起動しないでください。設定ファイルは
 
 ## 9. 配布形態ごとの注意
 
-| 形態 | 前提 |
+| 形態 | 提供予定の前提（Plan 3、未検証） |
 |---|---|
-| deb | Ubuntu 24.04 LTS 向け。システムの GStreamer 1.24 を使う。apt が依存を導入する。 |
-| AppImage | GStreamer 1.24 と必要プラグインを同梱。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
-| tar.gz | AppImage 相当の portable 構成。展開して実行ファイルを起動。 |
-| Arch pkg | システムの GStreamer 1.28 を使う。`pacman -U` で導入。 |
+| deb | Ubuntu 24.04 LTS 向け。システムの GStreamer 1.24 を使い、apt が依存を導入する想定。 |
+| AppImage | GStreamer 1.24 と必要プラグインを同梱する想定。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
+| tar.gz | AppImage 相当の portable 構成。展開して実行ファイルを起動する想定。 |
+| Arch pkg | システムの GStreamer 1.28 を使い、依存として導入する想定。`pacman -U` で導入。 |
 
-AppImage が起動しない場合は `libfuse2` を入れるか、抽出実行を使ってください。
+AppImage が起動しない場合は `libfuse2t64`（Ubuntu 24.04）を入れるか、抽出
+実行を使ってください。
 
 ```bash
 chmod +x VRCStreamRecorder-*.AppImage

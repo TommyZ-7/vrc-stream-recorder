@@ -30,15 +30,15 @@ Windows の実装・実機受け入れは Plan 2、配布パッケージと自�
 |---:|---|---|---|---|
 | 1 | Windows / Linux で録画開始、停止、ファイル確定ができる | ✅ | `crates/app/tests/end_to_end_linux.rs` が実 GStreamer + x264 + AAC で開始・6 秒録画・停止・MP4 確定を確認。`controller_start_stop` も確認 | Plan 2 |
 | 2 | 対応 GPU でハードウェアエンコードできる | ◐ | `crates/gstpipe/tests/encoder_selection.rs` の VAAPI probe が AMD/RADV で成功。`vah264enc` の実録画・ffprobe は未実施 | Plan 2 |
-| 3 | 非対応 GPU では CPU フォールバックで録画できる | ✅ | `end_to_end_linux` が明示 `x264enc` で録画。自動選択でも `x264enc` が候補に残ることを probe テストで確認 | Plan 2 |
-| 4 | 手動指定エンコーダが利用できない場合は開始失敗する | ✅ | `encoder_selection::manual_unavailable_encoder_fails_without_fallback`、`controller_start_stop` の開始失敗テスト | Plan 2 |
+| 3 | 非対応 GPU では CPU フォールバックで録画できる | ◐ | `end_to_end_linux` は `x264enc` を明示して録画する。`encoder_selection` は auto 選択で `x264enc` が候補に残ることを probe で確認するが、auto 選択から x264 録画までの実経路は未検証 | Plan 2 |
+| 4 | 手動指定エンコーダが利用できない場合は開始失敗する | ◐ | `encoder_selection::manual_unavailable_encoder_fails_without_fallback` は `resolve_encoder` API の probe テスト。コントローラの開始経路で手動 encoder 不在を検証するテストは未実施 | Plan 2 |
 | 5 | 30 / 60 fps の CFR 出力ができる | ✅（x264） | `end_to_end_linux` が 30/1、`video_pipeline` が 60/1 を ffprobe で確認。`videorate` で CFR 化 | Plan 2 |
 | 6 | 2160p60 を H.264 level 5.2 で録画できる | — 未検証 | 2160p60 の入力・録画試験なし。level 5.2 の VUI も未確認 | Plan 2 |
 | 7 | 出力解像度上限を超えた場合に GPU 縮小できる | ◐ | `end_to_end_linux` が 1920x1080 → 1280x720 の CPU 縮小を確認。VAAPI の GPU 縮小は未実施 | Plan 2 |
 | 8 | BT.709 SDR と選択した色レンジが映像と VUI に一致する | ◐ | `video_pipeline` が x264 / limited で `bt709` / `tv` を確認。full range とハードウェア encoder の VUI は未確認 | Plan 2 |
-| 9 | HDR 入力を BT.709 SDR へ変換できる | — 対象外（逸脱） | SDR のみ対応。HDR 検出は `crates/platform-linux/src/video.rs` の単体テストで確認し、開始失敗＋通知。トーンマッピングは実装しない | Plan 2 |
+| 9 | HDR 入力を BT.709 SDR へ変換できる | — 対象外（逸脱） | SDR のみ対応でトーンマッピングは実装しない。HDR caps の検出は `crates/platform-linux/src/video.rs` の単体テストのみ。実 HDR 入力に対する controller / トレイ通知は未検証であり、汎用の開始失敗経路は HDR の証明ではない | Plan 2 |
 | 10 | 音声 1 / 2 / 3 系列を録画できる | ✅ | `crates/gstpipe/tests/audio_pipeline.rs`（1 系列、AAC-LC 48 kHz stereo）と `audio_tracks.rs`（2 / 3 系列）が実 mux + ffprobe で確認 | Plan 2 |
-| 11 | 有効な音声ソースが利用できない場合は開始失敗する | ✅ | `controller_start_stop` の音声 unavailable 系テスト、`controller_osc` の開始失敗テスト | Plan 2 |
+| 11 | 有効な音声ソースが利用できない場合は開始失敗する | ✅ | `controller_start_stop::start_with_unavailable_audio_fails_before_the_engine_starts` が VRChat / mic の `FakeAudioInput::set_available(false)` で `State::Error`、`Notify`、`OscRecord(false)`、engine start 0、MP4 なしを確認 | Plan 2 |
 | 12 | 入力消失から 5 秒で自動停止し、MP4 を確定する | ◐ | `controller_start_stop::input_loss_after_five_seconds_stops_and_writes_osc_false` が FakeClock / FakeVideoInput で確認。実映像断の試験はなし | Plan 2 |
 | 13 | 空き容量閾値で自動停止し、トレイ通知する | ◐ | `controller_start_stop::disk_below_threshold_stops_and_notifies` が FakeDisk で確認。実ファイルシステムを埋める試験はなし | Plan 2 |
 | 14 | 異常終了後、最後まで完了したフラグメントまで再生できる | ○ 実装済み・未検証 | `mp4mux` の fragmented MP4（5 秒）として実装。プロセス強制終了・クラッシュ注入試験は未実施 | Plan 2 |
@@ -104,6 +104,8 @@ fMP4、開始・停止・確定、解像度分割、OSC のアプリ内動作）
 - HDR → SDR 変換（逸脱）
 - 2160p60 / level 5.2
 - ハードウェア encode の実録画
+- auto 選択から `x264enc` 録画へのフォールバック実経路
+- コントローラ開始経路での手動 encoder 不在
 - 実 VRChat / Spout2PW / 実デスクトップでの確認
 - Windows 実装・実機受け入れ
 - 配布パッケージと自動更新

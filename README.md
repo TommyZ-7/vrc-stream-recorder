@@ -31,10 +31,11 @@ Ubuntu 24.04 LTS:
 
 ```bash
 sudo apt install -y \
-  build-essential pkg-config \
+  build-essential pkg-config curl clang libclang-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  gstreamer1.0-pipewire \
   libpipewire-0.3-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
   libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
@@ -42,24 +43,38 @@ sudo apt install -y \
   ffmpeg
 ```
 
+Ubuntu 24.04 のパッケージ版 Rust は edition 2024 / Rust 1.85 に足りないため、
+rustup でツールチェーンを導入します。
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustup component add rustfmt clippy
+```
+
 Arch Linux:
 
 ```bash
 sudo pacman -S --needed \
-  base-devel rust pkgconf \
+  base-devel rust pkgconf clang \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-  gst-plugins-ugly pipewire libnotify
+  gst-plugins-ugly gst-plugin-pipewire pipewire libnotify \
+  libxkbcommon wayland libx11 libxcursor libxrandr libxi libxcb \
+  mesa libglvnd ffmpeg
 ```
 
-パッケージ版（deb / AppImage / Arch pkg）が提供された場合は、GStreamer を
-別途手動でインストールする必要はありません。詳細は
-[Linux セットアップ](docs/setup/linux.md) を参照してください。
+VAAPI を使う場合は `gst-plugin-va` も追加してください（任意）。
+
+Plan 3 で提供予定のパッケージ版（deb / AppImage / Arch pkg）では、GStreamer を
+別途手動でインストールする必要はない想定です。現時点ではパッケージは未提供
+です。詳細は [Linux セットアップ](docs/setup/linux.md) を参照してください。
 
 ### 2. ビルドと起動
 
 ```bash
 git clone https://github.com/TommyZ-7/vrc-stream-recorder.git
 cd vrc-stream-recorder
+source "$HOME/.cargo/env"
 cargo build --release
 ./target/release/vrc-stream-recorder
 ```

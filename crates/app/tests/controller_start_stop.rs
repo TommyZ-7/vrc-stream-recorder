@@ -108,6 +108,8 @@ impl RecordingEngine for FakeEngine {
 struct TestHarness {
     controller: Controller,
     video: FakeVideoInput,
+    vrchat_audio: FakeAudioInput,
+    mic_audio: FakeAudioInput,
     engine: FakeEngine,
     disk: FakeDisk,
     clock: FakeClock,
@@ -147,8 +149,8 @@ impl TestHarness {
             config,
             paths: Box::new(paths),
             video: Box::new(video.clone()),
-            vrchat_audio: Box::new(vrchat_audio),
-            mic_audio: Box::new(mic_audio),
+            vrchat_audio: Box::new(vrchat_audio.clone()),
+            mic_audio: Box::new(mic_audio.clone()),
             engine: Box::new(engine.clone()),
             notifier: Box::new(notifier),
             osc: Box::new(osc),
@@ -159,6 +161,8 @@ impl TestHarness {
         Self {
             controller: Controller::new(deps),
             video,
+            vrchat_audio,
+            mic_audio,
             engine,
             disk,
             clock,
@@ -199,6 +203,45 @@ fn start_with_missing_video_fails_cleanly() {
     assert!(matches!(h.controller.snapshot().state, State::Error(_)));
     assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
     assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert!(!h.output_dir_has_mp4());
+}
+
+#[test]
+fn start_with_unavailable_audio_fails_before_the_engine_starts() {
+    let mut h = TestHarness::new();
+    h.vrchat_audio.set_available(false);
+
+    let effects = h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+
+    let snapshot = h.controller.snapshot();
+    let State::Error(error) = &snapshot.state else {
+        panic!("expected an audio start error, got {:?}", snapshot.state);
+    };
+    assert_eq!(error.kind, ErrorKind::Start);
+    assert_eq!(error.message_key, "error.audio_unavailable");
+    assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
+    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(h.engine.start_calls(), 0);
+    assert!(!h.output_dir_has_mp4());
+
+    // The microphone path is checked independently: recovery from the error
+    // state must still fail before the engine when only the mic is missing.
+    h.vrchat_audio.set_available(true);
+    h.mic_audio.set_available(false);
+    let effects = h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    let snapshot = h.controller.snapshot();
+    let State::Error(error) = &snapshot.state else {
+        panic!("expected a mic start error, got {:?}", snapshot.state);
+    };
+    assert_eq!(error.kind, ErrorKind::Start);
+    assert_eq!(error.message_key, "error.audio_unavailable");
+    assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
+    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(h.engine.start_calls(), 0);
     assert!(!h.output_dir_has_mp4());
 }
 
