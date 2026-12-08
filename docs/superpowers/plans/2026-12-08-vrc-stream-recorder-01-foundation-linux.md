@@ -2570,7 +2570,7 @@ Expected: FAIL.
 
 - `SettingsModel` holds draft config, last saved config, errors, recording flag, snapshot fields.
 - UI labels are localized through `I18n`: add a `settings.*` block to both locale files for tabs, buttons, field labels, auto/manual choices, diagnostics, and language choices. Do not hardcode Japanese; use `i18n.t`/`tf` for every visible label.
-- `crates/ui` dependencies: `eframe = "0.32"`, `vrc-core` (for `Config`, `AppSnapshot`, `ResolvedPath`, and `I18n`), `crossbeam-channel`, and `chrono` if needed. Do **not** depend on `vrc-app`; Task 24 adds `vrc-app -> vrc-ui`, so the reverse would be a cycle. Import `AppSnapshot` from `vrc_core::state`. Use `eframe::egui`; do not add a separate `egui` dependency.
+- `crates/ui` dependencies: `eframe = "0.32"`, `vrc-core` (for `Config`, `AppSnapshot`, `ResolvedPath`, and `I18n`), `crossbeam-channel`, `sys-locale`, and `chrono` if needed. Do **not** depend on `vrc-app`; Task 24 adds `vrc-app -> vrc-ui`, so the reverse would be a cycle. Import `AppSnapshot` from `vrc_core::state`. Use `eframe::egui`; do not add a separate `egui` dependency. Resolve `Auto` language with `Language::resolve(..., sys_locale::get_locale().as_deref())`.
 - `SettingsApp::new` installs the included Noto Sans JP font in both proportional and monospace families, as shown in `task-23-notes.md`.
 - `SettingsApp` stores the egui context in `UiDeps.context` and checks `UiDeps.focus_requested`, calling `ViewportCommand::Focus` when set.
 - `validate` calls `draft.validate()` and stores errors.
