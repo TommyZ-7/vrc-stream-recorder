@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod bitrate;
 pub mod config;
 pub mod filename;
 pub mod i18n;
