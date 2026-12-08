@@ -1897,14 +1897,16 @@ git commit -m "feat: add controller preflight and start/stop flow"
 
 **Files:**
 - Modify: `crates/app/src/controller.rs`
-- Modify: `crates/core/src/state.rs` (if needed)
-- Test: `crates/app/tests/controller_auto_stop.rs`
+- Modify: `crates/test-support/src/fake.rs`
+- Test: `crates/app/tests/controller_start_stop.rs` (reuse the existing harness)
 
 **Interfaces:**
-- Produces: `Controller::tick(&mut self) -> Vec<SideEffect>` (or `handle(Command::Tick)`).
-- Uses `Clock::now()` and `video.last_new_frame() -> Option<Instant>`.
-- Uses `disk.available()` every 2 seconds (track `last_disk_check: Instant`).
-- `InputLost` and `DiskLow` auto-stop reasons.
+- `Controller::handle(Command::Tick)` gains the input-loss and disk watchdogs; no new public command.
+- Uses `Clock::now() -> Instant` and `video.last_new_frame() -> Option<Instant>`.
+- Controller fields: `last_frame_at: Option<Instant>`, `last_disk_check: Option<Instant>`; `clock` is now read instead of stored as `_clock`.
+- Uses `disk.available(&session.plan.output_dir)` every 2 seconds.
+- `StopReason::InputLost` / `StopReason::DiskLow`; notifications `Notification::InputLost` / `Notification::DiskLow { available_gb }`.
+- Test-support additions: `FakeVideoInput::set_last_frame(Instant)`, `FakeClock::now()` + `FakeClock::advance(Duration)` (shared, mutable), `FakeDisk::set_gb(f64)` already exists.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1917,12 +1919,15 @@ fn input_loss_after_five_seconds_stops_and_writes_osc_false() {
     h.clock.advance(Duration::from_millis(4_900));
     h.controller.handle(Command::Tick);
     assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+
     h.clock.advance(Duration::from_millis(200));
     let effects = h.controller.handle(Command::Tick);
     assert!(matches!(h.controller.snapshot().state, State::Idle));
-    assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(Notification::InputLost))));
+    assert!(effects.contains(&SideEffect::Notify(Notification::InputLost)));
     assert!(effects.contains(&SideEffect::OscRecord(false)));
     assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::InputLost));
+    assert!(!effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))));
 }
 
 #[test]
@@ -1932,6 +1937,7 @@ fn input_recovery_within_five_seconds_does_not_stop() {
     h.video.set_last_frame(h.clock.now());
     h.clock.advance(Duration::from_millis(4_000));
     h.controller.handle(Command::Tick);
+
     h.video.set_last_frame(h.clock.now());
     h.clock.advance(Duration::from_millis(4_000));
     h.controller.handle(Command::Tick);
@@ -1942,42 +1948,43 @@ fn input_recovery_within_five_seconds_does_not_stop() {
 fn disk_below_threshold_stops_and_notifies() {
     let mut h = TestHarness::new();
     h.controller.handle(Command::Start { origin: StartOrigin::Tray });
-    h.disk.set_available_gb(1);
+    h.disk.set_gb(0.5);
     h.clock.advance(Duration::from_secs(2));
     let effects = h.controller.handle(Command::Tick);
     assert!(matches!(h.controller.snapshot().state, State::Idle));
-    assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(Notification::DiskLow { .. }))));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, SideEffect::Notify(Notification::DiskLow { .. }))));
     assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::DiskLow));
 }
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p vrc-app --test controller_auto_stop -- --test-threads=1`
+Run: `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-- On start, store `last_frame_check`? The video source's `last_new_frame` is the authoritative time. If `None`, use `started_at`; if the source hasn't produced a frame since start, the start timeout would have failed. Set `last_frame_at = clock.now()` at recording start.
-- `tick` every 250ms (the app shell calls it); `if now.duration_since(last_frame_at) >= 5s` -> auto-stop. The controller reads `video.last_new_frame()`; if Some and newer, update. Use `Instant` comparison; FakeClock uses `Instant`? `std::time::Instant` cannot be advanced. Define `Clock::now() -> std::time::Duration` (monotonic since start) or a custom `Millis` newtype. Simpler: `trait Clock { fn now_millis(&self) -> u64; }` with `SystemClock` using `Instant` baseline, `FakeClock` with AtomicU64. Then state stores `u64` timestamps. Video `last_new_frame` returns `u64` from the same clock? The GStreamer pipeline uses its own clock; mapping to `Clock` is tricky. Instead, the controller tracks "last tick time when a new frame was observed":
-  - `last_frame_seen: u64` (clock ms) and `last_frame_count: u64`.
-  - `VideoInput::frame_counter() -> Option<u64>` or `last_new_frame() -> Option<Instant>`; use `Instant` and `Clock::now() -> Instant`. FakeClock can return `base + offset` where base is a real Instant captured at construction; advance adds a Duration; `Instant + Duration` works. So `Clock::now() -> Instant` is fine. `FakeClock { base: Instant, offset: Duration }`; `now = base + offset`; `advance` adds. Good.
-  - `VideoInput::last_new_frame() -> Option<Instant>`; the platform implementation maps the GStreamer source's last-new-frame to `Instant`. For `spout2src`, use a shared `Mutex<Option<Instant>>` updated when a new frame arrives; for pipewiresrc, a pad probe updates it. `PipeWireVideoInput` can expose an `Arc<Mutex<Option<Instant>>>` set by the source element's probe? The source element is created in `build_src`; the probe can be attached there. For the test source, set it when a buffer flows. For controller tests, a fake video input lets us set it. The integration path can use `SystemClock`.
-- Disk check: on start, store `last_disk_check = now`; on tick, if `now - last_disk_check >= 2s`, check available; if `< threshold GB`, auto-stop.
-- Engine events: Task 17 now auto-stops on `EngineEvent::Error` with `StopReason::PipelineError`, notifies, writes OSC false, and guards `Tick` to `State::Recording`. Keep that behavior. On unexpected `Eos`, also auto-stop; do not auto-resume.
-- Auto-stop function: call `engine.stop(reason)`; state Idle; effects Notify(reason), OscRecord(false), no chatbox; set `last_error`? Auto-stop is not Error; tray shows Idle with a notification. Requirement state "エラー表示" for errors; input loss/disk are auto stops. Keep Idle + notification.
-- If stop fails, set Error and notify finalize error + auto-stop notification? Choose: notify finalize error.
-- Tick must not run when not Recording.
+- Add `last_frame_at: Option<Instant>` and `last_disk_check: Option<Instant>` to `Controller`; initialize both to `None` and rename `_clock` to `clock`.
+- On a successful start (after `engine.start`), set both to `Some(self.clock.now())` and clear them on any stop/failed start.
+- `tick` already returns early unless `State::Recording` and already auto-stops on `EngineEvent::Error`. Keep that order.
+- On each tick, read `now = clock.now()`. If `video.last_new_frame()` is `Some(frame)` and newer than `last_frame_at`, update it. If `now.checked_duration_since(last_frame_at).unwrap_or_default() >= Duration::from_secs(5)`, auto-stop with `StopReason::InputLost` and `Notification::InputLost`.
+- Every 2 seconds (`now - last_disk_check >= Duration::from_secs(2)`), call `disk.available(&session.plan.output_dir)`; update `last_disk_check`. If available bytes `< threshold_gb * GiB`, auto-stop with `StopReason::DiskLow` and `Notification::DiskLow { available_gb }`. If the probe itself fails, notify `Notification::Other` with the diagnostic and keep recording instead of guessing the free space.
+- Auto-stop helper: prepend the auto-stop `Notify` to `self.stop(StopOrigin::Auto(reason))`; the normal stop path supplies `OscRecord(false)`, `SnapshotChanged`, no chatbox for `Auto`, and converts a stop failure into the normal finalize `Error`. Do not set `last_error` for a successful auto-stop.
+- Extend `FakeVideoInput` with a shared `last_frame: Arc<Mutex<Option<Instant>>>` and `set_last_frame(Instant)`. Change `FakeClock` to `Arc<Mutex<Instant>>` with inherent `now()` and `advance(Duration)`. Store a `FakeClock` handle in `TestHarness` and pass a clone into `ControllerDeps`.
+- Keep the tests in `crates/app/tests/controller_start_stop.rs`; avoid duplicating the private harness into a second integration test file.
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p vrc-app --test controller_auto_stop -- --test-threads=1`
-Expected: PASS (3 tests).
+Run: `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`
+Expected: PASS (14 tests).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/app/src/controller.rs crates/app/tests/controller_auto_stop.rs
+git add crates/app/src/controller.rs crates/app/tests/controller_start_stop.rs crates/test-support/src/fake.rs
 git commit -m "feat: auto-stop on input loss and low disk space"
 ```
 
