@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gst::prelude::*;
 use gstreamer as gst;
 use vrc_core::error::StartError;
 use vrc_platform::audio::{
@@ -23,14 +24,29 @@ use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Video input controlled by the test.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct FakeVideoInput {
     missing: Arc<AtomicBool>,
     last_frame: Arc<Mutex<Option<Instant>>>,
+    resolution: Arc<Mutex<(u32, u32)>>,
+    frame_count: Arc<Mutex<Option<Arc<AtomicU64>>>>,
+    caps_filter: Arc<Mutex<Option<gst::Element>>>,
+}
+
+impl Default for FakeVideoInput {
+    fn default() -> Self {
+        Self {
+            missing: Arc::new(AtomicBool::new(false)),
+            last_frame: Arc::new(Mutex::new(None)),
+            resolution: Arc::new(Mutex::new((1920, 1080))),
+            frame_count: Arc::new(Mutex::new(None)),
+            caps_filter: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl FakeVideoInput {
-    /// Create an available 1280x720 I420 source.
+    /// Create an available 1920x1080 I420 source.
     pub fn new() -> Self {
         Self::default()
     }
@@ -44,6 +60,27 @@ impl FakeVideoInput {
     pub fn set_last_frame(&self, at: Instant) {
         *self.last_frame.lock().unwrap() = Some(at);
     }
+
+    /// Change the resolution reported by [`VideoInput::probe`] and the caps of
+    /// the most recently built source, so a running pipeline renegotiates.
+    pub fn change_resolution(&self, width: u32, height: u32) {
+        *self.resolution.lock().unwrap() = (width, height);
+        if let Some(filter) = self.caps_filter.lock().unwrap().clone() {
+            filter.set_property("caps", source_caps(width, height));
+        }
+    }
+
+    /// Frames delivered by the most recently built source.
+    ///
+    /// [`VideoInput::build_src`] replaces the counter, so after a restart this
+    /// only counts frames from the new source.
+    pub fn frame_count(&self) -> u64 {
+        self.frame_count
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::SeqCst))
+    }
 }
 
 impl VideoInput for FakeVideoInput {
@@ -54,9 +91,10 @@ impl VideoInput for FakeVideoInput {
             ));
         }
 
+        let (width, height) = *self.resolution.lock().unwrap();
         Ok(VideoInputInfo {
-            width: 1280,
-            height: 720,
+            width,
+            height,
             format: "I420".into(),
             node_id: None,
             zero_copy: false,
@@ -64,17 +102,61 @@ impl VideoInput for FakeVideoInput {
     }
 
     fn build_src(&self, _info: &VideoInputInfo) -> Result<gst::Element, StartError> {
-        gst::ElementFactory::make("videotestsrc")
+        let (width, height) = *self.resolution.lock().unwrap();
+
+        let bin = gst::Bin::new();
+        let src = gst::ElementFactory::make("videotestsrc")
             .property("is-live", true)
             .build()
-            .map_err(|err| {
-                StartError::VideoUnavailable(format!("failed to create videotestsrc: {err}"))
-            })
+            .map_err(fake_source_error)?;
+        let caps_filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", source_caps(width, height))
+            .build()
+            .map_err(fake_source_error)?;
+        bin.add_many([&src, &caps_filter])
+            .map_err(fake_source_error)?;
+        gst::Element::link_many([&src, &caps_filter]).map_err(fake_source_error)?;
+
+        let target = caps_filter.static_pad("src").ok_or_else(|| {
+            StartError::VideoUnavailable("fake video capsfilter has no `src` pad".into())
+        })?;
+        let ghost = gst::GhostPad::builder_with_target(&target)
+            .map_err(fake_source_error)?
+            .name("src")
+            .build();
+        bin.add_pad(&ghost).map_err(fake_source_error)?;
+
+        let counter = Arc::new(AtomicU64::new(0));
+        *self.frame_count.lock().unwrap() = Some(Arc::clone(&counter));
+        let last_frame = Arc::clone(&self.last_frame);
+        ghost.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            *last_frame.lock().unwrap() = Some(Instant::now());
+            counter.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        });
+
+        *self.caps_filter.lock().unwrap() = Some(caps_filter);
+
+        Ok(bin.upcast())
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
         *self.last_frame.lock().unwrap()
     }
+}
+
+/// Caps of the fake live test source.
+fn source_caps(width: u32, height: u32) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("format", "I420")
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("framerate", gst::Fraction::new(30, 1))
+        .build()
+}
+
+fn fake_source_error(detail: impl std::fmt::Display) -> StartError {
+    StartError::VideoUnavailable(format!("failed to build the fake video source: {detail}"))
 }
 
 /// Audio input controlled by the test.

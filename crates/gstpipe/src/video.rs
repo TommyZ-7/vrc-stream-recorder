@@ -7,6 +7,7 @@
 //! [`gst::Bin`] that exposes a ghost `src` pad. The caller links that pad to
 //! the muxer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -19,12 +20,17 @@ use vrc_core::plan::RecordingPlan;
 
 use crate::encoder::apply_encoder_properties;
 
-/// Built video branch and its most recent source-buffer timestamp.
+/// Built video branch and the state of its source stream.
 pub struct VideoChain {
     /// Bin owning the source, conversion chain, encoder, and parser.
     pub bin: gst::Bin,
-    /// Updated by a non-blocking probe on every source buffer.
+    /// Updated by a non-blocking probe on every accepted source buffer.
     pub last_frame: Arc<Mutex<Option<Instant>>>,
+    /// Latest resolution seen on the source pad.
+    pub resolution: Arc<Mutex<Option<(u32, u32)>>>,
+    /// Set when the source resolution changed; every later buffer is dropped
+    /// until the pipeline is restarted at the new size.
+    pub blocked: Arc<AtomicBool>,
 }
 
 /// Conversion strategy inserted between the source and the encoder.
@@ -68,7 +74,9 @@ pub fn build_video_chain(
 
     let conversion = conversion_for(encoder, platform);
     let last_frame = Arc::new(Mutex::new(None));
-    attach_frame_probe(&src, &last_frame)?;
+    let resolution = Arc::new(Mutex::new(None));
+    let blocked = Arc::new(AtomicBool::new(false));
+    attach_frame_probe(&src, &last_frame, &resolution, &blocked)?;
 
     let mut elements = Vec::new();
     elements.push(src);
@@ -135,7 +143,12 @@ pub fn build_video_chain(
     bin.add_pad(&ghost)
         .map_err(|err| pipeline_error(format!("failed to export the video chain: {err}")))?;
 
-    Ok(VideoChain { bin, last_frame })
+    Ok(VideoChain {
+        bin,
+        last_frame,
+        resolution,
+        blocked,
+    })
 }
 
 /// Choose the converter chain for `encoder` on `platform`.
@@ -201,23 +214,75 @@ fn make_element(factory: &str) -> Result<gst::Element, StartError> {
         .map_err(|err| pipeline_error(format!("failed to create `{factory}`: {err}")))
 }
 
-/// Attach a non-blocking probe that records when a source buffer arrives.
+/// Attach a non-blocking probe that records when an accepted source buffer
+/// arrives and blocks the branch once the source resolution changes.
 fn attach_frame_probe(
     src: &gst::Element,
     last_frame: &Arc<Mutex<Option<Instant>>>,
+    resolution: &Arc<Mutex<Option<(u32, u32)>>>,
+    blocked: &Arc<AtomicBool>,
 ) -> Result<(), StartError> {
     let pad = src
         .static_pad("src")
         .ok_or_else(|| pipeline_error("video source has no static `src` pad"))?;
 
     let last_frame = Arc::clone(last_frame);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+    let resolution = Arc::clone(resolution);
+    let blocked = Arc::clone(blocked);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _info| {
+        if let Some((width, height)) = pad.current_caps().as_ref().and_then(source_resolution) {
+            if drop_for_resolution(&resolution, &blocked, width, height) {
+                return gst::PadProbeReturn::Drop;
+            }
+        }
+
         store_frame_time(&last_frame);
         gst::PadProbeReturn::Ok
     })
     .ok_or_else(|| pipeline_error("failed to attach a frame probe to the video source"))?;
 
     Ok(())
+}
+
+/// Width and height carried by `caps`, when it describes fixed raw video.
+fn source_resolution(caps: &gst::Caps) -> Option<(u32, u32)> {
+    let structure = caps.structure(0)?;
+    let width = structure.get::<i32>("width").ok()?;
+    let height = structure.get::<i32>("height").ok()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((width as u32, height as u32))
+}
+
+/// Track the source resolution and report whether `observed` must be dropped.
+///
+/// The first resolution seeds the chain. A changed resolution is stored before
+/// the buffer is dropped, so a second change while blocked replaces the value
+/// with the newest resolution instead of reporting the intermediate one.
+fn drop_for_resolution(
+    resolution: &Mutex<Option<(u32, u32)>>,
+    blocked: &AtomicBool,
+    width: u32,
+    height: u32,
+) -> bool {
+    let observed = (width, height);
+    let mut current = match resolution.lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    match *current {
+        None => *current = Some(observed),
+        Some(previous) if previous != observed => {
+            *current = Some(observed);
+            blocked.store(true, Ordering::SeqCst);
+            return true;
+        }
+        Some(_) => {}
+    }
+
+    blocked.load(Ordering::SeqCst)
 }
 
 fn store_frame_time(last_frame: &Mutex<Option<Instant>>) {

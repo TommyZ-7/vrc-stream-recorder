@@ -20,12 +20,12 @@ use vrc_core::state::{
     StopReason,
 };
 use vrc_gstpipe::audio::build_audio_tracks;
-use vrc_gstpipe::encoder::resolve_encoders;
+use vrc_gstpipe::encoder::{ResolvedEncoder, resolve_encoders};
 use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
 };
-use vrc_platform::{AppPaths, PlatformError, VideoInput};
+use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 
 use crate::commands::{Command, StopOrigin};
 
@@ -96,6 +96,8 @@ pub struct Controller {
     state: State,
     last_error: Option<ErrorState>,
     resolved: Option<ResolvedPath>,
+    video_info: Option<VideoInputInfo>,
+    encoders: Vec<ResolvedEncoder>,
     last_frame_at: Option<Instant>,
     last_disk_check: Option<Instant>,
 }
@@ -117,6 +119,8 @@ impl Controller {
             state: State::Idle,
             last_error: None,
             resolved: None,
+            video_info: None,
+            encoders: Vec::new(),
             last_frame_at: None,
             last_disk_check: None,
         }
@@ -248,6 +252,8 @@ impl Controller {
         let audio = build_audio_tracks(vrchat_spec, mic_spec, self.config.audio.track_layout)?;
 
         self.state = State::Starting(StartStep::OpenFile);
+        self.video_info = Some(info);
+        self.encoders = encoders.clone();
         let request = StartRequest {
             plan,
             video,
@@ -267,6 +273,8 @@ impl Controller {
         };
         self.last_error = Some(error.clone());
         self.state = State::Error(error);
+        self.video_info = None;
+        self.encoders.clear();
         self.last_frame_at = None;
         self.last_disk_check = None;
 
@@ -280,6 +288,8 @@ impl Controller {
     fn stop(&mut self, origin: StopOrigin) -> Vec<SideEffect> {
         self.last_frame_at = None;
         self.last_disk_check = None;
+        self.video_info = None;
+        self.encoders.clear();
 
         if !self.state.is_recording() {
             return match &self.state {
@@ -345,10 +355,16 @@ impl Controller {
         }
 
         for event in self.engine.poll_events() {
-            if let EngineEvent::Error(detail) = event {
-                let mut effects = vec![SideEffect::Notify(Notification::Other(detail))];
-                effects.extend(self.stop(StopOrigin::Auto(StopReason::PipelineError)));
-                return effects;
+            match event {
+                EngineEvent::Error(detail) => {
+                    let mut effects = vec![SideEffect::Notify(Notification::Other(detail))];
+                    effects.extend(self.stop(StopOrigin::Auto(StopReason::PipelineError)));
+                    return effects;
+                }
+                EngineEvent::ResolutionChanged { width, height } => {
+                    return self.split_resolution(width, height);
+                }
+                _ => {}
             }
         }
 
@@ -377,6 +393,87 @@ impl Controller {
         }
 
         Vec::new()
+    }
+
+    /// Continue recording into a new file after the source resolution changed.
+    fn split_resolution(&mut self, width: u32, height: u32) -> Vec<SideEffect> {
+        let State::Recording(session) = &self.state else {
+            return Vec::new();
+        };
+        let plan = session.plan.clone();
+        let Some(mut video_info) = self.video_info.clone() else {
+            return self.split_preparation_failed(StartError::Other(
+                "the video input info is unavailable".into(),
+            ));
+        };
+        let encoders = self.encoders.clone();
+
+        video_info.width = width;
+        video_info.height = height;
+        let audio_plan = plan.audio.clone();
+        let mut new_plan = plan.with_source_size(width, height);
+        new_plan.started_at = chrono::Local::now();
+
+        let prepared = (|| {
+            let video = self.video.build_src(&video_info)?;
+            let vrchat_cfg = audio_source_config(
+                audio_plan.vrchat_enabled,
+                audio_plan.vrchat_source.clone(),
+                audio_plan.vrchat_volume_db,
+            );
+            let mic_cfg = audio_source_config(
+                audio_plan.mic_enabled,
+                audio_plan.mic_source.clone(),
+                audio_plan.mic_volume_db,
+            );
+            let vrchat = if vrchat_cfg.enabled {
+                Some(self.vrchat_audio.build_src(&vrchat_cfg)?)
+            } else {
+                None
+            };
+            let mic = if mic_cfg.enabled {
+                Some(self.mic_audio.build_src(&mic_cfg)?)
+            } else {
+                None
+            };
+            let audio = build_audio_tracks(vrchat, mic, audio_plan.track_layout)?;
+            Ok::<_, StartError>((video, audio))
+        })();
+
+        let (video, audio) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => return self.split_preparation_failed(err),
+        };
+
+        let request = StartRequest {
+            plan: new_plan,
+            video,
+            audio,
+            encoders: encoders.clone(),
+            platform: host_platform(),
+        };
+
+        match self.engine.split(request) {
+            Ok(session) => {
+                self.last_error = None;
+                self.resolved = Some(session.resolved.clone());
+                self.state = State::Recording(session);
+                self.video_info = Some(video_info);
+                self.encoders = encoders;
+                let now = self.clock.now();
+                self.last_frame_at = Some(now);
+                self.last_disk_check = Some(now);
+                vec![SideEffect::SnapshotChanged]
+            }
+            Err(err) => self.fail_start(err),
+        }
+    }
+
+    /// Discard the old recording after a failed split preparation, then report
+    /// the start error through the normal path.
+    fn split_preparation_failed(&mut self, err: StartError) -> Vec<SideEffect> {
+        let _ = self.stop(StopOrigin::Auto(StopReason::ResolutionSplit));
+        self.fail_start(err)
     }
 
     /// Stop an active recording automatically and notify the user.
@@ -448,19 +545,19 @@ impl Controller {
     }
 
     fn vrchat_config(&self) -> AudioSourceConfig {
-        AudioSourceConfig {
-            enabled: self.config.audio.vrchat_enabled,
-            source: self.config.audio.vrchat_source.clone(),
-            volume_db: self.config.audio.vrchat_volume_db,
-        }
+        audio_source_config(
+            self.config.audio.vrchat_enabled,
+            self.config.audio.vrchat_source.clone(),
+            self.config.audio.vrchat_volume_db,
+        )
     }
 
     fn mic_config(&self) -> AudioSourceConfig {
-        AudioSourceConfig {
-            enabled: self.config.audio.mic_enabled,
-            source: self.config.audio.mic_source.clone(),
-            volume_db: self.config.audio.mic_volume_db,
-        }
+        audio_source_config(
+            self.config.audio.mic_enabled,
+            self.config.audio.mic_source.clone(),
+            self.config.audio.mic_volume_db,
+        )
     }
 
     fn localized(&self, key: &str) -> String {
@@ -476,6 +573,15 @@ impl Controller {
     /// Localized diagnostic for a failed free-space probe.
     fn disk_check_failed(&self, err: &PlatformError) -> String {
         self.localized_tf("notify.disk_check_failed", &[("detail", &err.to_string())])
+    }
+}
+
+/// Audio capture settings for one source.
+fn audio_source_config(enabled: bool, source: String, volume_db: f32) -> AudioSourceConfig {
+    AudioSourceConfig {
+        enabled,
+        source,
+        volume_db,
     }
 }
 

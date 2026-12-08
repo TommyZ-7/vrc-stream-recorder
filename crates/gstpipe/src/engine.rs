@@ -13,6 +13,7 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -38,6 +39,9 @@ const EOS_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(10);
 
 /// MP4 fragment duration written by `mp4mux`, in milliseconds.
 const FRAGMENT_DURATION_MS: u32 = 5000;
+
+/// Shared source resolution slot, `None` until the first buffer is observed.
+type ResolutionSlot = Arc<Mutex<Option<(u32, u32)>>>;
 
 /// Everything needed to attempt one recording start.
 pub struct StartRequest {
@@ -110,6 +114,10 @@ struct ActivePipeline {
     bus: gst::Bus,
     output_path: PathBuf,
     session: RecordingSession,
+    /// Resolution most recently observed on the video source pad.
+    resolution: ResolutionSlot,
+    /// Resolution last reported to the controller.
+    last_resolution: Option<(u32, u32)>,
     /// Audio producer handles kept alive until the recording is finalized.
     _handles: Vec<Box<dyn Any + Send>>,
 }
@@ -140,8 +148,8 @@ impl RecordingEngine for GstEngine {
         let mut started = None;
         for encoder in &req.encoders {
             match build_candidate(&req, encoder, &output_path) {
-                Ok((pipeline, bus)) => {
-                    started = Some((pipeline, bus, encoder));
+                Ok((pipeline, bus, resolution)) => {
+                    started = Some((pipeline, bus, resolution, encoder));
                     break;
                 }
                 Err(error) => {
@@ -151,7 +159,7 @@ impl RecordingEngine for GstEngine {
             }
         }
 
-        let Some((pipeline, bus, encoder)) = started else {
+        let Some((pipeline, bus, resolution, encoder)) = started else {
             return Err(last_error
                 .unwrap_or_else(|| StartError::EncoderUnavailable("no encoder candidate".into())));
         };
@@ -171,6 +179,8 @@ impl RecordingEngine for GstEngine {
             bus,
             output_path,
             session: session.clone(),
+            resolution,
+            last_resolution: None,
             _handles: handles,
         });
 
@@ -221,13 +231,25 @@ impl RecordingEngine for GstEngine {
     }
 
     fn split(&mut self, req: StartRequest) -> Result<RecordingSession, StartError> {
+        let previous = self
+            .active
+            .as_ref()
+            .map_or(0, |active| active.session.split_index);
+
         self.stop(StopReason::ResolutionSplit)
             .map_err(|error| StartError::Other(error.to_string()))?;
-        self.start(req)
+
+        let mut session = self.start(req)?;
+        let split_index = previous + 1;
+        session.split_index = split_index;
+        if let Some(active) = self.active.as_mut() {
+            active.session.split_index = split_index;
+        }
+        Ok(session)
     }
 
     fn poll_events(&mut self) -> Vec<EngineEvent> {
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.active.as_mut() else {
             return Vec::new();
         };
 
@@ -256,6 +278,20 @@ impl RecordingEngine for GstEngine {
                 _ => {}
             }
         }
+
+        let observed = match active.resolution.lock() {
+            Ok(slot) => *slot,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        if let Some((width, height)) = observed {
+            if active.last_resolution != Some((width, height)) {
+                if active.last_resolution.is_some() {
+                    events.push(EngineEvent::ResolutionChanged { width, height });
+                }
+                active.last_resolution = Some((width, height));
+            }
+        }
+
         events
     }
 
@@ -272,10 +308,10 @@ fn build_candidate(
     req: &StartRequest,
     encoder: &ResolvedEncoder,
     output_path: &Path,
-) -> Result<(gst::Pipeline, gst::Bus), StartError> {
+) -> Result<(gst::Pipeline, gst::Bus, ResolutionSlot), StartError> {
     let pipeline = gst::Pipeline::new();
     match build_and_play(&pipeline, req, encoder, output_path) {
-        Ok(bus) => Ok((pipeline, bus)),
+        Ok((bus, resolution)) => Ok((pipeline, bus, resolution)),
         Err(error) => {
             let _ = pipeline.set_state(gst::State::Null);
             Err(error)
@@ -289,8 +325,9 @@ fn build_and_play(
     req: &StartRequest,
     encoder: &ResolvedEncoder,
     output_path: &Path,
-) -> Result<gst::Bus, StartError> {
+) -> Result<(gst::Bus, ResolutionSlot), StartError> {
     let chain = build_video_chain(req.video.clone(), &req.plan, encoder.spec, req.platform)?;
+    let resolution = Arc::clone(&chain.resolution);
 
     let mux = gst::ElementFactory::make("mp4mux")
         .property("fragment-duration", FRAGMENT_DURATION_MS)
@@ -353,7 +390,7 @@ fn build_and_play(
         .map_err(|err| pipeline_error(format!("failed to play: {err}")))?;
     wait_for_playing(&bus, pipeline)?;
 
-    Ok(bus)
+    Ok((bus, resolution))
 }
 
 /// Wait for `ASYNC_DONE` or `ERROR` while the pipeline prerolls.
@@ -498,6 +535,8 @@ mod tests {
             bus,
             output_path: session.path.clone(),
             session,
+            resolution: Arc::new(Mutex::new(None)),
+            last_resolution: None,
             _handles: vec![handle],
         };
 
