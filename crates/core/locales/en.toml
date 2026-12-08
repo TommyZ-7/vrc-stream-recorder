@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# English locale. Keys are flat dotted paths shared with ja.toml.
+
+"app.name" = "VRC Stream Recorder"
+
+"tray.idle" = "Idle"
+"tray.recording" = "Recording"
+"tray.error" = "Error"
+"tray.start" = "Start Recording"
+"tray.stop" = "Stop Recording"
+"tray.settings" = "Settings..."
+"tray.open_folder" = "Open Recordings Folder"
+"tray.quit" = "Quit"
+
+"notify.start_failed" = "Recording could not start"
+"notify.input_lost" = "Video input was lost. Recording stopped."
+"notify.disk_low" = "Free space is low ({gb} GB). Recording stopped."
+"notify.finalize_failed" = "Recording finalization failed"
+"notify.other_error" = "An error occurred"
+
+"chatbox.start" = "Recording started"
+"chatbox.stop" = "Recording stopped"

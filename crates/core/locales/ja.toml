@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Japanese locale. Keys are flat dotted paths shared with en.toml.
+
+"app.name" = "VRC Stream Recorder"
+
+"tray.idle" = "待機中"
+"tray.recording" = "録画中"
+"tray.error" = "エラー"
+"tray.start" = "録画を開始"
+"tray.stop" = "録画を停止"
+"tray.settings" = "設定..."
+"tray.open_folder" = "録画フォルダーを開く"
+"tray.quit" = "終了"
+
+"notify.start_failed" = "録画を開始できませんでした"
+"notify.input_lost" = "映像入力が失われました。録画を停止しました。"
+"notify.disk_low" = "空き容量が不足しています（{gb} GB）。録画を停止しました。"
+"notify.finalize_failed" = "録画の終了処理に失敗しました"
+"notify.other_error" = "エラーが発生しました"
+
+"chatbox.start" = "録画を開始しました"
+"chatbox.stop" = "録画を停止しました"

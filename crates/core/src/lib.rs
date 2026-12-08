@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod filename;
+pub mod i18n;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
