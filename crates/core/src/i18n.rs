@@ -214,6 +214,10 @@ mod tests {
             "notify.disk_low",
             "notify.finalize_failed",
             "notify.other_error",
+            "notify.already_recording",
+            "notify.busy",
+            "notify.invalid_config",
+            "notify.save_failed",
             "chatbox.start",
             "chatbox.stop",
         ];

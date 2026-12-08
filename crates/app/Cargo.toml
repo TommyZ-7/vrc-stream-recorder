@@ -11,6 +11,7 @@ vrc-core = { path = "../core" }
 vrc-platform = { path = "../platform" }
 vrc-gstpipe = { path = "../gstpipe" }
 chrono.workspace = true
+sys-locale.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use vrc_core::config::Config;
+use vrc_core::config::{Config, Language};
 use vrc_core::encoder::Platform;
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::i18n::I18n;
@@ -139,7 +139,7 @@ impl Controller {
     fn start(&mut self) -> Vec<SideEffect> {
         if !matches!(&self.state, State::Idle | State::Error(_)) {
             return vec![SideEffect::Notify(Notification::Other(
-                "a recording is already starting or running".into(),
+                self.localized("notify.already_recording"),
             ))];
         }
 
@@ -151,7 +151,7 @@ impl Controller {
 
                 let mut effects = vec![SideEffect::OscRecord(true)];
                 if self.config.osc.chatbox {
-                    effects.push(SideEffect::Chatbox(self.chatbox_text("chatbox.start")));
+                    effects.push(SideEffect::Chatbox(self.localized("chatbox.start")));
                 }
                 effects.push(SideEffect::SnapshotChanged);
                 effects
@@ -265,7 +265,7 @@ impl Controller {
         if !self.state.is_recording() {
             return match &self.state {
                 State::Starting(_) => vec![SideEffect::Notify(Notification::Other(
-                    "a recording is still starting".into(),
+                    self.localized("notify.busy"),
                 ))],
                 _ => Vec::new(),
             };
@@ -280,7 +280,7 @@ impl Controller {
 
                 let mut effects = vec![SideEffect::OscRecord(false)];
                 if origin_wants_chatbox(origin) && self.config.osc.chatbox {
-                    effects.push(SideEffect::Chatbox(self.chatbox_text("chatbox.stop")));
+                    effects.push(SideEffect::Chatbox(self.localized("chatbox.stop")));
                 }
                 effects.push(SideEffect::SnapshotChanged);
                 effects
@@ -311,7 +311,7 @@ impl Controller {
             self.stop(StopOrigin::AppExit)
         } else if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
             vec![SideEffect::Notify(Notification::Other(
-                "the recorder is busy".into(),
+                self.localized("notify.busy"),
             ))]
         } else {
             Vec::new()
@@ -321,25 +321,15 @@ impl Controller {
     }
 
     fn tick(&mut self) -> Vec<SideEffect> {
+        if !self.state.is_recording() {
+            return Vec::new();
+        }
+
         for event in self.engine.poll_events() {
             if let EngineEvent::Error(detail) = event {
-                if !self.state.is_recording() {
-                    continue;
-                }
-
-                let error = ErrorState {
-                    kind: ErrorKind::Runtime,
-                    message_key: "error.other",
-                    detail: detail.clone(),
-                };
-                self.last_error = Some(error.clone());
-                self.state = State::Error(error);
-
-                return vec![
-                    SideEffect::Notify(Notification::Other(detail)),
-                    SideEffect::OscRecord(false),
-                    SideEffect::SnapshotChanged,
-                ];
+                let mut effects = vec![SideEffect::Notify(Notification::Other(detail))];
+                effects.extend(self.stop(StopOrigin::Auto(StopReason::PipelineError)));
+                return effects;
             }
         }
 
@@ -349,6 +339,14 @@ impl Controller {
     fn save_config(&mut self, config: Config) -> Vec<SideEffect> {
         match config.validate() {
             Ok(()) => {
+                let path = self.paths.config_dir().join("config.toml");
+                if let Err(err) = config.save_atomic(&path) {
+                    return vec![SideEffect::Notify(Notification::Other(format!(
+                        "{}: {err}",
+                        self.localized("notify.save_failed")
+                    )))];
+                }
+
                 self.config = config;
                 vec![SideEffect::SnapshotChanged]
             }
@@ -359,7 +357,8 @@ impl Controller {
                     .collect::<Vec<_>>()
                     .join("; ");
                 vec![SideEffect::Notify(Notification::Other(format!(
-                    "invalid configuration: {detail}"
+                    "{}: {detail}",
+                    self.localized("notify.invalid_config")
                 )))]
             }
         }
@@ -389,9 +388,17 @@ impl Controller {
         }
     }
 
-    fn chatbox_text(&self, key: &str) -> String {
-        I18n::new(self.config.system.language).t(key).to_string()
+    fn localized(&self, key: &str) -> String {
+        let os_locale = sys_locale::get_locale();
+        localized_text(self.config.system.language, os_locale.as_deref(), key)
     }
+}
+
+/// Translate `key` using the configured language, resolving `Auto` against
+/// the OS locale.
+fn localized_text(language: Language, os_locale: Option<&str>, key: &str) -> String {
+    let language = Language::resolve(language, os_locale);
+    I18n::new(language).t(key).to_string()
 }
 
 /// Reason recorded in the state while stopping.
@@ -415,5 +422,18 @@ fn host_platform() -> Platform {
         Platform::Windows
     } else {
         Platform::Linux
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_language_uses_the_os_locale() {
+        assert_eq!(
+            localized_text(Language::Auto, Some("ja_JP.UTF-8"), "chatbox.start"),
+            "録画を開始しました"
+        );
     }
 }

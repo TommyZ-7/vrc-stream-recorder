@@ -11,6 +11,7 @@ use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::state::{ErrorKind, RecordingSession, ResolvedPath, State, StopReason};
 use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
 use vrc_platform::AppPaths;
+use vrc_platform::audio::Notification;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
 };
@@ -21,6 +22,7 @@ struct FakeEngineState {
     stop_calls: usize,
     active: bool,
     last_path: Option<PathBuf>,
+    last_stop_reason: Option<StopReason>,
     events: Vec<EngineEvent>,
 }
 
@@ -42,6 +44,10 @@ impl FakeEngine {
 
     fn stop_calls(&self) -> usize {
         self.state.lock().unwrap().stop_calls
+    }
+
+    fn last_stop_reason(&self) -> Option<StopReason> {
+        self.state.lock().unwrap().last_stop_reason
     }
 
     fn queue_event(&self, event: EngineEvent) {
@@ -73,10 +79,11 @@ impl RecordingEngine for FakeEngine {
         })
     }
 
-    fn stop(&mut self, _reason: StopReason) -> Result<FinalizeResult, FinalizeError> {
+    fn stop(&mut self, reason: StopReason) -> Result<FinalizeResult, FinalizeError> {
         let mut state = self.state.lock().unwrap();
         state.stop_calls += 1;
         state.active = false;
+        state.last_stop_reason = Some(reason);
         Ok(FinalizeResult {
             path: state.last_path.clone().unwrap_or_default(),
             bytes: 1024,
@@ -104,11 +111,16 @@ struct TestHarness {
     engine: FakeEngine,
     disk: FakeDisk,
     output_dir: PathBuf,
+    config_file: PathBuf,
     _temp: tempfile::TempDir,
 }
 
 impl TestHarness {
     fn new() -> Self {
+        Self::with_language(Language::Auto)
+    }
+
+    fn with_language(language: Language) -> Self {
         vrc_gstpipe::init().unwrap();
 
         let temp = tempfile::tempdir().unwrap();
@@ -123,10 +135,12 @@ impl TestHarness {
         let disk = FakeDisk::with_gb(10.0);
         let paths = FakePaths::new(root);
         let output_dir = paths.default_videos_dir();
+        let config_file = paths.config_dir().join("config.toml");
 
         let mut config = Config::default();
         config.output.encoder = EncoderId::X264;
         config.system.disk_threshold_gb = 1;
+        config.system.language = language;
 
         let deps = ControllerDeps {
             config,
@@ -147,6 +161,7 @@ impl TestHarness {
             engine,
             disk,
             output_dir,
+            config_file,
             _temp: temp,
         }
     }
@@ -253,7 +268,7 @@ fn quit_while_recording_stops_with_app_exit_and_quits() {
 }
 
 #[test]
-fn tick_error_while_recording_enters_runtime_error() {
+fn tick_error_while_recording_stops_the_engine() {
     let mut h = TestHarness::new();
     h.controller.handle(Command::Start {
         origin: StartOrigin::Tray,
@@ -262,14 +277,58 @@ fn tick_error_while_recording_enters_runtime_error() {
         .queue_event(EngineEvent::Error("pipeline failed".into()));
 
     let effects = h.controller.handle(Command::Tick);
-    let snapshot = h.controller.snapshot();
-    let State::Error(error) = &snapshot.state else {
-        panic!("expected a runtime error, got {:?}", snapshot.state);
-    };
-    assert_eq!(error.kind, ErrorKind::Runtime);
-    assert!(error.detail.contains("pipeline failed"));
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::PipelineError));
+    assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
     assert!(effects.contains(&SideEffect::OscRecord(false)));
-    assert!(effects.contains(&SideEffect::SnapshotChanged));
+    assert!(
+        !effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))),
+        "automatic stops must not write to the chatbox"
+    );
+}
+
+#[test]
+fn japanese_config_writes_japanese_chatbox_text() {
+    let mut h = TestHarness::with_language(Language::Ja);
+    let effects = h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert!(effects.contains(&SideEffect::Chatbox("録画を開始しました".into())));
+
+    let effects = h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    assert!(effects.contains(&SideEffect::Chatbox("録画を停止しました".into())));
+}
+
+#[test]
+fn save_config_persists_to_the_config_file() {
+    let mut h = TestHarness::new();
+    let mut config = Config::default();
+    config.system.language = Language::Ja;
+
+    let effects = h.controller.handle(Command::SaveConfig(config.clone()));
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert_eq!(h.controller.snapshot().language, Language::Ja);
+
+    let loaded = Config::load(&h.config_file).unwrap();
+    assert_eq!(loaded, config);
+}
+
+#[test]
+fn japanese_config_localizes_controller_notifications() {
+    let mut h = TestHarness::with_language(Language::Ja);
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+
+    let effects = h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert!(effects.contains(&SideEffect::Notify(Notification::Other(
+        "録画はすでに開始中または実行中です".into()
+    ))));
 }
 
 #[test]

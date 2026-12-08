@@ -3,7 +3,8 @@
 //! Platform abstractions shared by every supported operating system.
 //!
 //! OS-specific crates (`vrc-platform-linux`, `vrc-platform-windows`) provide
-//! the implementations; this crate only defines the contracts.
+//! the platform implementations; this crate defines the shared contracts and a
+//! few system-backed helpers such as [`SystemClock`] and [`RealDiskSpace`].
 
 use std::path::{Path, PathBuf};
 

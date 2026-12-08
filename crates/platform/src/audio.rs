@@ -3,9 +3,10 @@
 //! Audio input discovery, notification sinks, timing, and disk-space contracts.
 //!
 //! Like the video abstraction, the platform crate only defines the contracts;
-//! the OS-specific crates implement [`AudioInput`], while [`Notifier`],
-//! [`OscSink`], [`Clock`], and [`DiskSpace`] have a small system-backed
-//! implementation here that every platform can use.
+//! the OS-specific crates implement [`AudioInput`], while [`SystemClock`] and
+//! [`RealDiskSpace`] have small system-backed implementations here that every
+//! platform can use. [`Notifier`] and [`OscSink`] remain contracts until the
+//! tray and OSC tasks provide their implementations.
 
 use std::any::Any;
 use std::path::Path;
