@@ -100,16 +100,21 @@ impl AppPaths for LinuxPaths {
     }
 
     fn open_folder(&self, path: &Path) -> Result<(), PlatformError> {
-        // The child is intentionally not waited for; the file manager runs
-        // independently of the recorder.
-        Command::new("xdg-open")
+        let mut child = Command::new("xdg-open")
             .arg(path)
             .spawn()
-            .map(|_| ())
             .map_err(|source| PlatformError::Command {
                 command: "xdg-open".to_owned(),
                 source,
-            })
+            })?;
+
+        // Reap the child on a short-lived detached thread so the caller stays
+        // non-blocking and a long-running recorder does not collect zombies.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        Ok(())
     }
 }
 
