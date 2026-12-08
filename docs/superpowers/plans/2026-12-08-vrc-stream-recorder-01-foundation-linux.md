@@ -2006,7 +2006,7 @@ git commit -m "feat: auto-stop on input loss and low disk space"
 - `VideoChain` adds `resolution: Arc<Mutex<Option<(u32, u32)>>>` and `blocked: Arc<AtomicBool>`.
 - `build_video_chain` keeps the existing frame probe but now parses the source pad's current caps on each buffer. The first width/height initializes `resolution`; a later change updates it, sets `blocked`, and drops that buffer. Every subsequent buffer while `blocked` is dropped; when the caps change again while blocked, update `resolution` to the latest value before dropping, so only the newest resolution is used.
 - `last_frame` is updated only for accepted buffers (not dropped ones).
-- `GstEngine::poll_events` emits `EngineEvent::ResolutionChanged { width, height }` once when the active pipeline's latest resolution differs from `last_resolution`. The first observed resolution seeds `last_resolution` without an event.
+- `GstEngine::poll_events` seeds the first unblocked resolution silently. When the chain is blocked, it emits `EngineEvent::ResolutionChanged { width, height }` even if the observed resolution equals `last_resolution` or `last_resolution` is `None`; a `blocked_reported` flag prevents duplicate events for the same blocked state. A later caps change while blocked emits the newest value.
 - `GstEngine::split` keeps its existing signature: stop with `StopReason::ResolutionSplit`, start the new request, and return the new session with `split_index = previous + 1`. The new pipeline gets a fresh video source and audio bin.
 - `Controller` stores the start `VideoInputInfo` and the resolved encoder candidates. On `ResolutionChanged`, it builds a fresh `StartRequest`:
   - clone the active session's `RecordingPlan`, call `with_source_size(width, height)`, and set `started_at = chrono::Local::now()`;
@@ -2088,10 +2088,70 @@ fn two_resolution_changes_produce_three_playable_files() {
         assert_eq!(ffprobe_json(path)["streams"][0]["codec_name"], "h264");
     }
 }
+
+#[test]
+fn blocked_change_before_first_tick_is_reported() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start { origin: StartOrigin::Tray });
+    h.wait_for_source_frame(); // deliberately do not Tick/seed yet
+    let before = h.video.frame_count();
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_frame_count(before + 1); // chain observes B and blocks
+    let before = h.video.frame_count();
+    h.video.change_resolution(1920, 1080); // A -> B -> A before any poll
+    h.wait_for_frame_count(before + 1);
+    h.wait_for_files(2);
+
+    let snapshot = h.controller.snapshot();
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 1);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
+    let files = h.output_files();
+    assert_eq!(files.len(), 2);
+    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
+    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1920);
+}
+
+#[test]
+fn clustered_changes_use_the_latest_resolution() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start { origin: StartOrigin::Tray });
+    h.wait_for_source_frame(); // no Tick before the clustered changes
+    let before = h.video.frame_count();
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_frame_count(before + 1);
+    let before = h.video.frame_count();
+    h.video.change_resolution(960, 540);
+    h.wait_for_frame_count(before + 1);
+    h.wait_for_files(2);
+
+    let snapshot = h.controller.snapshot();
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 1);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
+    let files = h.output_files();
+    assert_eq!(files.len(), 2);
+    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
+    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 960);
+}
 ```
 
 `RealHarness` helpers:
 - `output_files()` scans the output directory for `.mp4` and sorts by filename.
+- `wait_for_source_frame()` sleeps 50ms until `video.frame_count() > 0` or 5s, without calling `Tick`; used to test the blocked state before the first poll.
+- `wait_for_frame_count(target)` sleeps 50ms until `video.frame_count() >= target` or 5s, without calling `Tick`; used to let the caps probe observe a change while the engine is still un-polled.
 - `wait_for_frame()` loops `Tick` every 50ms until `video.frame_count() > 0` or 5s. `build_src` resets the current-source counter, so this also waits for the new source after a split.
 - `wait_for_files(n)` loops `Tick` every 50ms until `output_files().len() >= n` or 15s; panic with the state and current files on timeout.
 - `wait_for_frame` / `wait_for_files` call `controller.handle(Command::Tick)` so the controller processes `ResolutionChanged`.
@@ -2105,7 +2165,7 @@ Expected: FAIL (no split / second file timeout).
 - [ ] **Step 3: Implement**
 
 - `video.rs`: add the `resolution`/`blocked` fields; update `attach_frame_probe` to parse `pad.current_caps()` width/height on `PadProbeType::BUFFER`. Return `GstPadProbeReturn::Drop` while blocked and on the first buffer of a changed resolution; update `resolution` to the latest caps even while blocked; update `last_frame` only when the buffer is accepted. Keep the existing h264 caps and conversion logic unchanged.
-- `engine.rs`: `build_candidate`/`build_and_play` return the `VideoChain` resolution Arc; store it on `ActivePipeline` with `last_resolution`; `poll_events` emits one `ResolutionChanged` when the latest differs from `last_resolution`, then updates it. `split` captures the old `split_index`, calls `stop(StopReason::ResolutionSplit)`, calls `start(req)`, sets the new session's `split_index` and the active pipeline's session to old + 1.
+- `engine.rs`: `build_candidate`/`build_and_play` return the `VideoChain` resolution and blocked Arcs; store both on `ActivePipeline` with `last_resolution` and `blocked_reported`. On poll: seed the first unblocked resolution silently; if blocked and either the value changed or it has not been reported for this blocked state, emit `ResolutionChanged` and set `blocked_reported`; a later change while blocked emits the newest value. New pipelines start unblocked with `blocked_reported = false`. `split` captures the old `split_index`, calls `stop(StopReason::ResolutionSplit)`, calls `start(req)`, sets the new session's `split_index` and the active pipeline's session to old + 1.
 - `controller.rs`: add `video_info: Option<VideoInputInfo>` and `encoders: Vec<ResolvedEncoder>`; set them on a successful start, clear them on start failure/stop. In `tick`, handle `ResolutionChanged` after `EngineEvent::Error`: call a `split_resolution(width, height)` helper. The helper builds the new request as described, calls `engine.split`, and on success updates the state without OSC/chatbox effects. On preparation failure, stop the old recording with `StopOrigin::Auto(StopReason::ResolutionSplit)` (discard those effects) and use `fail_start`; on `engine.split` failure, use `fail_start` directly because the engine has already stopped/finalized the old file.
 - `fake.rs`: implement the resolution-changeable live source described in Interfaces. Keep the existing `set_missing` behavior and `build_src` signature. The fake's capsfilter must be stored behind `Arc<Mutex<Option<gst::Element>>>` so `change_resolution` can update a running source. `build_src` replaces the current frame counter with a fresh `Arc<AtomicU64>`; the probe holds that Arc, and `frame_count()` reads the current one. Also expose `change_resolution(width, height)` and `frame_count() -> u64`.
 - Keep the split test's config `osc.chatbox = false`; the split path itself must not emit chatbox or OSC changes.
@@ -2113,7 +2173,7 @@ Expected: FAIL (no split / second file timeout).
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test -p vrc-app --test controller_split -- --test-threads=1`
-Expected: PASS (2 tests, 2 and 3 playable files).
+Expected: PASS (4 tests: 2/3-file splits plus blocked-before-first-tick and latest-resolution clusters).
 
 Run: `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`
 Expected: PASS (15 existing tests).
