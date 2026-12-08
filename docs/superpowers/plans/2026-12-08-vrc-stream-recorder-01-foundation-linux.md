@@ -2102,6 +2102,7 @@ fn blocked_change_before_first_tick_is_reported() {
     h.video.change_resolution(1920, 1080); // A -> B -> A before any poll
     h.wait_for_frame_count(before + 1);
     h.wait_for_files(2);
+    h.wait_for_frame();
 
     let snapshot = h.controller.snapshot();
     let State::Recording(session) = &snapshot.state else {
@@ -2131,6 +2132,7 @@ fn clustered_changes_use_the_latest_resolution() {
     h.video.change_resolution(960, 540);
     h.wait_for_frame_count(before + 1);
     h.wait_for_files(2);
+    h.wait_for_frame();
 
     let snapshot = h.controller.snapshot();
     let State::Recording(session) = &snapshot.state else {
