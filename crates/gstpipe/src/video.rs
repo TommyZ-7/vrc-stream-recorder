@@ -67,8 +67,14 @@ enum Conversion {
     /// `videoconvert ! videoscale ! videorate ! vulkanupload` producing Vulkan
     /// image memory.
     Vulkan,
-    /// `d3d11convert` producing D3D11 memory.
+    /// `d3d11convert` producing D3D11 memory from a D3D11 source.
     D3d11,
+    /// `d3d11upload ! d3d11convert` for a system-memory source that feeds a
+    /// hardware encoder.
+    D3d11Upload,
+    /// `d3d11download ! videoconvert ! videoscale ! videorate` for the CPU
+    /// fallback.
+    D3d11Download,
 }
 
 /// Build the H.264 video branch around `src`.
@@ -94,7 +100,14 @@ pub fn build_video_chain(
         return Err(pipeline_error("h264parse is not available"));
     }
 
-    let conversion = conversion_for(encoder, platform);
+    // `spout2src` has no fps parameter on `build_src`; its `framerate`
+    // property is the clamped uint source clock. Other sources ignore this.
+    if platform == Platform::Windows {
+        apply_source_framerate(&src, plan);
+    }
+
+    let source_is_d3d11 = produces_d3d11(&src);
+    let conversion = conversion_for(encoder, platform, source_is_d3d11);
     let last_frame = Arc::new(Mutex::new(None));
     let resolution = Arc::new(Mutex::new(None));
     let blocked = Arc::new(AtomicBool::new(false));
@@ -108,9 +121,7 @@ pub fn build_video_chain(
         Conversion::Software => {
             elements.push(make_element("videoconvert")?);
             elements.push(make_element("videoscale")?);
-            if platform != Platform::Windows {
-                elements.push(make_element("videorate")?);
-            }
+            elements.push(make_element("videorate")?);
         }
         Conversion::Va => {
             elements.push(make_element("vapostproc")?);
@@ -132,6 +143,19 @@ pub fn build_video_chain(
         }
         Conversion::D3d11 => {
             elements.push(make_element("d3d11convert")?);
+        }
+        Conversion::D3d11Upload => {
+            // Rate-convert in system memory: `d3d11convert` scales and
+            // color-converts but does not change the frame rate.
+            elements.push(make_element("videorate")?);
+            elements.push(make_element("d3d11upload")?);
+            elements.push(make_element("d3d11convert")?);
+        }
+        Conversion::D3d11Download => {
+            elements.push(make_element("d3d11download")?);
+            elements.push(make_element("videoconvert")?);
+            elements.push(make_element("videoscale")?);
+            elements.push(make_element("videorate")?);
         }
     }
 
@@ -177,12 +201,23 @@ pub fn build_video_chain(
 }
 
 /// Choose the converter chain for `encoder` on `platform`.
-fn conversion_for(encoder: &EncoderSpec, platform: Platform) -> Conversion {
+///
+/// On Windows, `spout2src` delivers D3D11 textures to every hardware encoder
+/// through `d3d11convert`; the x264 fallback downloads them to system memory.
+/// A system-memory source (for example a test pattern) is uploaded before the
+/// hardware conversion instead.
+fn conversion_for(encoder: &EncoderSpec, platform: Platform, source_is_d3d11: bool) -> Conversion {
     if platform == Platform::Windows {
         return if encoder.id == EncoderId::X264 {
-            Conversion::Software
-        } else {
+            if source_is_d3d11 {
+                Conversion::D3d11Download
+            } else {
+                Conversion::Software
+            }
+        } else if source_is_d3d11 {
             Conversion::D3d11
+        } else {
+            Conversion::D3d11Upload
         };
     }
 
@@ -194,14 +229,52 @@ fn conversion_for(encoder: &EncoderSpec, platform: Platform) -> Conversion {
     }
 }
 
+/// Set `src.framerate` from the plan when the source exposes an integer
+/// `framerate` property.
+///
+/// `spout2src` declares it as a uint and uses it as the source frame clock;
+/// its default is 60. Sources without the property are left untouched.
+fn apply_source_framerate(src: &gst::Element, plan: &RecordingPlan) {
+    let Some(pspec) = src.find_property("framerate") else {
+        return;
+    };
+
+    let fps = plan.fps.as_u32();
+    let value = match pspec.value_type() {
+        gst::glib::Type::U32 => fps.into(),
+        gst::glib::Type::I32 => (fps as i32).into(),
+        _ => return,
+    };
+    src.set_property_from_value("framerate", &value);
+}
+
+/// Whether the source pad can produce D3D11 texture memory.
+fn produces_d3d11(src: &gst::Element) -> bool {
+    src.static_pad("src")
+        .map(|pad| caps_have_d3d11(&pad.query_caps(None)))
+        .unwrap_or(false)
+}
+
+/// Whether any structure in `caps` is a D3D11-memory feature.
+fn caps_have_d3d11(caps: &gst::Caps) -> bool {
+    (0..caps.size()).any(|index| {
+        caps.features(index)
+            .is_some_and(|features| features.contains("memory:D3D11Memory"))
+    })
+}
+
 /// Raw-video caps requested before the encoder.
 fn raw_caps(plan: &RecordingPlan, conversion: Conversion) -> gst::Caps {
     let (format, features) = match conversion {
-        Conversion::Software => ("I420", gst::CapsFeatures::new_empty()),
+        Conversion::Software | Conversion::D3d11Download => {
+            ("I420", gst::CapsFeatures::new_empty())
+        }
         Conversion::Va => ("NV12", gst::CapsFeatures::new(["memory:VAMemory"])),
         Conversion::Nv => ("NV12", gst::CapsFeatures::new_empty()),
         Conversion::Vulkan => ("NV12", gst::CapsFeatures::new(["memory:VulkanImage"])),
-        Conversion::D3d11 => ("NV12", gst::CapsFeatures::new(["memory:D3D11Memory"])),
+        Conversion::D3d11 | Conversion::D3d11Upload => {
+            ("NV12", gst::CapsFeatures::new(["memory:D3D11Memory"]))
+        }
     };
 
     let range = match plan.color_range {
@@ -329,8 +402,23 @@ fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
 mod tests {
     use super::*;
     use std::path::Path;
-    use vrc_core::config::Config;
+    use vrc_core::config::{Config, Fps, ResolutionCap};
     use vrc_core::encoder::ENCODERS;
+
+    fn spec(id: EncoderId) -> &'static EncoderSpec {
+        ENCODERS
+            .iter()
+            .find(|encoder| encoder.id == id)
+            .unwrap_or_else(|| panic!("missing encoder {id:?}"))
+    }
+
+    fn plan_1080p60() -> RecordingPlan {
+        let mut config = Config::default();
+        config.output.fps = Fps::Fps60;
+        config.output.resolution_cap = ResolutionCap::P1080;
+        RecordingPlan::from_config(&config, chrono::Local::now(), Path::new("/tmp"))
+            .with_source_size(1920, 1080)
+    }
 
     #[test]
     fn zero_output_dimensions_are_rejected() {
@@ -392,5 +480,112 @@ mod tests {
             "the dropped chain must remove its blocked probe"
         );
         pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn windows_hardware_encoders_convert_in_d3d11() {
+        for id in [
+            EncoderId::NvD3d11,
+            EncoderId::Amf,
+            EncoderId::Qsv,
+            EncoderId::Mf,
+        ] {
+            assert_eq!(
+                conversion_for(spec(id), Platform::Windows, true),
+                Conversion::D3d11,
+                "{id:?}"
+            );
+            assert_eq!(
+                conversion_for(spec(id), Platform::Windows, false),
+                Conversion::D3d11Upload,
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_x264_downloads_d3d11_textures() {
+        assert_eq!(
+            conversion_for(spec(EncoderId::X264), Platform::Windows, true),
+            Conversion::D3d11Download
+        );
+        assert_eq!(
+            conversion_for(spec(EncoderId::X264), Platform::Windows, false),
+            Conversion::Software
+        );
+    }
+
+    #[test]
+    fn linux_conversion_ignores_the_source_memory() {
+        assert_eq!(
+            conversion_for(spec(EncoderId::X264), Platform::Linux, true),
+            Conversion::Software
+        );
+        assert_eq!(
+            conversion_for(spec(EncoderId::Va), Platform::Linux, true),
+            Conversion::Va
+        );
+        assert_eq!(
+            conversion_for(spec(EncoderId::Nv), Platform::Linux, false),
+            Conversion::Nv
+        );
+        assert_eq!(
+            conversion_for(spec(EncoderId::Vulkan), Platform::Linux, false),
+            Conversion::Vulkan
+        );
+    }
+
+    #[test]
+    fn d3d11_caps_are_nv12_bt709_in_d3d11_memory() {
+        crate::init().unwrap();
+        let plan = plan_1080p60();
+        assert_eq!(
+            (plan.output_width, plan.output_height, plan.fps),
+            (1920, 1080, Fps::Fps60)
+        );
+
+        for conversion in [Conversion::D3d11, Conversion::D3d11Upload] {
+            let caps = raw_caps(&plan, conversion);
+            let structure = caps.structure(0).unwrap();
+            assert_eq!(structure.get::<String>("format").unwrap(), "NV12");
+            assert_eq!(structure.get::<i32>("width").unwrap(), 1920);
+            assert_eq!(structure.get::<i32>("height").unwrap(), 1080);
+            assert_eq!(
+                structure.get::<gst::Fraction>("framerate").unwrap(),
+                gst::Fraction::new(60, 1)
+            );
+            assert_eq!(structure.get::<String>("colorimetry").unwrap(), "bt709");
+            assert_eq!(structure.get::<String>("range").unwrap(), "limited");
+            assert!(caps.features(0).unwrap().contains("memory:D3D11Memory"));
+        }
+    }
+
+    #[test]
+    fn cpu_fallback_caps_stay_i420() {
+        crate::init().unwrap();
+        let caps = raw_caps(&plan_1080p60(), Conversion::D3d11Download);
+        let structure = caps.structure(0).unwrap();
+
+        assert_eq!(structure.get::<String>("format").unwrap(), "I420");
+        assert!(caps.features(0).is_none_or(|features| features.is_empty()));
+    }
+
+    #[test]
+    fn d3d11_memory_caps_are_detected() {
+        crate::init().unwrap();
+        let d3d11 =
+            gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:D3D11Memory"]))
+                .structure(
+                    gst::Structure::builder("video/x-raw")
+                        .field("format", "NV12")
+                        .build(),
+                )
+                .build();
+        assert!(caps_have_d3d11(&d3d11));
+
+        let system = gst::Caps::builder("video/x-raw")
+            .field("format", "NV12")
+            .build();
+        assert!(!caps_have_d3d11(&system));
     }
 }

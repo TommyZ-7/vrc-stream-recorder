@@ -129,19 +129,35 @@ pub fn probe_encoder(
 /// Apply the encoder properties from `plan`.
 ///
 /// The bitrate and keyframe/GOP interval are required: an encoder that does
-/// not expose them is rejected with [`StartError::EncoderInitFailed`]. The
-/// x264 speed preset and the VA rate-control knobs are optional because
-/// hardware encoders differ in which of them they provide.
+/// not expose them is rejected with [`StartError::EncoderInitFailed`]. A
+/// rate-control property declared with `rate_control_required` is required as
+/// well; the optional ones are only set when the factory exposes them. The
+/// x264 speed preset, the B-frame limit, and the VA tuning knobs are optional
+/// because hardware encoders differ in which of them they provide.
+///
+/// Numeric values are converted to the property's actual GLib type before
+/// being set. Hardware encoders mix `gint` and `guint` GOP properties, and
+/// GLib silently ignores a value of the wrong type.
 pub fn apply_encoder_properties(
     element: &gst::Element,
     spec: &EncoderSpec,
     plan: &RecordingPlan,
 ) -> Result<(), StartError> {
+    // AMF's `usage` selects the live-capture tuning mode; its default
+    // rate-control method depends on this value.
+    if spec.id == EncoderId::Amf {
+        set_property_from_str_if_present(element, spec, "usage", "low-latency")?;
+    }
+
     // Select a bitrate-targeting rate-control mode before the bitrate itself;
-    // Vulkan's default is CQP and NVENC's default may be constant quality, so
-    // setting `bitrate` alone would not honor the recording plan.
+    // Vulkan's default is CQP and AMF's default is usage-dependent, so setting
+    // `bitrate` alone would not honor the recording plan.
     if let (Some(property), Some(value)) = (spec.rate_control_property, spec.rate_control_value) {
-        set_property_from_str_if_present(element, spec, property, value)?;
+        if spec.rate_control_required {
+            set_required_property_from_str(element, spec, property, value)?;
+        } else {
+            set_property_from_str_if_present(element, spec, property, value)?;
+        }
     }
 
     set_required_property(element, spec, spec.bitrate_property, plan.bitrate_kbps)?;
@@ -159,8 +175,14 @@ pub fn apply_encoder_properties(
     set_required_property(element, spec, keyframe_property, keyframe_interval)?;
 
     if spec.id == EncoderId::X264 {
+        // x264's speed preset changes B-frame settings, so order matters:
+        // preset first, then the explicit low-latency B-frame limit.
         set_property_from_str_if_present(element, spec, "speed-preset", "veryfast")?;
-        set_property_if_present(element, spec, "bframes", 0u32)?;
+    }
+    if let Some(property) = spec.bframes_property {
+        set_property_if_present(element, spec, property, 0u32)?;
+    }
+    if spec.id == EncoderId::X264 {
         set_property_if_present(element, spec, "rc-lookahead", 0i32)?;
     }
 
@@ -322,8 +344,39 @@ fn set_property<V: Into<gst::glib::Value>>(
     property: &str,
     value: V,
 ) -> Result<(), StartError> {
-    catch_unwind(AssertUnwindSafe(|| element.set_property(property, value))).map_err(|_| {
+    let value = coerce_property_value(element, spec, property, value.into())?;
+    catch_unwind(AssertUnwindSafe(|| {
+        element.set_property_from_value(property, &value);
+    }))
+    .map_err(|_| {
         StartError::EncoderInitFailed(format!("failed to set `{}.{property}`", spec.factory))
+    })
+}
+
+/// Convert `value` to the GLib type declared by `property`.
+///
+/// GLib silently ignores a setter whose value type differs from the property,
+/// which would turn a planned bitrate or GOP size into the factory default.
+fn coerce_property_value(
+    element: &gst::Element,
+    spec: &EncoderSpec,
+    property: &str,
+    value: gst::glib::Value,
+) -> Result<gst::glib::Value, StartError> {
+    let Some(pspec) = element.find_property(property) else {
+        return Ok(value);
+    };
+    let expected = pspec.value_type();
+    if value.type_() == expected {
+        return Ok(value);
+    }
+
+    value.transform_with_type(expected).map_err(|_| {
+        StartError::EncoderInitFailed(format!(
+            "`{}.{property}` expects `{expected}`, cannot set `{}`",
+            spec.factory,
+            value.type_()
+        ))
     })
 }
 
@@ -338,6 +391,33 @@ fn set_property_from_str_if_present(
         return Ok(());
     }
 
+    set_property_from_str(element, spec, property, value)
+}
+
+/// Set a string/enum `property`, failing when the element does not expose it.
+fn set_required_property_from_str(
+    element: &gst::Element,
+    spec: &EncoderSpec,
+    property: &str,
+    value: &str,
+) -> Result<(), StartError> {
+    if element.find_property(property).is_none() {
+        return Err(StartError::EncoderInitFailed(format!(
+            "`{}` has no `{property}` property",
+            spec.factory
+        )));
+    }
+
+    set_property_from_str(element, spec, property, value)
+}
+
+/// Set a string/enum `property` and report a failed setter.
+fn set_property_from_str(
+    element: &gst::Element,
+    spec: &EncoderSpec,
+    property: &str,
+    value: &str,
+) -> Result<(), StartError> {
     catch_unwind(AssertUnwindSafe(|| {
         element.set_property_from_str(property, value);
     }))

@@ -49,6 +49,16 @@ pub struct EncoderSpec {
     /// Value for [`Self::rate_control_property`] that enables VBR/bitrate
     /// targeting.
     pub rate_control_value: Option<&'static str>,
+    /// Whether [`Self::rate_control_property`] must exist.
+    ///
+    /// Hardware encoders whose default rate-control mode does not honor the
+    /// target bitrate set this to `true`; a missing property fails the encoder
+    /// instead of silently recording at a constant quality. Encoders whose
+    /// factory default already targets the bitrate (NVENC, QSV, Media
+    /// Foundation) leave it `false` so an unavailable property is harmless.
+    pub rate_control_required: bool,
+    /// Property that sets the maximum number of B-frames, when exposed.
+    pub bframes_property: Option<&'static str>,
     /// Whether the encoder is hardware accelerated.
     pub hardware: bool,
     /// Whether the encoder can consume GPU buffers without a download.
@@ -68,6 +78,9 @@ pub const ENCODERS: &[EncoderSpec] = &[
         gop_property: Some("gop-size"),
         rate_control_property: Some("rc-mode"),
         rate_control_value: Some("vbr"),
+        // NVENC's `default` rc-mode maps to VBR, so a missing property is safe.
+        rate_control_required: false,
+        bframes_property: Some("bframes"),
         hardware: true,
         zero_copy: true,
         platform: Platform::Windows,
@@ -79,8 +92,12 @@ pub const ENCODERS: &[EncoderSpec] = &[
         bitrate_unit: BitrateUnit::Kbps,
         keyframe_property: None,
         gop_property: Some("gop-size"),
-        rate_control_property: None,
-        rate_control_value: None,
+        rate_control_property: Some("rate-control"),
+        rate_control_value: Some("vbr"),
+        // AMF's default rate-control method depends on `usage`; require the
+        // property so the VBR bitrate target is never silently ignored.
+        rate_control_required: true,
+        bframes_property: Some("b-frames"),
         hardware: true,
         zero_copy: true,
         platform: Platform::Windows,
@@ -92,8 +109,11 @@ pub const ENCODERS: &[EncoderSpec] = &[
         bitrate_unit: BitrateUnit::Kbps,
         keyframe_property: None,
         gop_property: Some("gop-size"),
-        rate_control_property: None,
-        rate_control_value: None,
+        rate_control_property: Some("rate-control"),
+        rate_control_value: Some("vbr"),
+        // QSV defaults to VBR.
+        rate_control_required: false,
+        bframes_property: Some("b-frames"),
         hardware: true,
         zero_copy: true,
         platform: Platform::Windows,
@@ -105,8 +125,11 @@ pub const ENCODERS: &[EncoderSpec] = &[
         bitrate_unit: BitrateUnit::Kbps,
         keyframe_property: None,
         gop_property: Some("gop-size"),
-        rate_control_property: None,
-        rate_control_value: None,
+        rate_control_property: Some("rc-mode"),
+        rate_control_value: Some("uvbr"),
+        // Media Foundation's default is unconstrained VBR.
+        rate_control_required: false,
+        bframes_property: Some("bframes"),
         hardware: true,
         zero_copy: true,
         platform: Platform::Windows,
@@ -120,6 +143,8 @@ pub const ENCODERS: &[EncoderSpec] = &[
         gop_property: None,
         rate_control_property: Some("rate-control"),
         rate_control_value: Some("vbr"),
+        rate_control_required: false,
+        bframes_property: None,
         hardware: true,
         zero_copy: true,
         platform: Platform::Linux,
@@ -133,6 +158,8 @@ pub const ENCODERS: &[EncoderSpec] = &[
         gop_property: Some("gop-size"),
         rate_control_property: Some("rc-mode"),
         rate_control_value: Some("vbr"),
+        rate_control_required: false,
+        bframes_property: None,
         hardware: true,
         zero_copy: false,
         platform: Platform::Linux,
@@ -146,6 +173,8 @@ pub const ENCODERS: &[EncoderSpec] = &[
         gop_property: None,
         rate_control_property: Some("rate-control"),
         rate_control_value: Some("vbr"),
+        rate_control_required: false,
+        bframes_property: None,
         hardware: true,
         zero_copy: true,
         platform: Platform::Linux,
@@ -159,6 +188,8 @@ pub const ENCODERS: &[EncoderSpec] = &[
         gop_property: None,
         rate_control_property: None,
         rate_control_value: None,
+        rate_control_required: false,
+        bframes_property: Some("bframes"),
         hardware: false,
         zero_copy: false,
         platform: Platform::All,
@@ -249,6 +280,8 @@ mod tests {
                     s.gop_property,
                     s.rate_control_property,
                     s.rate_control_value,
+                    s.rate_control_required,
+                    s.bframes_property,
                     s.platform,
                     s.hardware,
                     s.zero_copy,
@@ -266,6 +299,8 @@ mod tests {
                     Some("gop-size"),
                     Some("rc-mode"),
                     Some("vbr"),
+                    false,
+                    Some("bframes"),
                     Platform::Windows,
                     true,
                     true
@@ -276,8 +311,10 @@ mod tests {
                     "bitrate",
                     None,
                     Some("gop-size"),
-                    None,
-                    None,
+                    Some("rate-control"),
+                    Some("vbr"),
+                    true,
+                    Some("b-frames"),
                     Platform::Windows,
                     true,
                     true
@@ -288,8 +325,10 @@ mod tests {
                     "bitrate",
                     None,
                     Some("gop-size"),
-                    None,
-                    None,
+                    Some("rate-control"),
+                    Some("vbr"),
+                    false,
+                    Some("b-frames"),
                     Platform::Windows,
                     true,
                     true
@@ -300,8 +339,10 @@ mod tests {
                     "bitrate",
                     None,
                     Some("gop-size"),
-                    None,
-                    None,
+                    Some("rc-mode"),
+                    Some("uvbr"),
+                    false,
+                    Some("bframes"),
                     Platform::Windows,
                     true,
                     true
@@ -314,6 +355,8 @@ mod tests {
                     None,
                     Some("rate-control"),
                     Some("vbr"),
+                    false,
+                    None,
                     Platform::Linux,
                     true,
                     true
@@ -326,6 +369,8 @@ mod tests {
                     Some("gop-size"),
                     Some("rc-mode"),
                     Some("vbr"),
+                    false,
+                    None,
                     Platform::Linux,
                     true,
                     false
@@ -338,6 +383,8 @@ mod tests {
                     None,
                     Some("rate-control"),
                     Some("vbr"),
+                    false,
+                    None,
                     Platform::Linux,
                     true,
                     true
@@ -350,12 +397,34 @@ mod tests {
                     None,
                     None,
                     None,
+                    false,
+                    Some("bframes"),
                     Platform::All,
                     false,
                     false
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn windows_hardware_specs_target_bitrate_and_disable_b_frames() {
+        for spec in ENCODERS
+            .iter()
+            .filter(|spec| spec.platform == Platform::Windows)
+        {
+            assert!(
+                spec.rate_control_property.is_some() && spec.rate_control_value.is_some(),
+                "{} must select a bitrate-targeting rate-control mode",
+                spec.factory
+            );
+            assert!(
+                spec.bframes_property.is_some(),
+                "{} must disable B-frames for low latency",
+                spec.factory
+            );
+            assert!(spec.gop_property.is_some(), "{}", spec.factory);
+        }
     }
 
     #[test]

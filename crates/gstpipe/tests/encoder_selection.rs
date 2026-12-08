@@ -193,6 +193,8 @@ fn probe_failure_is_encoder_init_failed() {
         gop_property: None,
         rate_control_property: None,
         rate_control_value: None,
+        rate_control_required: false,
+        bframes_property: None,
         hardware: false,
         zero_copy: false,
         platform: Platform::All,
