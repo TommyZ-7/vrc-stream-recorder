@@ -2038,6 +2038,7 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
 
     h.video.change_resolution(1280, 720);
     h.wait_for_files(2);
+    h.wait_for_frame();
 
     let snapshot = h.controller.snapshot();
     let State::Recording(session) = &snapshot.state else {
@@ -2047,14 +2048,13 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     assert_eq!(h.osc.record_calls(), vec![true]);
     assert!(h.osc.chatbox_calls().is_empty());
 
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
     let files = h.output_files();
     assert_eq!(files.len(), 2);
     assert!(ffprobe_json(&files[0])["streams"][0]["codec_name"] == "h264");
     assert!(ffprobe_json(&files[1])["streams"][0]["codec_name"] == "h264");
     assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
     assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1280);
-
-    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
 }
 
 #[test]
@@ -2071,6 +2071,7 @@ fn two_resolution_changes_produce_three_playable_files() {
 
     h.video.change_resolution(960, 540);
     h.wait_for_files(3);
+    h.wait_for_frame();
 
     let snapshot = h.controller.snapshot();
     let State::Recording(session) = &snapshot.state else {
@@ -2080,18 +2081,11 @@ fn two_resolution_changes_produce_three_playable_files() {
     assert_eq!(h.osc.record_calls(), vec![true]);
     assert!(h.osc.chatbox_calls().is_empty());
 
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
     let files = h.output_files();
     assert_eq!(files.len(), 3);
     for path in &files {
         assert_eq!(ffprobe_json(path)["streams"][0]["codec_name"], "h264");
-    }
-
-    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
-    for path in h.output_files() {
-        assert_eq!(
-            ffprobe_json(&path)["streams"][0]["codec_name"],
-            "h264"
-        );
     }
 }
 ```
