@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Settings state, validation, and action plumbing for the settings window.
+//!
+//! The model is deliberately UI-toolkit free so it can be unit tested without
+//! creating an egui context or a window.
+
+use chrono::{DateTime, Local};
+use crossbeam_channel::Sender;
+use vrc_core::config::{Config, ConfigFieldError};
+use vrc_core::state::{AppSnapshot, ResolvedPath, State};
+
+/// A settings field whose editability can depend on the recording state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Field {
+    OutputDir,
+    FilenameTemplate,
+    Fps,
+    ResolutionCap,
+    ColorRange,
+    Bitrate,
+    Encoder,
+    AudioEnabled,
+    AudioSources,
+    Volumes,
+    TrackLayout,
+    OscEnabled,
+    OscPorts,
+    OscParams,
+    Chatbox,
+    DiskThreshold,
+    Autostart,
+    AutoUpdate,
+    Language,
+}
+
+impl Field {
+    /// Every field, in the order it appears in the window.
+    pub const ALL: &'static [Field] = &[
+        Field::OutputDir,
+        Field::FilenameTemplate,
+        Field::Fps,
+        Field::ResolutionCap,
+        Field::ColorRange,
+        Field::Bitrate,
+        Field::Encoder,
+        Field::AudioEnabled,
+        Field::AudioSources,
+        Field::Volumes,
+        Field::TrackLayout,
+        Field::OscEnabled,
+        Field::OscPorts,
+        Field::OscParams,
+        Field::Chatbox,
+        Field::DiskThreshold,
+        Field::Autostart,
+        Field::AutoUpdate,
+        Field::Language,
+    ];
+
+    /// Whether editing this field requires rebuilding the running pipeline.
+    fn is_pipeline_field(self) -> bool {
+        matches!(
+            self,
+            Field::OutputDir
+                | Field::FilenameTemplate
+                | Field::Fps
+                | Field::ResolutionCap
+                | Field::ColorRange
+                | Field::Bitrate
+                | Field::Encoder
+                | Field::AudioSources
+                | Field::Volumes
+                | Field::TrackLayout
+        )
+    }
+}
+
+/// Commands the settings window sends to the application shell.
+// The config payload is intentionally inline: actions are transient and the
+// shell needs the full `Config`, not an extra allocation it must unwrap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiAction {
+    Start,
+    Stop,
+    SaveConfig(Config),
+    CheckUpdate,
+    ApplyUpdate,
+    OpenFolder,
+    Close,
+}
+
+/// Editable state of the settings window.
+///
+/// `state_label` holds a locale key (not translated text) so the UI can follow
+/// language changes without rebuilding the model.
+#[derive(Debug, Clone)]
+pub struct SettingsModel {
+    pub draft: Config,
+    pub errors: Vec<ConfigFieldError>,
+    pub recording: bool,
+    pub state_label: String,
+    pub resolved_path: Option<ResolvedPath>,
+    pub diagnostics: String,
+    pub update: Option<String>,
+    /// Start time of the current recording, used for the elapsed-time header.
+    pub started_at: Option<DateTime<Local>>,
+    last_saved: Config,
+}
+
+impl SettingsModel {
+    /// Create a model from the current configuration and recording flag.
+    pub fn new(config: Config, recording: bool) -> SettingsModel {
+        let errors = config.validate().err().unwrap_or_default();
+        let state_label = if recording {
+            "settings.state.recording"
+        } else {
+            "settings.state.idle"
+        }
+        .to_string();
+        SettingsModel {
+            draft: config.clone(),
+            errors,
+            recording,
+            state_label,
+            resolved_path: None,
+            diagnostics: String::new(),
+            update: None,
+            started_at: None,
+            last_saved: config,
+        }
+    }
+
+    /// Re-run configuration validation into [`Self::errors`].
+    pub fn validate(&mut self) {
+        self.errors = self.draft.validate().err().unwrap_or_default();
+    }
+
+    /// Whether the draft can be saved: valid and different from the last save.
+    pub fn can_save(&self) -> bool {
+        self.errors.is_empty() && self.draft != self.last_saved
+    }
+
+    /// Send the draft to the shell. The last-saved snapshot only advances when
+    /// the action channel accepted the message.
+    pub fn save(&mut self, actions: &Sender<UiAction>) -> bool {
+        self.validate();
+        if !self.can_save() {
+            return false;
+        }
+
+        if actions
+            .send(UiAction::SaveConfig(self.draft.clone()))
+            .is_ok()
+        {
+            self.last_saved = self.draft.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update the recording flag used for field gating.
+    pub fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+        if !recording {
+            self.started_at = None;
+        }
+    }
+
+    /// Apply the latest application snapshot.
+    pub fn set_snapshot(&mut self, snapshot: &AppSnapshot) {
+        self.recording = snapshot.state.is_recording();
+        self.state_label = match snapshot.state {
+            State::Idle => "settings.state.idle",
+            State::Starting(_) => "settings.state.starting",
+            State::Recording(_) => "settings.state.recording",
+            State::Stopping(_) => "settings.state.stopping",
+            State::Error(_) => "settings.state.error",
+        }
+        .to_string();
+        self.resolved_path = snapshot.resolved.clone();
+        self.update = snapshot.pending_update.clone();
+        self.started_at = match &snapshot.state {
+            State::Recording(session) => Some(session.started_at),
+            _ => None,
+        };
+        self.diagnostics = build_diagnostics(snapshot);
+    }
+
+    /// Whether `field` may be edited in the current recording state.
+    pub fn is_pipeline_field_enabled(&self, field: Field) -> bool {
+        !self.recording || !field.is_pipeline_field()
+    }
+}
+
+fn build_diagnostics(snapshot: &AppSnapshot) -> String {
+    let mut lines = Vec::new();
+
+    if let Some(error) = &snapshot.last_error {
+        lines.push(format!("error={} ({})", error.message_key, error.detail));
+    }
+    if let Some(resolved) = &snapshot.resolved {
+        lines.push(format!("video={}", resolved.video));
+        lines.push(format!("convert={}", resolved.convert));
+        lines.push(format!("encoder={}", resolved.encoder));
+        lines.push(format!("zero_copy={}", resolved.zero_copy));
+        lines.push(format!("cpu_fallback={}", resolved.cpu_fallback));
+    }
+    if let State::Recording(session) = &snapshot.state {
+        lines.push(format!("output={}", session.path.display()));
+        lines.push(format!("split_index={}", session.split_index));
+    }
+
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, RwLock};
+
+    use chrono::Local;
+    use crossbeam_channel::unbounded;
+    use vrc_core::config::{Config, Fps, Language};
+    use vrc_core::i18n::I18n;
+    use vrc_core::plan::RecordingPlan;
+    use vrc_core::state::{AppSnapshot, RecordingSession, ResolvedPath, State};
+
+    use super::*;
+
+    fn recording_snapshot() -> AppSnapshot {
+        let plan = RecordingPlan::from_config(
+            &Config::default(),
+            Local::now(),
+            Path::new("/tmp/vrc-ui-test"),
+        );
+        AppSnapshot {
+            state: State::Recording(RecordingSession {
+                path: PathBuf::from("/tmp/vrc-ui-test/out.mp4"),
+                started_at: Local::now(),
+                plan,
+                resolved: ResolvedPath {
+                    video: "pipewiresrc".into(),
+                    convert: "vapostproc".into(),
+                    encoder: "vah264enc".into(),
+                    zero_copy: true,
+                    cpu_fallback: false,
+                },
+                split_index: 0,
+            }),
+            last_error: None,
+            resolved: Some(ResolvedPath {
+                video: "pipewiresrc".into(),
+                convert: "vapostproc".into(),
+                encoder: "vah264enc".into(),
+                zero_copy: true,
+                cpu_fallback: false,
+            }),
+            language: Language::Auto,
+            pending_update: Some("0.2.0".into()),
+        }
+    }
+
+    #[test]
+    fn pipeline_fields_are_disabled_while_recording() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        assert!(m.is_pipeline_field_enabled(Field::Fps));
+        m.set_recording(true);
+        assert!(!m.is_pipeline_field_enabled(Field::Fps));
+        assert!(!m.is_pipeline_field_enabled(Field::Encoder));
+        assert!(m.is_pipeline_field_enabled(Field::DiskThreshold));
+        assert!(m.is_pipeline_field_enabled(Field::Language));
+    }
+
+    #[test]
+    fn every_field_is_enabled_when_idle() {
+        let m = SettingsModel::new(Config::default(), false);
+        for field in Field::ALL {
+            assert!(
+                m.is_pipeline_field_enabled(*field),
+                "{field:?} must be enabled while idle"
+            );
+        }
+    }
+
+    #[test]
+    fn field_gating_includes_audio_osc_and_system_exceptions() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.set_recording(true);
+
+        for field in [
+            Field::OutputDir,
+            Field::FilenameTemplate,
+            Field::Fps,
+            Field::ResolutionCap,
+            Field::ColorRange,
+            Field::Bitrate,
+            Field::Encoder,
+            Field::AudioSources,
+            Field::Volumes,
+            Field::TrackLayout,
+        ] {
+            assert!(
+                !m.is_pipeline_field_enabled(field),
+                "{field:?} must be locked while recording"
+            );
+        }
+
+        for field in [
+            Field::AudioEnabled,
+            Field::OscEnabled,
+            Field::OscPorts,
+            Field::OscParams,
+            Field::Chatbox,
+            Field::DiskThreshold,
+            Field::Autostart,
+            Field::AutoUpdate,
+            Field::Language,
+        ] {
+            assert!(
+                m.is_pipeline_field_enabled(field),
+                "{field:?} must stay editable while recording"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_draft_cannot_be_saved() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.draft.osc.listen_port = 9000;
+        m.validate();
+        assert!(!m.can_save());
+        assert!(m.errors.iter().any(|e| e.field == "osc.listen_port"));
+    }
+
+    #[test]
+    fn language_switch_updates_i18n() {
+        let i18n = Arc::new(RwLock::new(I18n::new(Language::En)));
+        i18n.write().unwrap().set_language(Language::Ja);
+        assert_eq!(i18n.read().unwrap().t("tray.idle"), "待機中");
+    }
+
+    #[test]
+    fn dirty_tracking_and_save_emits_the_config() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+
+        assert!(!m.can_save(), "an unchanged draft is not dirty");
+        m.draft.output.fps = Fps::Fps30;
+        m.validate();
+        assert!(m.can_save());
+        assert!(m.save(&actions));
+        assert!(!m.can_save(), "a successful save clears the dirty state");
+
+        match rx.try_recv() {
+            Ok(UiAction::SaveConfig(config)) => assert_eq!(config.output.fps, Fps::Fps30),
+            other => panic!("expected SaveConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_send_keeps_the_draft_dirty() {
+        let (actions, rx) = unbounded::<UiAction>();
+        drop(rx);
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.draft.output.fps = Fps::Fps30;
+        m.validate();
+
+        assert!(!m.save(&actions));
+        assert!(m.can_save(), "the last-saved snapshot must not change");
+    }
+
+    #[test]
+    fn invalid_draft_does_not_emit_a_save_action() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.draft.osc.listen_port = 9000;
+        m.validate();
+
+        assert!(!m.save(&actions));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_updates_status_and_diagnostics() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        let mut snapshot = recording_snapshot();
+        m.set_snapshot(&snapshot);
+
+        assert!(m.recording);
+        assert_eq!(m.state_label, "settings.state.recording");
+        assert_eq!(m.resolved_path.as_ref().unwrap().encoder, "vah264enc");
+        assert_eq!(m.update.as_deref(), Some("0.2.0"));
+        assert!(m.started_at.is_some());
+        assert!(m.diagnostics.contains("vah264enc"), "{}", m.diagnostics);
+        assert!(m.diagnostics.contains("vapostproc"), "{}", m.diagnostics);
+
+        snapshot.state = State::Idle;
+        snapshot.resolved = None;
+        snapshot.pending_update = None;
+        m.set_snapshot(&snapshot);
+
+        assert!(!m.recording);
+        assert_eq!(m.state_label, "settings.state.idle");
+        assert!(m.resolved_path.is_none());
+        assert!(m.update.is_none());
+        assert!(m.started_at.is_none());
+    }
+
+    #[test]
+    fn snapshot_starting_and_stopping_states_are_not_recording() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.set_recording(true);
+
+        let start = AppSnapshot {
+            state: State::Starting(vrc_core::state::StartStep::CheckVideo),
+            ..AppSnapshot::default()
+        };
+        m.set_snapshot(&start);
+        assert!(!m.recording);
+        assert_eq!(m.state_label, "settings.state.starting");
+
+        let stop = AppSnapshot {
+            state: State::Stopping(vrc_core::state::StopReason::User),
+            ..AppSnapshot::default()
+        };
+        m.set_snapshot(&stop);
+        assert!(!m.recording);
+        assert_eq!(m.state_label, "settings.state.stopping");
+    }
+
+    #[test]
+    fn new_preserves_the_supplied_config() {
+        let mut config = Config::default();
+        config.output.fps = Fps::Fps30;
+        let m = SettingsModel::new(config.clone(), false);
+        assert_eq!(m.draft, config);
+        assert!(m.errors.is_empty());
+        assert!(!m.can_save());
+    }
+}

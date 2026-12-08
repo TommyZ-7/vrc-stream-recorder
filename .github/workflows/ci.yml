@@ -19,6 +19,9 @@ jobs:
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             gstreamer1.0-libav libpipewire-0.3-dev libdbus-1-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             ffmpeg
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
