@@ -9,7 +9,6 @@
 //! reports can be passed back as the `pulsesrc device` property.
 
 use std::io;
-use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -23,14 +22,8 @@ const AUTO_DEVICE: &str = "auto";
 /// Device class reported for capture-capable audio sources.
 const AUDIO_SOURCE_CLASS: &str = "Audio/Source";
 
-/// Maximum time `probe` waits for one buffer from the default source.
+/// Maximum time `probe` waits for one buffer from the configured source.
 const PROBE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
-
-/// Maximum time device discovery waits for the monitor to report devices.
-const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Delay between device-list polls while the monitor starts its providers.
-const DISCOVERY_POLL: Duration = Duration::from_millis(10);
 
 /// An audio capture device reported by GStreamer's device monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,32 +45,30 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, PlatformError> {
     init_discovery()?;
 
     let monitor = gst::DeviceMonitor::new();
-    let _ = monitor.add_filter(Some(AUDIO_SOURCE_CLASS), None);
+    if monitor.add_filter(Some(AUDIO_SOURCE_CLASS), None).is_none() {
+        return Err(PlatformError::Io(io::Error::other(
+            "failed to add the Audio/Source device filter",
+        )));
+    }
     monitor.start().map_err(|err| {
         PlatformError::Io(io::Error::other(format!(
             "failed to start the audio device monitor: {err}"
         )))
     })?;
 
-    let devices = wait_for_devices(&monitor);
+    let gst_devices: Vec<gst::Device> = monitor.devices().into_iter().collect();
     monitor.stop();
 
-    let mut devices: Vec<AudioDevice> = devices.iter().map(audio_device).collect();
-    devices.sort_by(|left, right| {
-        right
-            .is_default
-            .cmp(&left.is_default)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    let mut devices: Vec<AudioDevice> = gst_devices.iter().map(audio_device).collect();
+    sort_devices(&mut devices);
 
     Ok(devices)
 }
 
 /// Builds the `pulsesrc` element for `device`.
 ///
-/// [`AUTO_DEVICE`] leaves the `device` property untouched so `pulsesrc`
-/// follows the server's default source.
+/// `auto` leaves the `device` property untouched so `pulsesrc` follows the
+/// server's default source.
 pub fn build_mic_source(device: &str) -> Result<gst::Element, StartError> {
     ensure_gst()?;
 
@@ -119,29 +110,50 @@ impl AudioInput for LinuxMicInput {
     }
 }
 
-/// Checks the configured device against the devices the monitor reports.
-fn probe_named(device: &str) -> Result<AudioProbe, StartError> {
-    let devices = list_input_devices().map_err(|err| unavailable(format!("{device}: {err}")))?;
-    let selected = devices
-        .iter()
-        .find(|candidate| candidate.id == device)
-        .ok_or_else(|| unavailable(device))?;
+/// Proves that the default source can actually deliver a buffer.
+fn probe_auto() -> Result<AudioProbe, StartError> {
+    probe_device(None)?;
 
     Ok(AudioProbe {
         available: true,
-        description: selected.name.clone(),
+        description: "PulseAudio default microphone".to_owned(),
     })
 }
 
-/// Captures one buffer from the default source to prove it is usable.
+/// Matches a configured id against the monitor and proves it can capture.
+///
+/// The device list alone is not enough: `Audio/Source` can include PipeWire,
+/// ALSA, and OSS devices that `pulsesrc` cannot capture when the PulseAudio
+/// compatibility server is absent. Only a live capture tells whether the
+/// configured id is usable through `pulsesrc`.
+fn probe_named(device: &str) -> Result<AudioProbe, StartError> {
+    let devices = list_input_devices().map_err(|err| unavailable(format!("{device}: {err}")))?;
+    let selected = select_device(&devices, device).ok_or_else(|| unavailable(device))?;
+    let description = selected.name.clone();
+
+    probe_device(Some(device)).map_err(|err| match err {
+        StartError::AudioUnavailable(detail) => unavailable(format!("{device}: {detail}")),
+        other => other,
+    })?;
+
+    Ok(AudioProbe {
+        available: true,
+        description,
+    })
+}
+
+/// Captures one buffer through `pulsesrc` from `device`, or the server default.
 ///
 /// `num-buffers=1` makes `pulsesrc` post EOS after the first buffer, so the
 /// probe does not depend on wall-clock timing or on how long the user speaks.
-fn probe_auto() -> Result<AudioProbe, StartError> {
+fn probe_device(device: Option<&str>) -> Result<(), StartError> {
     ensure_gst()?;
 
-    let src = gst::ElementFactory::make("pulsesrc")
-        .property("num-buffers", 1)
+    let mut builder = gst::ElementFactory::make("pulsesrc").property("num-buffers", 1);
+    if let Some(device) = device {
+        builder = builder.property("device", device);
+    }
+    let src = builder
         .build()
         .map_err(|err| unavailable(format!("pulsesrc: {err}")))?;
     let sink = gst::ElementFactory::make("fakesink")
@@ -156,18 +168,13 @@ fn probe_auto() -> Result<AudioProbe, StartError> {
     gst::Element::link_many([&src, &sink])
         .map_err(|err| unavailable(format!("probe pipeline: {err}")))?;
 
-    let result = run_auto_probe(&pipeline);
+    let result = run_probe(&pipeline);
     let _ = pipeline.set_state(gst::State::Null);
-    result?;
-
-    Ok(AudioProbe {
-        available: true,
-        description: "PulseAudio default microphone".to_owned(),
-    })
+    result
 }
 
-/// Runs the default-source probe pipeline until EOS, error, or timeout.
-fn run_auto_probe(pipeline: &gst::Pipeline) -> Result<(), StartError> {
+/// Runs the probe pipeline until EOS, error, or timeout.
+fn run_probe(pipeline: &gst::Pipeline) -> Result<(), StartError> {
     pipeline
         .set_state(gst::State::Playing)
         .map_err(|err| unavailable(format!("probe pipeline failed to start: {err}")))?;
@@ -188,26 +195,25 @@ fn run_auto_probe(pipeline: &gst::Pipeline) -> Result<(), StartError> {
             Ok(())
         }
         None => Err(unavailable(format!(
-            "timed out after {PROBE_TIMEOUT} waiting for the default microphone"
+            "timed out after {PROBE_TIMEOUT} waiting for a microphone buffer"
         ))),
     }
 }
 
-/// Polls the monitor until it reports devices or the discovery timeout ends.
-///
-/// `gst::DeviceMonitor::start` returns before the monitor thread has processed
-/// every provider's device-added message, so an immediate `devices()` call can
-/// be empty even when sources exist.
-fn wait_for_devices(monitor: &gst::DeviceMonitor) -> Vec<gst::Device> {
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+/// Sorts devices for the settings list: defaults first, then name and id.
+fn sort_devices(devices: &mut [AudioDevice]) {
+    devices.sort_by(|left, right| {
+        right
+            .is_default
+            .cmp(&left.is_default)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
 
-    loop {
-        let devices: Vec<gst::Device> = monitor.devices().into_iter().collect();
-        if !devices.is_empty() || Instant::now() >= deadline {
-            return devices;
-        }
-        std::thread::sleep(DISCOVERY_POLL);
-    }
+/// Finds a device by its exact id.
+fn select_device<'a>(devices: &'a [AudioDevice], id: &str) -> Option<&'a AudioDevice> {
+    devices.iter().find(|candidate| candidate.id == id)
 }
 
 /// Maps one GStreamer device to the UI-facing device record.
@@ -217,6 +223,7 @@ fn audio_device(device: &gst::Device) -> AudioDevice {
     let id = properties
         .as_ref()
         .and_then(|properties| properties.get::<&str>("node.name").ok())
+        .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| name.clone());
     let is_default = properties
@@ -250,6 +257,14 @@ fn unavailable(detail: impl std::fmt::Display) -> StartError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(id: &str, name: &str, is_default: bool) -> AudioDevice {
+        AudioDevice {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            is_default,
+        }
+    }
 
     #[test]
     fn auto_device_builds_default_pulsesrc() {
@@ -288,6 +303,90 @@ mod tests {
         assert_eq!(spec.volume_db, -6.0);
         assert!(spec.enabled);
         assert_eq!(spec.name, "mic");
+        assert!(spec.handle.is_none());
+    }
+
+    #[test]
+    fn build_src_with_a_named_disabled_source_keeps_the_device() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pulsesrc").is_none() {
+            return;
+        }
+        let cfg = AudioSourceConfig {
+            enabled: false,
+            source: "alsa_input.usb-mic".into(),
+            volume_db: 0.0,
+        };
+        let spec = LinuxMicInput.build_src(&cfg).unwrap();
+        assert_eq!(
+            spec.element.property::<String>("device"),
+            "alsa_input.usb-mic"
+        );
+        assert!(!spec.enabled);
+        assert!(spec.handle.is_none());
+    }
+
+    #[test]
+    fn sort_devices_puts_defaults_first_then_orders_by_name() {
+        let mut devices = vec![
+            device("mic-b", "Beta", false),
+            device("mic-default-z", "Zulu", true),
+            device("mic-alpha-2", "Alpha", false),
+            device("mic-alpha-1", "Alpha", false),
+            device("mic-default-a", "Alpha", true),
+            device("mic-z", "Zulu", false),
+        ];
+
+        sort_devices(&mut devices);
+
+        let ids: Vec<&str> = devices.iter().map(|device| device.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "mic-default-a",
+                "mic-default-z",
+                "mic-alpha-1",
+                "mic-alpha-2",
+                "mic-b",
+                "mic-z",
+            ]
+        );
+    }
+
+    #[test]
+    fn select_device_requires_an_exact_id() {
+        let devices = vec![
+            device("alsa_input.mic", "Mic", true),
+            device("alsa_input.other", "Other", false),
+        ];
+
+        assert_eq!(
+            select_device(&devices, "alsa_input.mic").map(|device| device.name.as_str()),
+            Some("Mic")
+        );
+        assert!(select_device(&devices, "alsa_input").is_none());
+        assert!(select_device(&devices, "ALSA_INPUT.MIC").is_none());
+    }
+
+    #[test]
+    fn probe_named_with_an_unknown_id_is_unavailable() {
+        gst::init().unwrap();
+        let cfg = AudioSourceConfig {
+            enabled: true,
+            source: "definitely-not-a-real-source".into(),
+            volume_db: 0.0,
+        };
+
+        let result = LinuxMicInput.probe(&cfg);
+
+        assert!(
+            matches!(
+                &result,
+                Err(StartError::AudioUnavailable(detail))
+                    if detail.contains("definitely-not-a-real-source")
+            ),
+            "unexpected probe result: {result:?}"
+        );
     }
 
     #[test]
@@ -303,5 +402,29 @@ mod tests {
         };
         let result = LinuxMicInput.probe(&cfg);
         assert!(result.is_ok() || matches!(result, Err(StartError::AudioUnavailable(_))));
+    }
+
+    #[test]
+    #[ignore = "requires a live PulseAudio-compatible server and a capture device"]
+    fn named_device_probe_captures_one_buffer_from_a_live_source() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pulsesrc").is_none() {
+            return;
+        }
+        let devices = list_input_devices().unwrap();
+        let Some(device) = devices.first() else {
+            eprintln!("skipping: no audio capture devices");
+            return;
+        };
+        let cfg = AudioSourceConfig {
+            enabled: true,
+            source: device.id.clone(),
+            volume_db: 0.0,
+        };
+
+        let probe = LinuxMicInput.probe(&cfg).unwrap();
+
+        assert!(probe.available);
+        assert_eq!(probe.description, device.name);
     }
 }
