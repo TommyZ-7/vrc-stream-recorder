@@ -45,8 +45,6 @@ pub enum SpoutFormat {
     Bgra,
     /// 8-bit RGBA (`DXGI_FORMAT_R8G8B8A8_UNORM`).
     Rgba,
-    /// 8-bit BGRx (`DXGI_FORMAT_B8G8R8X8_UNORM`).
-    Bgrx,
     /// 10-bit RGB with alpha (`DXGI_FORMAT_R10G10B10A2_UNORM`).
     Rgb10A2,
     /// Any other sender format, kept for diagnostics.
@@ -59,7 +57,6 @@ impl SpoutFormat {
         match self {
             Self::Bgra => "BGRA",
             Self::Rgba => "RGBA",
-            Self::Bgrx => "BGRx",
             Self::Rgb10A2 => "RGB10A2_LE",
             Self::Other(name) => name,
         }
@@ -291,11 +288,16 @@ fn validate_sender(info: &SpoutSenderInfo) -> Result<(), StartError> {
         });
     }
 
-    match info.format {
-        SpoutFormat::Bgra | SpoutFormat::Rgba | SpoutFormat::Bgrx => Ok(()),
-        // `spout2src` only negotiates 8-bit formats. Anything else is a
-        // wider or floating-point sender, which this recorder treats as HDR.
-        SpoutFormat::Rgb10A2 | SpoutFormat::Other(_) => Err(StartError::VideoHdrUnsupported),
+    match &info.format {
+        SpoutFormat::Bgra | SpoutFormat::Rgba => Ok(()),
+        // `spout2src` only negotiates BGRA/RGBA. A 10-bit sender is HDR;
+        // every other format, including a BGRx caps value from an older
+        // plugin, is unsupported rather than silently treated as SDR.
+        SpoutFormat::Rgb10A2 => Err(StartError::VideoHdrUnsupported),
+        SpoutFormat::Other(format) => Err(unavailable_detail(
+            &info.name,
+            format!("unsupported sender format {format}"),
+        )),
     }
 }
 
@@ -312,8 +314,9 @@ fn spout_format(format: gst_video::VideoFormat) -> SpoutFormat {
     match format {
         gst_video::VideoFormat::Bgra => SpoutFormat::Bgra,
         gst_video::VideoFormat::Rgba => SpoutFormat::Rgba,
-        gst_video::VideoFormat::Bgrx => SpoutFormat::Bgrx,
         gst_video::VideoFormat::Rgb10a2Le => SpoutFormat::Rgb10A2,
+        // This includes BGRx: `spout2src` no longer advertises it because a
+        // real DXGI 88 sender cannot be copied into GStreamer's BGRx texture.
         other => SpoutFormat::Other(other.to_string()),
     }
 }
@@ -333,6 +336,15 @@ fn map_probe_error(name: &str, error: &gst::glib::Error) -> StartError {
             .and_then(|value| value.parse::<u32>().ok());
         if format.is_some_and(is_hdr_dxgi_format) {
             return StartError::VideoHdrUnsupported;
+        }
+        if let Some(format) = format {
+            if format == 88 {
+                return unavailable_detail(
+                    name,
+                    "unsupported sender format BGRx (DXGI 88); use BGRA or RGBA",
+                );
+            }
+            return unavailable_detail(name, format!("unsupported sender format (DXGI {format})"));
         }
     }
 
@@ -430,18 +442,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_formats_are_rejected_as_hdr() {
-        let info = sender_info(
-            1920,
-            1080,
-            SpoutFormat::Other("DXGI_FORMAT_R16G16B16A16_FLOAT".to_owned()),
-            1,
-        );
+    fn bgrx_format_is_rejected_as_unsupported() {
+        let info = sender_info(1920, 1080, SpoutFormat::Other("BGRx".to_owned()), 1);
 
-        assert!(matches!(
+        assert_eq!(
             validate_sender(&info),
-            Err(StartError::VideoHdrUnsupported)
-        ));
+            Err(StartError::VideoUnavailable(format!(
+                "{VRC_SENDER_NAME}: unsupported sender format BGRx"
+            )))
+        );
     }
 
     #[test]
@@ -534,6 +543,18 @@ mod tests {
         assert_eq!(
             map_probe_error(VRC_SENDER_NAME, &error),
             StartError::VideoHdrUnsupported
+        );
+    }
+
+    #[test]
+    fn bgrx_format_error_is_unsupported() {
+        let error = probe_error("Spout sender 'VRCSender1' uses unsupported Direct3D format 88");
+
+        assert_eq!(
+            map_probe_error(VRC_SENDER_NAME, &error),
+            StartError::VideoUnavailable(format!(
+                "{VRC_SENDER_NAME}: unsupported sender format BGRx (DXGI 88); use BGRA or RGBA"
+            ))
         );
     }
 
