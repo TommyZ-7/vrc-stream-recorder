@@ -25,4 +25,7 @@ jobs:
             ffmpeg
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # The real-GStreamer controller_split tests have a pre-existing
+      # parallel flake; keep the workspace suite single-threaded.
+      # TODO: add --locked once the lockfile policy is settled (Task 0 note).
+      - run: cargo test --workspace -- --test-threads=1

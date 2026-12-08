@@ -1,7 +1,120 @@
 # VRC Stream Recorder
 
-VRChat の Stream Camera (Spout2) と音声を H.264 / AAC の fragmented MP4 で録画するタスクトレイ常駐アプリ。
+VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 として
+録画するタスクトレイ常駐アプリです。OBS + Spout2 プラグイン構成の置き換えを
+目的とし、配信・プレビュー表示は行いません。
 
-- 対応: Windows 11 x86_64 / Linux x86_64
-- 設計: `docs/superpowers/specs/2026-12-08-vrc-stream-recorder-design.md`
+- 対応: Linux x86_64（Plan 1）
+- 予定: Windows 11 x86_64（Plan 2）、配布パッケージと自動更新（Plan 3）
 - ライセンス: GPL-3.0-or-later
+
+## 主な機能
+
+- VRChat Stream Camera を PipeWire 経由で録画（Linux は Spout2PW を使用）
+- H.264 High / AAC-LC、48 kHz ステレオ、fragmented MP4（5 秒フラグメント）
+- 30 / 60 fps の CFR 出力
+- 出力解像度の上限（720p / 1080p / 1440p / 2160p）と BT.709 SDR
+- ハードウェア encoder の自動選択と `x264enc` への CPU フォールバック
+- 音声 1 / 2 / 3 トラック（ミックス、VRChat、マイク）
+- タスクトレイ常駐、設定画面、デスクトップ通知、自動起動
+- OSC による録画開始 / 停止、状態の書き戻し、チャットボックス通知
+- 入力消失（5 秒）と空き容量不足による自動停止
+- 解像度変更時のファイル分割と録画継続
+- 日本語 / 英語 UI（既定は OS ロケール）
+- メモリ上の診断リングバッファ（ログファイルは作成しない）
+
+## クイックスタート（Linux）
+
+### 1. 依存関係
+
+Ubuntu 24.04 LTS:
+
+```bash
+sudo apt install -y \
+  build-essential pkg-config \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  libpipewire-0.3-dev libdbus-1-dev \
+  libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
+  libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  ffmpeg
+```
+
+Arch Linux:
+
+```bash
+sudo pacman -S --needed \
+  base-devel rust pkgconf \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+  gst-plugins-ugly pipewire libnotify
+```
+
+パッケージ版（deb / AppImage / Arch pkg）が提供された場合は、GStreamer を
+別途手動でインストールする必要はありません。詳細は
+[Linux セットアップ](docs/setup/linux.md) を参照してください。
+
+### 2. ビルドと起動
+
+```bash
+git clone https://github.com/TommyZ-7/vrc-stream-recorder.git
+cd vrc-stream-recorder
+cargo build --release
+./target/release/vrc-stream-recorder
+```
+
+初回起動時は設定画面が開きます。以降はタスクトレイに常駐します。
+
+### 3. 環境チェック
+
+```bash
+cargo run -p vrc-app -- --check
+```
+
+GStreamer のバージョン、必須 / 任意要素、encoder、AAC、PipeWire の VRChat
+カメラノード、マイクを表示します。必須要素が揃っていれば終了コード 0 です。
+`Optional` に不足があっても録画できます。
+
+### 4. VRChat なしで録画を確認
+
+`test-source` feature を有効にすると、合成映像・合成音声で録画を確認できます。
+
+```bash
+cargo run -p vrc-app --features test-source -- --test-source
+```
+
+VRChat、Spout2PW、PipeWire のアプリノードは不要です。トレイまたは OSC から
+開始・停止してください。`test-source` なしのバイナリでは終了コード 2 で
+終了します。
+
+実際の VRChat 録画には、GE-Proton 11 + Spout2PW + PipeWire のセットアップが
+必要です。[Linux セットアップ](docs/setup/linux.md) の手順に従ってください。
+
+## 制限事項
+
+- **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
+  ません（要件 §15 からの逸脱）。
+- Ubuntu 24.04 の GStreamer 1.24 には Vulkan Video (`vulkanh264enc`) が
+  ありません。Vulkan Video は GStreamer 1.28 以降かつ対応ドライバの環境でのみ
+  候補になります。
+- ハードウェア encoder の実録画は GPU / ドライバ依存です。自動モードで
+  失敗する場合は `x264` を明示してください。
+- ログファイルは作成しません。診断情報はメモリ上に保持し、設定画面から
+  確認・コピーできます。`--debug` で stderr にも出力できます。
+- Proton-RTSP は非対応です。Spout2PW + PipeWire の構成を使ってください。
+- Windows 11 対応と実機受け入れは Plan 2、配布パッケージと自動更新は Plan 3
+  です。Windows のコード署名は実施しません。
+- 配信、プレビュー、macOS / ARM は対象外です。
+
+## ドキュメント
+
+- [Linux セットアップ](docs/setup/linux.md)
+- [OSC 制御](docs/osc.md)
+- [受け入れ基準と検証状況](docs/acceptance.md)
+- [要件書](docs/vrc-stream-recorder-requirements.md)
+- [設計書](docs/superpowers/specs/2026-12-08-vrc-stream-recorder-design.md)
+
+## ライセンス
+
+GPL-3.0-or-later。詳細は [LICENSE](LICENSE) を参照してください。
