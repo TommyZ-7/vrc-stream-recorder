@@ -10,11 +10,26 @@ use std::time::{Duration, Instant};
 
 use crate::{IpcError, IpcMessage};
 
+/// Maximum time a single accepted connection may wait for its JSON line.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Listening end of the single-instance socket.
 #[derive(Debug)]
 pub struct IpcListener {
     listener: UnixListener,
     path: PathBuf,
+}
+
+/// Maps a socket bind failure to the public IPC error.
+///
+/// `AddrInUse` means another process won the race between the stale-socket
+/// check and the bind, so it is reported as `AlreadyRunning`.
+fn map_bind_error(err: std::io::Error) -> IpcError {
+    if err.kind() == std::io::ErrorKind::AddrInUse {
+        IpcError::AlreadyRunning
+    } else {
+        IpcError::Io(err)
+    }
 }
 
 impl IpcListener {
@@ -33,7 +48,7 @@ impl IpcListener {
             }
         }
 
-        let listener = UnixListener::bind(path)?;
+        let listener = UnixListener::bind(path).map_err(map_bind_error)?;
         listener.set_nonblocking(true)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
 
@@ -44,15 +59,39 @@ impl IpcListener {
     }
 
     /// Accepts a pending connection, returning `None` when none is waiting.
+    ///
+    /// Reading the message is bounded by the listener's read timeout so a peer
+    /// that connects without sending cannot stall the caller indefinitely.
     pub fn try_recv(&self) -> Result<Option<IpcMessage>, IpcError> {
+        self.try_recv_with_read_timeout(READ_TIMEOUT)
+    }
+
+    fn try_recv_with_read_timeout(
+        &self,
+        read_timeout: Duration,
+    ) -> Result<Option<IpcMessage>, IpcError> {
         let (stream, _addr) = match self.listener.accept() {
             Ok(accepted) => accepted,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(err) => return Err(IpcError::Io(err)),
         };
 
+        stream.set_read_timeout(Some(read_timeout))?;
+
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line)?;
+        match BufReader::new(stream).read_line(&mut line) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(IpcError::Io(err)),
+        }
+
         let line = line.trim();
         if line.is_empty() {
             return Ok(None);
@@ -62,16 +101,26 @@ impl IpcListener {
     }
 
     /// Polls until a message arrives or `timeout` elapses.
+    ///
+    /// The overall deadline is honored even if a connected peer stops sending:
+    /// each read waits at most for the remaining time.
     pub fn recv_blocking(&self, timeout: Duration) -> Result<Option<IpcMessage>, IpcError> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(msg) = self.try_recv()? {
-                return Ok(Some(msg));
-            }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(10));
+
+            if let Some(msg) = self.try_recv_with_read_timeout(remaining.min(READ_TIMEOUT))? {
+                return Ok(Some(msg));
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
 
@@ -244,5 +293,53 @@ mod tests {
             default_socket_path(Path::new("/run/user/1000")),
             PathBuf::from("/run/user/1000/vrc-stream-recorder.sock")
         );
+    }
+
+    #[test]
+    fn silent_client_does_not_block_try_recv() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sock");
+        let listener = IpcListener::bind(&path).unwrap();
+        let _silent_client = UnixStream::connect(&path).unwrap();
+
+        let started = std::time::Instant::now();
+        let result = listener.try_recv();
+        let elapsed = started.elapsed();
+
+        assert!(matches!(result, Ok(None)), "unexpected result: {result:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "try_recv blocked for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn recv_blocking_honors_deadline_with_silent_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sock");
+        let listener = IpcListener::bind(&path).unwrap();
+        let _silent_client = UnixStream::connect(&path).unwrap();
+
+        let started = std::time::Instant::now();
+        let result = listener.recv_blocking(std::time::Duration::from_millis(100));
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.unwrap(), None);
+        assert!(
+            elapsed < READ_TIMEOUT,
+            "recv_blocking exceeded its 100 ms deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bind_addr_in_use_maps_to_already_running() {
+        assert!(matches!(
+            map_bind_error(std::io::Error::from(std::io::ErrorKind::AddrInUse)),
+            IpcError::AlreadyRunning
+        ));
+        assert!(matches!(
+            map_bind_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            IpcError::Io(_)
+        ));
     }
 }
