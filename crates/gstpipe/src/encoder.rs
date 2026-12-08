@@ -162,6 +162,15 @@ pub fn apply_encoder_properties(
 
     set_required_property(element, spec, spec.bitrate_property, plan.bitrate_kbps)?;
 
+    if spec.id == EncoderId::Amf {
+        // `amfh264enc.rate-control=vbr` is AMF's peak-constrained VBR. The
+        // verified upstream peak property is `max-bitrate` (kbit/sec); bound
+        // the peak at 1.5x the target instead of letting AMF use the device
+        // maximum, while still allowing short scene-change bursts.
+        let peak_bitrate = plan.bitrate_kbps.saturating_mul(3) / 2;
+        set_property_if_present(element, spec, "max-bitrate", peak_bitrate)?;
+    }
+
     let keyframe_interval = plan.fps.as_u32() * 2;
     let keyframe_property = spec
         .keyframe_property

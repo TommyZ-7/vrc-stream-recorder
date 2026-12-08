@@ -2,10 +2,9 @@
 
 //! Windows D3D11 video-chain tests.
 //!
-//! The hardware test is ignored by default: it needs an AMD GPU plus a
-//! `spout2-test-sender` publishing `VRCSender1`. The compile test is CI-safe
-//! and only inspects the static encoder table, so it needs neither GStreamer
-//! plugins nor a GPU.
+//! The hardware tests are ignored by default: they need an AMD GPU plus a
+//! `spout2-test-sender` publishing `VRCSender1`. The compile and property tests
+//! are CI-safe and do not need a sender or a GPU.
 
 #![cfg(windows)]
 
@@ -14,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gst::prelude::*;
 use gstreamer as gst;
-use vrc_core::config::{Config, EncoderId, Fps, ResolutionCap};
+use vrc_core::config::{ColorRange, Config, EncoderId, Fps, ResolutionCap};
 use vrc_core::encoder::{ENCODERS, Platform};
 use vrc_core::plan::RecordingPlan;
 use vrc_gstpipe::encoder::resolve_encoder;
@@ -39,7 +38,42 @@ fn windows_encoder_table_has_hardware_and_cpu_fallbacks() {
     assert!(factories.contains(&"x264enc"));
 }
 
-/// End-to-end AMD acceptance test.
+/// The plan frame rate reaches `spout2src.framerate` before the source starts.
+///
+/// This only creates and links the chain; it never starts a pipeline, so no
+/// Spout sender is required. The test is a no-op when the test runner has not
+/// exposed the `spout2src` plugin.
+#[test]
+fn spout_source_framerate_follows_the_plan() {
+    vrc_gstpipe::init().unwrap();
+    if gst::ElementFactory::find("spout2src").is_none() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.output.fps = Fps::Fps30;
+    config.output.resolution_cap = ResolutionCap::P1080;
+    let plan = RecordingPlan::from_config(&config, chrono::Local::now(), dir.path())
+        .with_source_size(1920, 1080);
+    let encoder = ENCODERS
+        .iter()
+        .find(|spec| spec.id == EncoderId::X264)
+        .unwrap();
+
+    let src = gst::ElementFactory::make("spout2src")
+        .property("sender-name", "VRCSender1")
+        .build()
+        .unwrap();
+    let configured = src.clone();
+
+    // Linking needs the d3d11 download path and may fail on a runner without
+    // the D3D11 plugin; the framerate property is set before conversion.
+    let _ = build_video_chain(src, &plan, encoder, Platform::Windows);
+    assert_eq!(configured.property::<u32>("framerate"), 30);
+}
+
+/// End-to-end AMD acceptance test at 60 fps.
 ///
 /// Run on the AMD Windows machine with `spout2-test-sender` publishing
 /// `VRCSender1`:
@@ -50,12 +84,24 @@ fn windows_encoder_table_has_hardware_and_cpu_fallbacks() {
 #[test]
 #[ignore = "requires an AMD GPU and spout2-test-sender publishing VRCSender1"]
 fn windows_amd_video_chain_records_1080p60() {
+    run_amd_acceptance(Fps::Fps60, "60/1", 120, "amd-1080p60.mp4");
+}
+
+/// End-to-end AMD acceptance test at 30 fps.
+#[test]
+#[ignore = "requires an AMD GPU and spout2-test-sender publishing VRCSender1"]
+fn windows_amd_video_chain_records_1080p30() {
+    run_amd_acceptance(Fps::Fps30, "30/1", 60, "amd-1080p30.mp4");
+}
+
+fn run_amd_acceptance(fps: Fps, expected_rate: &str, frames: usize, filename: &str) {
     vrc_gstpipe::init().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default();
-    config.output.fps = Fps::Fps60;
+    config.output.fps = fps;
     config.output.resolution_cap = ResolutionCap::P1080;
+    config.output.color_range = ColorRange::Limited;
     config.output.encoder = EncoderId::Amf;
 
     let plan = RecordingPlan::from_config(&config, chrono::Local::now(), dir.path())
@@ -77,8 +123,12 @@ fn windows_amd_video_chain_records_1080p60() {
         .property("sender-name", "VRCSender1")
         .build()
         .expect("spout2src is required for the AMD acceptance test");
+    let configured_source = src.clone();
     let chain = build_video_chain(src, &plan, resolved.spec, Platform::Windows)
         .expect("the AMD D3D11 video chain must build");
+
+    // The plan frame rate must be applied before the source starts.
+    assert_eq!(configured_source.property::<u32>("framerate"), fps.as_u32());
 
     let pipeline = gst::Pipeline::new();
     let mux = element(
@@ -88,7 +138,7 @@ fn windows_amd_video_chain_records_1080p60() {
             ("streamable", true.into()),
         ],
     );
-    let output = dir.path().join("amd-1080p60.mp4");
+    let output = dir.path().join(filename);
     let sink = element(
         "filesink",
         &[("location", gst::glib::Value::from(output.to_str().unwrap()))],
@@ -97,7 +147,7 @@ fn windows_amd_video_chain_records_1080p60() {
     pipeline.add_many([&mux, &sink]).unwrap();
     gst::Element::link_many([chain.bin.upcast_ref(), &mux, &sink]).unwrap();
 
-    // `spout2src` is live, so stop after two seconds of encoded frames.
+    // `spout2src` is live, so stop after the requested encoded frames.
     let count = Arc::new(AtomicUsize::new(0));
     let eos_sent = Arc::new(AtomicBool::new(false));
     let pipeline_weak = pipeline.downgrade();
@@ -105,8 +155,8 @@ fn windows_amd_video_chain_records_1080p60() {
     let probe_eos_sent = Arc::clone(&eos_sent);
     let pad = chain.bin.static_pad("src").unwrap();
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        let frames = probe_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if frames >= 120 && !probe_eos_sent.swap(true, Ordering::SeqCst) {
+        let encoded = probe_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if encoded >= frames && !probe_eos_sent.swap(true, Ordering::SeqCst) {
             if let Some(pipeline) = pipeline_weak.upgrade() {
                 let _ = pipeline.send_event(gst::event::Eos::new());
             }
@@ -125,8 +175,8 @@ fn windows_amd_video_chain_records_1080p60() {
     assert_eq!(message.type_(), gst::MessageType::Eos);
     pipeline.set_state(gst::State::Null).unwrap();
     assert!(
-        count.load(Ordering::SeqCst) >= 120,
-        "the chain must encode at least two seconds of frames"
+        count.load(Ordering::SeqCst) >= frames,
+        "the chain must encode at least {frames} frames"
     );
 
     let json = ffprobe_json(&output);
@@ -135,7 +185,7 @@ fn windows_amd_video_chain_records_1080p60() {
     assert_eq!(video["profile"], "High");
     assert_eq!(video["width"], 1920);
     assert_eq!(video["height"], 1080);
-    assert_eq!(video["r_frame_rate"], "60/1");
+    assert_eq!(video["r_frame_rate"], expected_rate);
     assert_eq!(video["color_space"], "bt709");
     assert_eq!(video["color_range"], "tv");
 }

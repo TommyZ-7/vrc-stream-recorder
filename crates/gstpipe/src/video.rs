@@ -142,6 +142,11 @@ pub fn build_video_chain(
             elements.push(make_element("vulkanupload")?);
         }
         Conversion::D3d11 => {
+            // Pin the full-range BGRA source before the converter. Without
+            // this, the downstream NV12 `range=limited` filter can propagate
+            // upstream and make `d3d11convert` interpret full-range camera
+            // pixels as limited-range samples.
+            elements.push(source_caps_filter()?);
             elements.push(make_element("d3d11convert")?);
         }
         Conversion::D3d11Upload => {
@@ -202,13 +207,13 @@ pub fn build_video_chain(
 
 /// Choose the converter chain for `encoder` on `platform`.
 ///
-/// On Windows, `spout2src` delivers D3D11 textures to every hardware encoder
-/// through `d3d11convert`; the x264 fallback downloads them to system memory.
-/// A system-memory source (for example a test pattern) is uploaded before the
-/// hardware conversion instead.
+/// On Windows, a zero-copy encoder consumes D3D11 textures through
+/// `d3d11convert`; software or non-zero-copy encoders download them to system
+/// memory. A system-memory source (for example a test pattern) is uploaded
+/// before the hardware conversion instead.
 fn conversion_for(encoder: &EncoderSpec, platform: Platform, source_is_d3d11: bool) -> Conversion {
     if platform == Platform::Windows {
-        return if encoder.id == EncoderId::X264 {
+        return if !encoder.hardware || !encoder.zero_copy {
             if source_is_d3d11 {
                 Conversion::D3d11Download
             } else {
@@ -227,6 +232,35 @@ fn conversion_for(encoder: &EncoderSpec, platform: Platform, source_is_d3d11: bo
         EncoderId::Vulkan => Conversion::Vulkan,
         _ => Conversion::Software,
     }
+}
+
+/// Capsfilter that keeps the Spout2 BGRA source in full-range BT.709 before
+/// `d3d11convert`.
+///
+/// Spout2 camera output is full-range RGB. The converter's output capsfilter
+/// carries the plan range (limited by default); without this source-side pin,
+/// GStreamer can propagate that limited range upstream and the converter would
+/// scale full-range pixels as if they were already limited.
+fn source_caps_filter() -> Result<gst::Element, StartError> {
+    let element = make_element("capsfilter")?;
+    element.set_property("caps", source_caps());
+    Ok(element)
+}
+
+/// Full-range BGRA/RGBA D3D11 caps expected from `spout2src`.
+///
+/// Format, size, and frame rate stay unconstrained so the source keeps its
+/// negotiated values; `range=full` and `colorimetry=bt709` are the color
+/// contract for the converter.
+fn source_caps() -> gst::Caps {
+    let structure = gst::Structure::builder("video/x-raw")
+        .field("range", "full")
+        .field("colorimetry", "bt709")
+        .build();
+
+    gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:D3D11Memory"]))
+        .structure(structure)
+        .build()
 }
 
 /// Set `src.framerate` from the plan when the source exposes an integer
@@ -516,6 +550,20 @@ mod tests {
     }
 
     #[test]
+    fn windows_non_zero_copy_encoders_download_d3d11_textures() {
+        // NVENC is hardware but cannot consume D3D11 memory, so it must take
+        // the system-memory path rather than being treated as x264 by name.
+        assert_eq!(
+            conversion_for(spec(EncoderId::Nv), Platform::Windows, true),
+            Conversion::D3d11Download
+        );
+        assert_eq!(
+            conversion_for(spec(EncoderId::Nv), Platform::Windows, false),
+            Conversion::Software
+        );
+    }
+
+    #[test]
     fn linux_conversion_ignores_the_source_memory() {
         assert_eq!(
             conversion_for(spec(EncoderId::X264), Platform::Linux, true),
@@ -558,6 +606,37 @@ mod tests {
             assert_eq!(structure.get::<String>("range").unwrap(), "limited");
             assert!(caps.features(0).unwrap().contains("memory:D3D11Memory"));
         }
+    }
+
+    #[test]
+    fn spout_source_caps_pin_full_range_bt709() {
+        crate::init().unwrap();
+        let caps = source_caps();
+        let structure = caps.structure(0).unwrap();
+
+        assert_eq!(structure.get::<String>("range").unwrap(), "full");
+        assert_eq!(structure.get::<String>("colorimetry").unwrap(), "bt709");
+        assert!(caps.features(0).unwrap().contains("memory:D3D11Memory"));
+        // The source keeps its negotiated format, size, and frame rate.
+        assert!(structure.get::<String>("format").is_err());
+        assert!(!structure.has_field("width"));
+        assert!(!structure.has_field("height"));
+        assert!(!structure.has_field("framerate"));
+    }
+
+    #[test]
+    fn d3d11_output_range_follows_the_plan() {
+        crate::init().unwrap();
+        let mut config = Config::default();
+        config.output.fps = Fps::Fps60;
+        config.output.resolution_cap = ResolutionCap::P1080;
+        config.output.color_range = ColorRange::Full;
+        let plan = RecordingPlan::from_config(&config, chrono::Local::now(), Path::new("/tmp"))
+            .with_source_size(1920, 1080);
+
+        let caps = raw_caps(&plan, Conversion::D3d11);
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.get::<String>("range").unwrap(), "full");
     }
 
     #[test]

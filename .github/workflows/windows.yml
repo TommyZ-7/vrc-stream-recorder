@@ -29,6 +29,17 @@ jobs:
       # Plan 1's app_shell test imports the Linux-only LinuxPaths. Windows
       # tests arrive with task W11, so W1 compiles the workspace only.
       - run: cargo check --workspace
+      - name: Compile Windows integration tests
+        shell: pwsh
+        run: |
+          # `cargo check` does not build integration-test targets. Compile the
+          # gstpipe Windows tests (including the ignored AMD acceptance tests)
+          # so Windows-only test code cannot rot. Runtime tests stay off until
+          # W11 provides the app-level Windows harness.
+          cargo test -p vrc-gstpipe --no-run -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "gstpipe Windows integration tests did not compile: $LASTEXITCODE"
+          }
       - name: Build spout2src GStreamer plugin
         run: cargo build -p vrc-spout2src
       - name: Inspect spout2src plugin

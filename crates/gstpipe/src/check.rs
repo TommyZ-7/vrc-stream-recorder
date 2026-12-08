@@ -40,6 +40,7 @@ const LINUX_REQUIRED: &[&str] = &[
 const WINDOWS_REQUIRED: &[&str] = &[
     "wasapi2src",
     "d3d11convert",
+    "d3d11download",
     "mfh264enc",
     "x264enc",
     "videoconvert",
@@ -62,8 +63,8 @@ const WINDOWS_REQUIRED: &[&str] = &[
 /// Hardware encoders and GPU converters that improve Linux performance.
 const LINUX_OPTIONAL: &[&str] = &["vapostproc", "vah264enc", "nvh264enc", "vulkanh264enc"];
 
-/// Hardware encoders that improve Windows performance.
-const WINDOWS_OPTIONAL: &[&str] = &["nvd3d11h264enc", "amfh264enc", "qsvh264enc"];
+/// Hardware encoders and GPU upload used by improved Windows paths.
+const WINDOWS_OPTIONAL: &[&str] = &["nvd3d11h264enc", "amfh264enc", "qsvh264enc", "d3d11upload"];
 
 /// Initialize GStreamer.
 ///
@@ -171,6 +172,9 @@ mod tests {
         assert!(required_elements(Platform::Linux).contains(&"pipewiresrc"));
         assert!(required_elements(Platform::Linux).contains(&"pulsesrc"));
         assert!(required_elements(Platform::Windows).contains(&"wasapi2src"));
+        assert!(required_elements(Platform::Windows).contains(&"d3d11convert"));
+        assert!(required_elements(Platform::Windows).contains(&"d3d11download"));
+        assert!(!required_elements(Platform::Windows).contains(&"d3d11upload"));
     }
 
     #[test]
@@ -200,7 +204,7 @@ mod tests {
         );
         assert_eq!(
             optional_elements(Platform::Windows),
-            ["nvd3d11h264enc", "amfh264enc", "qsvh264enc"].as_slice()
+            ["nvd3d11h264enc", "amfh264enc", "qsvh264enc", "d3d11upload"].as_slice()
         );
     }
 
