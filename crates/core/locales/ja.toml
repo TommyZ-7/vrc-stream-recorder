@@ -24,6 +24,7 @@
 "notify.busy" = "レコーダーは処理中です"
 "notify.invalid_config" = "設定が無効です"
 "notify.save_failed" = "設定を保存できませんでした"
+"notify.osc_unavailable" = "OSC を利用できません（{detail}）"
 
 "chatbox.start" = "録画を開始しました"
 "chatbox.stop" = "録画を停止しました"

@@ -276,6 +276,7 @@ pub struct Shell {
     osc: Option<OscService>,
     osc_tx: Option<Sender<OscEvent>>,
     osc_config: OscConfig,
+    osc_startup_error: Option<OscError>,
     first_run: bool,
     launched_by_autostart: bool,
     quit: bool,
@@ -319,6 +320,7 @@ impl Shell {
             osc: None,
             osc_tx: None,
             osc_config,
+            osc_startup_error: None,
             first_run,
             launched_by_autostart: false,
             quit: false,
@@ -362,6 +364,7 @@ impl Shell {
             osc: None,
             osc_tx: None,
             osc_config,
+            osc_startup_error: None,
             first_run,
             launched_by_autostart: autostart,
             quit: false,
@@ -433,6 +436,13 @@ impl Shell {
         self
     }
 
+    /// Remember an OSC bind failure from startup so [`Shell::run`] can notify
+    /// the user once the notifier is installed.
+    pub fn with_osc_startup_error(mut self, error: OscError) -> Shell {
+        self.osc_startup_error = Some(error);
+        self
+    }
+
     /// Install the diagnostics buffer shared with the settings window.
     pub fn with_diagnostics(mut self, diagnostics: Arc<Diagnostics>) -> Shell {
         self.diagnostics = diagnostics;
@@ -444,6 +454,7 @@ impl Shell {
         self.start_background_threads();
         self.apply_autostart(self.config.system.autostart);
         self.refresh_tray_from_snapshot();
+        self.notify_pending_osc_startup_error();
 
         if self.should_open_settings_on_start() {
             self.open_settings();
@@ -685,9 +696,24 @@ impl Shell {
     }
 
     fn notify_osc_error(&self, err: &OscError) {
-        let detail = format!("OSC is unavailable: {err}");
-        log::warn!("{detail}");
-        self.notify(&Notification::Other(detail));
+        let detail = err.to_string();
+        let message = {
+            let i18n = self
+                .i18n
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            osc_unavailable_message(&i18n, &detail)
+        };
+        log::warn!("{message}");
+        self.notify(&Notification::Other(message));
+    }
+
+    /// Notify once about an OSC bind failure during application startup.
+    fn notify_pending_osc_startup_error(&mut self) {
+        let Some(err) = self.osc_startup_error.take() else {
+            return;
+        };
+        self.notify_osc_error(&err);
     }
 
     /// Apply effects that queued while the settings window blocked the shell.
@@ -859,6 +885,11 @@ fn spawn_ipc_listener(
     })
 }
 
+/// Build the localized notification for an OSC startup or restart failure.
+pub fn osc_unavailable_message(i18n: &I18n, detail: &str) -> String {
+    i18n.tf("notify.osc_unavailable", &[("detail", detail)])
+}
+
 /// Resolve the configured UI language against the OS locale.
 fn resolve_language(setting: Language) -> Language {
     Language::resolve(setting, sys_locale::get_locale().as_deref())
@@ -908,6 +939,12 @@ impl AppPaths for TestPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vrc_test_support::fake::FakeNotifier;
+
+    fn unused_local_port() -> u16 {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
+    }
 
     #[test]
     fn ui_action_bridge_maps_actions_and_ignores_close() {
@@ -1033,10 +1070,11 @@ mod tests {
             .unwrap();
         let (osc_tx, _osc_rx) = unbounded();
         let mut shell = Shell::for_test(dir.path(), false).with_osc(None, osc_tx);
+        let listen_port = unused_local_port();
 
         let disabled = OscConfig {
             enabled: false,
-            listen_port: 0,
+            listen_port,
             vrchat_input_port: receiver.local_addr().unwrap().port(),
             chatbox: false,
             ..OscConfig::default()
@@ -1048,12 +1086,19 @@ mod tests {
         shell.config.osc = enabled.clone();
         shell.restart_osc_if_changed();
         assert!(shell.osc.is_some(), "enabling OSC must start the service");
+        assert_eq!(shell.osc.as_ref().unwrap().local_addr().port(), listen_port);
 
-        // A non-port change must restart the listener on the same port.
+        // A non-port change must restart the listener on the same concrete
+        // port, proving the old listener released it first.
         enabled.chatbox = true;
         shell.config.osc = enabled.clone();
         shell.restart_osc_if_changed();
         assert!(shell.osc.is_some());
+        assert_eq!(
+            shell.osc.as_ref().unwrap().local_addr().port(),
+            listen_port,
+            "the restarted listener must reuse the configured port"
+        );
         shell.osc.as_ref().unwrap().chatbox("restarted");
         let mut buffer = [0_u8; 1024];
         let (len, _) = receiver.recv_from(&mut buffer).unwrap();
@@ -1081,5 +1126,46 @@ mod tests {
         assert!(shell.osc.is_none(), "disabling OSC must stop the service");
 
         shell.shutdown();
+    }
+
+    #[test]
+    fn osc_startup_error_notifies_the_user_from_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = FakeNotifier::default();
+        let error = OscError::Bind {
+            port: 9001,
+            source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use"),
+        };
+
+        // The autostart flag suppresses the first-run settings window; the
+        // test shell's effects channel is already closed, so `run` exits the
+        // event loop immediately after applying startup notifications.
+        let shell = Shell::for_test(dir.path(), true)
+            .with_notifier(Box::new(notifier.clone()))
+            .with_osc_startup_error(error);
+        let _ = shell.run();
+
+        let notifications = notifier.notifications();
+        assert_eq!(notifications.len(), 1);
+        let Notification::Other(message) = &notifications[0] else {
+            panic!("expected an OSC notification, got {:?}", notifications[0]);
+        };
+        assert!(
+            message.starts_with("OSC is unavailable:"),
+            "the user-facing message must be localized, got {message:?}"
+        );
+    }
+
+    #[test]
+    fn osc_unavailable_message_is_localized() {
+        let detail = "bind failed";
+        assert_eq!(
+            osc_unavailable_message(&I18n::new(Language::En), detail),
+            "OSC is unavailable: bind failed"
+        );
+        assert_eq!(
+            osc_unavailable_message(&I18n::new(Language::Ja), detail),
+            "OSC を利用できません（bind failed）"
+        );
     }
 }

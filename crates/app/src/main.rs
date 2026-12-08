@@ -97,16 +97,16 @@ fn run_app(args: AppArgs) -> ExitCode {
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
-    let osc_service = if config.osc.enabled {
+    let (osc_service, osc_startup_error) = if config.osc.enabled {
         match OscService::start(config.osc.clone(), osc_tx.clone()) {
-            Ok(service) => Some(service),
+            Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");
-                None
+                (None, Some(err))
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
@@ -124,6 +124,10 @@ fn run_app(args: AppArgs) -> ExitCode {
     .with_osc(osc_service, osc_tx)
     .with_diagnostics(diagnostics)
     .with_launched_by_autostart(args.autostart);
+
+    if let Some(err) = osc_startup_error {
+        shell = shell.with_osc_startup_error(err);
+    }
 
     let i18n = shell.i18n_handle();
     shell = shell.with_notifier(Box::new(LinuxNotifier::new(i18n.clone())));

@@ -9,5 +9,6 @@ repository.workspace = true
 [dependencies]
 vrc-core = { path = "../core" }
 crossbeam-channel.workspace = true
+log.workspace = true
 rosc.workspace = true
 thiserror.workspace = true

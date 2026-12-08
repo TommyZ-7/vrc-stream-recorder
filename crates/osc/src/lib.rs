@@ -54,6 +54,9 @@ const PARAMETER_PREFIX: &str = "/avatar/parameters/";
 const CHATBOX_ADDRESS: &str = "/chatbox/input";
 /// Time to wait for a packet before checking the stop flag.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
+/// Backoff after an unexpected receive error so a persistent failure does not
+/// spin the listener thread.
+const ERROR_BACKOFF: Duration = Duration::from_millis(200);
 /// Default initial grace period before parameter changes are acted on.
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 
@@ -310,15 +313,42 @@ fn listen_loop(
                     handle_packet(&packet, &config, &mut tracker, &tx);
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => break,
+            Err(err) => match listener_error_action(err.kind(), stop.load(Ordering::SeqCst)) {
+                ListenerErrorAction::Ignore => {}
+                ListenerErrorAction::Retry => {
+                    log::warn!("OSC listener receive error: {err}; retrying");
+                    thread::sleep(ERROR_BACKOFF);
+                }
+                ListenerErrorAction::Stop => break,
+            },
         }
+    }
+}
+
+/// What the listener thread should do after a `recv_from` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerErrorAction {
+    /// Expected timeout while checking the stop flag.
+    Ignore,
+    /// Transient failure: log, back off, and keep the service alive.
+    Retry,
+    /// Shutdown was requested while handling the error.
+    Stop,
+}
+
+/// Classify a receive error without touching the socket or sleeping.
+fn listener_error_action(kind: std::io::ErrorKind, stopping: bool) -> ListenerErrorAction {
+    if stopping {
+        ListenerErrorAction::Stop
+    } else if matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    ) {
+        ListenerErrorAction::Ignore
+    } else {
+        ListenerErrorAction::Retry
     }
 }
 
@@ -714,6 +744,37 @@ mod tests {
 
         assert_send_sync::<OscService>();
         assert_event::<OscEvent>();
+    }
+
+    #[test]
+    fn listener_errors_back_off_instead_of_killing_the_service() {
+        use std::io::ErrorKind;
+
+        assert_eq!(
+            listener_error_action(ErrorKind::WouldBlock, false),
+            ListenerErrorAction::Ignore
+        );
+        assert_eq!(
+            listener_error_action(ErrorKind::TimedOut, false),
+            ListenerErrorAction::Ignore
+        );
+        assert_eq!(
+            listener_error_action(ErrorKind::Interrupted, false),
+            ListenerErrorAction::Ignore
+        );
+        assert_eq!(
+            listener_error_action(ErrorKind::Other, false),
+            ListenerErrorAction::Retry,
+            "an unexpected error such as ENOBUFS must not stop the listener"
+        );
+        assert_eq!(
+            listener_error_action(ErrorKind::Other, true),
+            ListenerErrorAction::Stop
+        );
+        assert_eq!(
+            listener_error_action(ErrorKind::WouldBlock, true),
+            ListenerErrorAction::Stop
+        );
     }
 
     #[test]

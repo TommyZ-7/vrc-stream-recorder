@@ -219,6 +219,7 @@ mod tests {
             "notify.busy",
             "notify.invalid_config",
             "notify.save_failed",
+            "notify.osc_unavailable",
             "chatbox.start",
             "chatbox.stop",
         ];
