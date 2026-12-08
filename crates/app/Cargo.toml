@@ -1,0 +1,17 @@
+[package]
+name = "vrc-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vrc-core = { path = "../core" }
+vrc-platform = { path = "../platform" }
+vrc-gstpipe = { path = "../gstpipe" }
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+vrc-test-support = { path = "../test-support" }

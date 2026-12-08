@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Synchronous recording controller.
+//!
+//! [`Controller::handle`] runs every preflight check, builds the pipeline
+//! request, and drives the recording engine. It returns [`SideEffect`] values
+//! instead of touching the tray, OSC, or UI directly, so the app shell owns
+//! those integrations and tests can assert on exactly what was requested.
+
+use std::path::PathBuf;
+
+use vrc_core::config::Config;
+use vrc_core::encoder::Platform;
+use vrc_core::error::{FinalizeError, StartError};
+use vrc_core::i18n::I18n;
+use vrc_core::plan::RecordingPlan;
+use vrc_core::state::{
+    AppSnapshot, ErrorKind, ErrorState, RecordingSession, ResolvedPath, StartStep, State,
+    StopReason,
+};
+use vrc_gstpipe::audio::build_audio_tracks;
+use vrc_gstpipe::encoder::resolve_encoders;
+use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
+use vrc_platform::audio::{
+    AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
+};
+use vrc_platform::{AppPaths, VideoInput};
+
+use crate::commands::{Command, StopOrigin};
+
+/// Bytes in one GiB.
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Everything the controller needs from the outside world.
+pub struct ControllerDeps {
+    /// Settings loaded at startup.
+    pub config: Config,
+    /// Platform directories.
+    pub paths: Box<dyn AppPaths>,
+    /// VRChat camera capture.
+    pub video: Box<dyn VideoInput>,
+    /// VRChat application audio capture.
+    pub vrchat_audio: Box<dyn AudioInput>,
+    /// Microphone capture.
+    pub mic_audio: Box<dyn AudioInput>,
+    /// Recording engine.
+    pub engine: Box<dyn RecordingEngine>,
+    /// Desktop notifications.
+    pub notifier: Box<dyn Notifier>,
+    /// OSC output.
+    pub osc: Box<dyn OscSink>,
+    /// Time source.
+    pub clock: Box<dyn Clock>,
+    /// Free-space probe.
+    pub disk: Box<dyn DiskSpace>,
+}
+
+/// Something the app shell must do after handling a command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SideEffect {
+    /// Show a desktop notification.
+    Notify(Notification),
+    /// Set VRChat's OSC record toggle.
+    OscRecord(bool),
+    /// Send a message to VRChat's chatbox.
+    Chatbox(String),
+    /// The snapshot changed and the tray/UI must refresh.
+    SnapshotChanged,
+    /// Open or focus the settings window.
+    ShowSettings,
+    /// Open a folder in the file manager.
+    OpenFolder(PathBuf),
+    /// Stop the event loop and exit the application.
+    Quit,
+}
+
+/// Synchronous controller driving the recorder state machine.
+pub struct Controller {
+    config: Config,
+    paths: Box<dyn AppPaths>,
+    video: Box<dyn VideoInput>,
+    vrchat_audio: Box<dyn AudioInput>,
+    mic_audio: Box<dyn AudioInput>,
+    engine: Box<dyn RecordingEngine>,
+    _notifier: Box<dyn Notifier>,
+    _osc: Box<dyn OscSink>,
+    _clock: Box<dyn Clock>,
+    disk: Box<dyn DiskSpace>,
+    state: State,
+    last_error: Option<ErrorState>,
+    resolved: Option<ResolvedPath>,
+}
+
+impl Controller {
+    /// Create an idle controller from its dependencies.
+    pub fn new(deps: ControllerDeps) -> Controller {
+        Controller {
+            config: deps.config,
+            paths: deps.paths,
+            video: deps.video,
+            vrchat_audio: deps.vrchat_audio,
+            mic_audio: deps.mic_audio,
+            engine: deps.engine,
+            _notifier: deps.notifier,
+            _osc: deps.osc,
+            _clock: deps.clock,
+            disk: deps.disk,
+            state: State::Idle,
+            last_error: None,
+            resolved: None,
+        }
+    }
+
+    /// Handle one command and return the effects the app shell must apply.
+    pub fn handle(&mut self, cmd: Command) -> Vec<SideEffect> {
+        match cmd {
+            Command::Start { .. } => self.start(),
+            Command::Stop { origin } => self.stop(origin),
+            Command::Quit => self.quit(),
+            Command::SaveConfig(config) => self.save_config(config),
+            Command::ShowSettings => vec![SideEffect::ShowSettings],
+            Command::OpenOutputFolder => vec![SideEffect::OpenFolder(self.output_dir())],
+            Command::CheckUpdate | Command::ApplyUpdate => Vec::new(),
+            Command::Tick => self.tick(),
+        }
+    }
+
+    /// Snapshot of the controller state for the tray and settings window.
+    pub fn snapshot(&self) -> AppSnapshot {
+        AppSnapshot {
+            state: self.state.clone(),
+            last_error: self.last_error.clone(),
+            resolved: self.resolved.clone(),
+            language: self.config.system.language,
+            pending_update: None,
+        }
+    }
+
+    fn start(&mut self) -> Vec<SideEffect> {
+        if !matches!(&self.state, State::Idle | State::Error(_)) {
+            return vec![SideEffect::Notify(Notification::Other(
+                "a recording is already starting or running".into(),
+            ))];
+        }
+
+        match self.preflight_and_start() {
+            Ok(session) => {
+                self.last_error = None;
+                self.resolved = Some(session.resolved.clone());
+                self.state = State::Recording(session);
+
+                let mut effects = vec![SideEffect::OscRecord(true)];
+                if self.config.osc.chatbox {
+                    effects.push(SideEffect::Chatbox(self.chatbox_text("chatbox.start")));
+                }
+                effects.push(SideEffect::SnapshotChanged);
+                effects
+            }
+            Err(err) => self.fail_start(err),
+        }
+    }
+
+    /// Run the preflight checks in order and start the engine.
+    fn preflight_and_start(&mut self) -> Result<RecordingSession, StartError> {
+        self.state = State::Starting(StartStep::CheckVideo);
+        let info = self.video.probe()?;
+
+        self.state = State::Starting(StartStep::CheckAudio);
+        let vrchat_cfg = self.vrchat_config();
+        let mic_cfg = self.mic_config();
+        if vrchat_cfg.enabled {
+            let probe = self.vrchat_audio.probe(&vrchat_cfg)?;
+            if !probe.available {
+                return Err(StartError::AudioUnavailable(probe.description));
+            }
+        }
+        if mic_cfg.enabled {
+            let probe = self.mic_audio.probe(&mic_cfg)?;
+            if !probe.available {
+                return Err(StartError::AudioUnavailable(probe.description));
+            }
+        }
+
+        self.state = State::Starting(StartStep::CheckDisk);
+        let output_dir = self.output_dir();
+        std::fs::create_dir_all(&output_dir).map_err(|err| {
+            StartError::OutputDirUnavailable(format!("{}: {err}", output_dir.display()))
+        })?;
+        let available = self
+            .disk
+            .available(&output_dir)
+            .map_err(|err| StartError::Other(format!("failed to check free disk space: {err}")))?;
+        let required_gb = self.config.system.disk_threshold_gb.saturating_add(1);
+        let required = u64::from(required_gb) * GIB;
+        if available < required {
+            return Err(StartError::DiskSpaceLow {
+                available_gb: available as f64 / GIB as f64,
+                required_gb,
+            });
+        }
+
+        let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
+            .with_source_size(info.width, info.height);
+
+        self.state = State::Starting(StartStep::ProbeEncoder);
+        let encoders = resolve_encoders(&self.config.output, &info, host_platform());
+        if encoders.is_empty() {
+            return Err(if self.config.output.encoder.is_auto() {
+                StartError::Other("no usable encoder was found".into())
+            } else {
+                StartError::EncoderUnavailable(
+                    self.config
+                        .output
+                        .encoder
+                        .factory()
+                        .unwrap_or("configured encoder")
+                        .into(),
+                )
+            });
+        }
+
+        self.state = State::Starting(StartStep::BuildPipeline);
+        let video = self.video.build_src(&info)?;
+        let vrchat_spec = if vrchat_cfg.enabled {
+            Some(self.vrchat_audio.build_src(&vrchat_cfg)?)
+        } else {
+            None
+        };
+        let mic_spec = if mic_cfg.enabled {
+            Some(self.mic_audio.build_src(&mic_cfg)?)
+        } else {
+            None
+        };
+        let audio = build_audio_tracks(vrchat_spec, mic_spec, self.config.audio.track_layout)?;
+
+        self.state = State::Starting(StartStep::OpenFile);
+        let request = StartRequest {
+            plan,
+            video,
+            audio,
+            encoders,
+            platform: host_platform(),
+        };
+        self.engine.start(request)
+    }
+
+    fn fail_start(&mut self, err: StartError) -> Vec<SideEffect> {
+        let detail = err.detail();
+        let error = ErrorState {
+            kind: ErrorKind::Start,
+            message_key: err.message_key(),
+            detail: detail.clone(),
+        };
+        self.last_error = Some(error.clone());
+        self.state = State::Error(error);
+
+        vec![
+            SideEffect::Notify(Notification::StartFailed(detail)),
+            SideEffect::OscRecord(false),
+            SideEffect::SnapshotChanged,
+        ]
+    }
+
+    fn stop(&mut self, origin: StopOrigin) -> Vec<SideEffect> {
+        if !self.state.is_recording() {
+            return match &self.state {
+                State::Starting(_) => vec![SideEffect::Notify(Notification::Other(
+                    "a recording is still starting".into(),
+                ))],
+                _ => Vec::new(),
+            };
+        }
+
+        let reason = stop_reason(origin);
+        self.state = State::Stopping(reason);
+
+        match self.engine.stop(reason) {
+            Ok(_) => {
+                self.state = State::Idle;
+
+                let mut effects = vec![SideEffect::OscRecord(false)];
+                if origin_wants_chatbox(origin) && self.config.osc.chatbox {
+                    effects.push(SideEffect::Chatbox(self.chatbox_text("chatbox.stop")));
+                }
+                effects.push(SideEffect::SnapshotChanged);
+                effects
+            }
+            Err(err) => self.fail_finalize(err),
+        }
+    }
+
+    fn fail_finalize(&mut self, err: FinalizeError) -> Vec<SideEffect> {
+        let detail = err.to_string();
+        let error = ErrorState {
+            kind: ErrorKind::Finalize,
+            message_key: err.message_key(),
+            detail: detail.clone(),
+        };
+        self.last_error = Some(error.clone());
+        self.state = State::Error(error);
+
+        vec![
+            SideEffect::Notify(Notification::FinalizeFailed(detail)),
+            SideEffect::OscRecord(false),
+            SideEffect::SnapshotChanged,
+        ]
+    }
+
+    fn quit(&mut self) -> Vec<SideEffect> {
+        let mut effects = if self.state.is_recording() {
+            self.stop(StopOrigin::AppExit)
+        } else if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
+            vec![SideEffect::Notify(Notification::Other(
+                "the recorder is busy".into(),
+            ))]
+        } else {
+            Vec::new()
+        };
+        effects.push(SideEffect::Quit);
+        effects
+    }
+
+    fn tick(&mut self) -> Vec<SideEffect> {
+        for event in self.engine.poll_events() {
+            if let EngineEvent::Error(detail) = event {
+                if !self.state.is_recording() {
+                    continue;
+                }
+
+                let error = ErrorState {
+                    kind: ErrorKind::Runtime,
+                    message_key: "error.other",
+                    detail: detail.clone(),
+                };
+                self.last_error = Some(error.clone());
+                self.state = State::Error(error);
+
+                return vec![
+                    SideEffect::Notify(Notification::Other(detail)),
+                    SideEffect::OscRecord(false),
+                    SideEffect::SnapshotChanged,
+                ];
+            }
+        }
+
+        Vec::new()
+    }
+
+    fn save_config(&mut self, config: Config) -> Vec<SideEffect> {
+        match config.validate() {
+            Ok(()) => {
+                self.config = config;
+                vec![SideEffect::SnapshotChanged]
+            }
+            Err(errors) => {
+                let detail = errors
+                    .iter()
+                    .map(|error| format!("{}: {}", error.field, error.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                vec![SideEffect::Notify(Notification::Other(format!(
+                    "invalid configuration: {detail}"
+                )))]
+            }
+        }
+    }
+
+    fn output_dir(&self) -> PathBuf {
+        if self.config.output.dir.is_empty() {
+            self.paths.default_videos_dir()
+        } else {
+            PathBuf::from(&self.config.output.dir)
+        }
+    }
+
+    fn vrchat_config(&self) -> AudioSourceConfig {
+        AudioSourceConfig {
+            enabled: self.config.audio.vrchat_enabled,
+            source: self.config.audio.vrchat_source.clone(),
+            volume_db: self.config.audio.vrchat_volume_db,
+        }
+    }
+
+    fn mic_config(&self) -> AudioSourceConfig {
+        AudioSourceConfig {
+            enabled: self.config.audio.mic_enabled,
+            source: self.config.audio.mic_source.clone(),
+            volume_db: self.config.audio.mic_volume_db,
+        }
+    }
+
+    fn chatbox_text(&self, key: &str) -> String {
+        I18n::new(self.config.system.language).t(key).to_string()
+    }
+}
+
+/// Reason recorded in the state while stopping.
+fn stop_reason(origin: StopOrigin) -> StopReason {
+    match origin {
+        StopOrigin::Tray | StopOrigin::Ui => StopReason::User,
+        StopOrigin::Osc => StopReason::Osc,
+        StopOrigin::AppExit => StopReason::AppExit,
+        StopOrigin::Auto(reason) => reason,
+    }
+}
+
+/// Whether a stop from `origin` should announce itself in VRChat's chatbox.
+fn origin_wants_chatbox(origin: StopOrigin) -> bool {
+    matches!(origin, StopOrigin::Tray | StopOrigin::Osc | StopOrigin::Ui)
+}
+
+/// Platform the recording pipeline runs on.
+fn host_platform() -> Platform {
+    if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else {
+        Platform::Linux
+    }
+}

@@ -9,3 +9,5 @@ repository.workspace = true
 [dependencies]
 gstreamer.workspace = true
 serde_json.workspace = true
+vrc-core = { path = "../core" }
+vrc-platform = { path = "../platform" }

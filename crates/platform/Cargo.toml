@@ -9,4 +9,5 @@ repository.workspace = true
 [dependencies]
 gstreamer.workspace = true
 thiserror.workspace = true
+fs2.workspace = true
 vrc-core = { path = "../core" }

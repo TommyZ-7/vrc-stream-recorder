@@ -18,6 +18,8 @@ use vrc_core::audio::{LIMITER_RATIO, LIMITER_THRESHOLD, db_to_linear};
 use vrc_core::config::TrackLayout;
 use vrc_core::error::StartError;
 
+pub use vrc_platform::audio::AudioSourceSpec;
+
 use crate::check::aac_factory;
 
 /// Sample rate of the mix and of the encoded track.
@@ -34,20 +36,6 @@ const TRACK_PAD_NAMES: [&str; 3] = ["src_0", "src_1", "src_2"];
 
 /// Name of the silence source used when the mix has no enabled input.
 const MIX_SILENCE_NAME: &str = "silence";
-
-/// One audio source feeding a track.
-pub struct AudioSourceSpec {
-    /// Source element, owned by the audio bin once the chain is built.
-    pub element: gst::Element,
-    /// Gain applied before the mixer.
-    pub volume_db: f32,
-    /// Disabled sources are replaced by silence but keep their handle.
-    pub enabled: bool,
-    /// Source label used in diagnostics.
-    pub name: &'static str,
-    /// Producer handle kept alive for the lifetime of the chain.
-    pub handle: Option<Box<dyn Any + Send>>,
-}
 
 /// Built audio tracks exported as ghost `src` pads in mux order.
 pub struct AudioTrackSet {

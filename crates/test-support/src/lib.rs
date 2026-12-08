@@ -8,6 +8,8 @@ use gst::glib::Value;
 use gst::prelude::*;
 use gstreamer as gst;
 
+pub mod fake;
+
 /// Create an element and set every property in `props`.
 ///
 /// Panics with the element and property name when creation or a property set
