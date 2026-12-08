@@ -113,6 +113,28 @@ impl RealHarness {
         files
     }
 
+    fn wait_for_source_frame(&self) {
+        self.wait_for_frame_count(1);
+    }
+
+    /// Wait for the current source to deliver at least `target` frames without
+    /// polling the controller, so the chain can observe a caps change while the
+    /// engine is still un-polled.
+    fn wait_for_frame_count(&self, target: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let count = self.video.frame_count();
+            if count >= target {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {target} source frames; got {count}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn wait_for_frame(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -178,6 +200,74 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     assert!(ffprobe_json(&files[1])["streams"][0]["codec_name"] == "h264");
     assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
     assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1280);
+}
+
+#[test]
+fn blocked_change_before_first_tick_is_reported() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.wait_for_source_frame(); // deliberately do not Tick/seed yet
+    let before = h.video.frame_count();
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_frame_count(before + 1); // chain observes B and blocks
+    let before = h.video.frame_count();
+    h.video.change_resolution(1920, 1080); // A -> B -> A before any poll
+    h.wait_for_frame_count(before + 1);
+    h.wait_for_files(2);
+    h.wait_for_frame();
+
+    let snapshot = h.controller.snapshot();
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 1);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    let files = h.output_files();
+    assert_eq!(files.len(), 2);
+    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
+    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1920);
+}
+
+#[test]
+fn clustered_changes_use_the_latest_resolution() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.wait_for_source_frame(); // no Tick before the clustered changes
+    let before = h.video.frame_count();
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_frame_count(before + 1);
+    let before = h.video.frame_count();
+    h.video.change_resolution(960, 540);
+    h.wait_for_frame_count(before + 1);
+    h.wait_for_files(2);
+    h.wait_for_frame();
+
+    let snapshot = h.controller.snapshot();
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 1);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    let files = h.output_files();
+    assert_eq!(files.len(), 2);
+    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
+    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 960);
 }
 
 #[test]
