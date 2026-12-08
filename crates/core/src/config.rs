@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_repr::{Deserialize_repr, Serialize_repr};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "VRChat_%Y%m%d_%H%M%S.mp4";
@@ -150,13 +151,12 @@ impl Default for SystemConfig {
 }
 
 /// Frames per second.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+#[repr(u8)]
 pub enum Fps {
-    #[serde(rename = "30")]
-    Fps30,
+    Fps30 = 30,
     #[default]
-    #[serde(rename = "60")]
-    Fps60,
+    Fps60 = 60,
 }
 
 impl Fps {
@@ -174,17 +174,14 @@ impl Fps {
 }
 
 /// Upper bound for the output resolution. The source aspect ratio is kept.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+#[repr(u16)]
 pub enum ResolutionCap {
-    #[serde(rename = "720")]
-    P720,
-    #[serde(rename = "1080")]
-    P1080,
-    #[serde(rename = "1440")]
-    P1440,
+    P720 = 720,
+    P1080 = 1080,
+    P1440 = 1440,
     #[default]
-    #[serde(rename = "2160")]
-    P2160,
+    P2160 = 2160,
 }
 
 impl ResolutionCap {
@@ -279,15 +276,13 @@ impl EncoderId {
 }
 
 /// Number of audio tracks in the output.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
+#[repr(u8)]
 pub enum TrackLayout {
     #[default]
-    #[serde(rename = "1")]
-    One,
-    #[serde(rename = "2")]
-    Two,
-    #[serde(rename = "3")]
-    Three,
+    One = 1,
+    Two = 2,
+    Three = 3,
 }
 
 /// UI language.
@@ -555,6 +550,23 @@ mod tests {
         let text = c.to_toml().unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded, c);
+    }
+
+    #[test]
+    fn numeric_enums_serialize_as_bare_integers() {
+        let text = Config::default().to_toml().unwrap();
+        assert!(text.contains("fps = 60"), "{text}");
+        assert!(text.contains("resolution_cap = 2160"), "{text}");
+        assert!(text.contains("track_layout = 1"), "{text}");
+
+        let mut c = Config::default();
+        c.output.fps = Fps::Fps30;
+        c.output.resolution_cap = ResolutionCap::P1080;
+        c.audio.track_layout = TrackLayout::Two;
+        let text = c.to_toml().unwrap();
+        assert!(text.contains("fps = 30"), "{text}");
+        assert!(text.contains("resolution_cap = 1080"), "{text}");
+        assert!(text.contains("track_layout = 2"), "{text}");
     }
 
     #[test]
