@@ -437,6 +437,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrc-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+]
+
+[[package]]
 name = "wasm-bindgen"
 version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
