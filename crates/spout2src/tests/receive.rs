@@ -125,6 +125,8 @@ fn receives_1080p_bgra_frames() {
         std::env::set_var("GST_PLUGIN_PATH_1_0", &search_path);
         std::env::set_var("GST_REGISTRY", &registry);
         std::env::set_var("GST_REGISTRY_1_0", &registry);
+        // GST_PLUGIN_SYSTEM_PATH is deliberately left alone: d3d11convert,
+        // fakesink, and the core elements come from the GStreamer install.
     }
 
     gst::init().expect("GStreamer initialization");

@@ -51,6 +51,13 @@ struct _GstSpout2Src
   GstClockID clock_id;
   gboolean flushing;
   guint64 frame_index;
+
+  /* Spout frame counting is only usable when the Spout registry setting is
+   * enabled and the sender actually increments its counter. When it is not
+   * usable, last-frame-time means "last successful receive tick" rather than
+   * "last distinct sender frame". */
+  gboolean frame_count_available;
+  gint64 last_sender_frame;
 };
 
 G_END_DECLS

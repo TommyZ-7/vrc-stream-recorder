@@ -10,10 +10,11 @@
  *   - create() ticks at the requested frame rate, receives the newest sender
  *     texture into a GstD3D11Memory buffer, and repeats the previous buffer
  *     when the sender has no new frame.
- *   - last-frame-time is updated only when SpoutDX reports a new sender
- *     frame. A sender that disappears therefore keeps producing the last
- *     frame while the property stops advancing, which lets the controller
- *     watchdog stop the recording after its timeout.
+ *   - last-frame-time advances when a usable Spout frame counter advances.
+ *     With the default uncounted Spout configuration it advances on each
+ *     successful receive tick instead, because Spout cannot distinguish an
+ *     idle sender from a fresh frame. It stops advancing when the sender
+ *     disappears, so the controller watchdog still works.
  *
  * SpoutDX::ReceiveTexture(ID3D11Texture2D **) performs the sender texture
  * keyed-mutex AcquireSync/ReleaseSync around CopyResource internally. This
@@ -24,6 +25,8 @@
 
 #include <d3d11.h>
 #include <dxgi.h>
+
+#include <cstring>
 
 #include "spout2src.h"
 
@@ -96,11 +99,12 @@ gst_spout2_src_video_format_from_dxgi (DWORD dxgi_format)
       return GST_VIDEO_FORMAT_RGBA;
     case DXGI_FORMAT_B8G8R8X8_UNORM:
       return GST_VIDEO_FORMAT_BGRx;
-      /* SpoutDX maps the legacy D3D9 formats 21/22 to BGRA/BGRx. */
+      /* SpoutDX maps the legacy D3D9 formats 21/22 to
+       * DXGI_FORMAT_B8G8R8A8_UNORM when it opens the shared texture, so both
+       * must be advertised as BGRA or CopyResource fails on a format mismatch. */
     case 21:
-      return GST_VIDEO_FORMAT_BGRA;
     case 22:
-      return GST_VIDEO_FORMAT_BGRx;
+      return GST_VIDEO_FORMAT_BGRA;
     default:
       return GST_VIDEO_FORMAT_UNKNOWN;
   }
@@ -133,6 +137,8 @@ gst_spout2_src_clear_runtime (GstSpout2Src * src)
   src->height = 0;
   src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
   src->frame_index = 0;
+  src->frame_count_available = FALSE;
+  src->last_sender_frame = -1;
   gst_video_info_init (&src->info);
 }
 
@@ -164,7 +170,9 @@ gst_spout2_src_class_init (GstSpout2SrcClass * klass)
 
   g_object_class_install_property (gobject_class, PROP_LAST_FRAME_TIME,
       g_param_spec_uint64 ("last-frame-time", "Last frame time",
-          "Monotonic time of the last received sender frame, or 0 if none",
+          "Monotonic time of the last received sender frame. When the sender "
+          "does not provide Spout frame counting, this is the last successful "
+          "receive tick instead; 0 means no frame yet",
           0, G_MAXUINT64, 0,
           (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
 
@@ -214,6 +222,8 @@ gst_spout2_src_init (GstSpout2Src * src)
   src->clock_id = NULL;
   src->flushing = FALSE;
   src->frame_index = 0;
+  src->frame_count_available = FALSE;
+  src->last_sender_frame = -1;
   gst_video_info_init (&src->info);
 
   gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
@@ -355,8 +365,24 @@ gst_spout2_src_set_caps (GstBaseSrc * basesrc, GstCaps * caps)
   src->info = info;
   src->fps_n = (guint) fps_n;
   src->fps_d = (guint) fps_d;
-  src->period =
-      gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+  GST_OBJECT_LOCK (src);
+  {
+    GstClockTime period =
+        gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+    if (period != src->period) {
+      /* A periodic clock ID keeps its original interval. Drop it so the next
+       * create() rebuilds the tick schedule with the negotiated period. */
+      if (src->clock_id != NULL) {
+        gst_clock_id_unschedule (src->clock_id);
+        gst_clock_id_unref (src->clock_id);
+        src->clock_id = NULL;
+      }
+      src->period = period;
+    }
+  }
+  GST_OBJECT_UNLOCK (src);
 
   gst_base_src_set_blocksize (basesrc, GST_VIDEO_INFO_SIZE (&info));
 
@@ -532,9 +558,20 @@ gst_spout2_src_start (GstBaseSrc * basesrc)
   GST_OBJECT_UNLOCK (src);
   src->flushing = FALSE;
   src->frame_index = 0;
+  src->frame_count_available = FALSE;
+  src->last_sender_frame = -1;
   src->fps_n = CLAMP (src->framerate, 30, 60);
   src->fps_d = 1;
   src->period = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+  if (src->sender_name == NULL || src->sender_name[0] == '\0' ||
+      strlen (src->sender_name) >= 256) {
+    GST_ELEMENT_ERROR (src, RESOURCE, OPEN_READ,
+        ("Invalid Spout sender name"),
+        ("The sender name must be 1..255 bytes; SpoutDX copies it into a "
+            "256-byte buffer."));
+    goto error;
+  }
 
   src->receiver = new spoutDX ();
   src->receiver->SetReceiverName (src->sender_name);
@@ -645,9 +682,15 @@ error:
     src->receiver = NULL;
   }
   gst_clear_object (&src->device);
+  GST_OBJECT_LOCK (src);
+  src->adapter_luid = 0;
+  src->last_frame_time = 0;
+  GST_OBJECT_UNLOCK (src);
   src->width = 0;
   src->height = 0;
   src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
+  src->frame_count_available = FALSE;
+  src->last_sender_frame = -1;
   return FALSE;
 }
 
@@ -782,9 +825,14 @@ gst_spout2_src_wait_for_tick (GstSpout2Src * src)
   }
 
   ret = gst_clock_id_wait (id, NULL);
+  while (ret == GST_CLOCK_EARLY) {
+    /* A clock adjustment can wake a periodic ID before its tick. Wait for the
+     * real tick instead of producing a catch-up burst. */
+    ret = gst_clock_id_wait (id, NULL);
+  }
   gst_clock_id_unref (id);
 
-  return ret == GST_CLOCK_OK || ret == GST_CLOCK_EARLY;
+  return ret == GST_CLOCK_OK;
 }
 
 static gboolean
@@ -885,6 +933,21 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
      * the device lock; hold it while SpoutDX copies into our texture. */
     gst_d3d11_device_lock (src->device);
 
+    if (src->last_buffer == NULL) {
+      /* SpoutDX does not report a keyed-mutex timeout separately from a
+       * successful receive. Clear the first destination so that even a rare
+       * skipped copy cannot publish uninitialised GPU memory. */
+      ID3D11RenderTargetView *rtv =
+          gst_d3d11_memory_get_render_target_view (GST_D3D11_MEMORY_CAST
+          (mem), 0);
+      if (rtv != NULL) {
+        const FLOAT black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+        context = gst_d3d11_device_get_device_context_handle (src->device);
+        context->ClearRenderTargetView (rtv, black);
+      }
+    }
+
     new_frame = FALSE;
     have_output = FALSE;
     connected = src->receiver->ReceiveTexture (&dst);
@@ -892,6 +955,8 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
       if (src->receiver->IsUpdated ()) {
         /* The sender connected or its shared texture changed. Consume the
          * update flag and retry once so ReceiveTexture can copy a frame. */
+        src->frame_count_available = FALSE;
+        src->last_sender_frame = -1;
         if (!gst_spout2_src_sender_format_matches (src)) {
           gst_d3d11_device_unlock (src->device);
           GST_ELEMENT_ERROR (src, STREAM, FORMAT,
@@ -903,8 +968,37 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
         connected = src->receiver->ReceiveTexture (&dst);
       }
 
-      if (connected)
+      if (connected) {
+        gboolean counted = src->receiver->IsFrameCountEnabled ();
+        gint64 sender_frame = (gint64) src->receiver->GetSenderFrame ();
+
         new_frame = src->receiver->IsFrameNew ();
+
+        /* Residual: SpoutDX does not expose keyed-mutex AcquireSync timeouts.
+         * When frame counting is usable, a non-advancing sender frame proves
+         * that no new texture was copied. Without frame counting, a skipped
+         * copy can only be treated as a receive tick; uncounted senders are
+         * re-copied every tick, so it does not become a lasting repeat frame.
+         * The first destination was cleared above for the same reason. */
+        if (new_frame && counted && sender_frame > 0) {
+          if (src->frame_count_available &&
+              sender_frame == src->last_sender_frame) {
+            /* The keyed-mutex copy can fail without changing IsFrameNew().
+             * A usable Spout frame counter proves no new frame was copied. */
+            new_frame = FALSE;
+          } else {
+            src->frame_count_available = TRUE;
+            src->last_sender_frame = sender_frame;
+          }
+        } else if (new_frame) {
+          /* No usable frame counter: a successful receive is the best
+           * available heartbeat. This is the default Spout configuration. */
+          src->frame_count_available = FALSE;
+        }
+      }
+    } else {
+      src->frame_count_available = FALSE;
+      src->last_sender_frame = -1;
     }
 
     if (new_frame) {
@@ -930,7 +1024,6 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
       if (last != NULL) {
         context = gst_d3d11_device_get_device_context_handle (src->device);
         context->CopyResource (dst, last);
-        context->Flush ();
         have_output = TRUE;
       }
     }
