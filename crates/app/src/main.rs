@@ -31,11 +31,12 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
     use vrc_app::platform_linux;
-    use vrc_app::shell::{Shell, ShellEvent, spawn_controller, tray_model};
+    use vrc_app::shell::{Shell, ShellEvent, spawn_controller, spawn_osc_bridge, tray_model};
     use vrc_core::config::Config;
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
     use vrc_ipc::IpcListener;
+    use vrc_osc::OscService;
     use vrc_platform::AppPaths;
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_linux::{LinuxNotifier, LinuxPaths, LinuxTray};
@@ -94,6 +95,20 @@ fn run_app(args: AppArgs) -> ExitCode {
     let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
     let controller_thread = spawn_controller(controller, commands_rx, events_tx, snapshot.clone());
 
+    let (osc_tx, osc_rx) = unbounded();
+    let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
+    let osc_service = if config.osc.enabled {
+        match OscService::start(config.osc.clone(), osc_tx.clone()) {
+            Ok(service) => Some(service),
+            Err(err) => {
+                log::warn!("OSC is unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
 
     let mut shell = Shell::new(
@@ -106,6 +121,7 @@ fn run_app(args: AppArgs) -> ExitCode {
         events_rx,
     )
     .with_controller_thread(controller_thread)
+    .with_osc(osc_service, osc_tx)
     .with_diagnostics(diagnostics)
     .with_launched_by_autostart(args.autostart);
 

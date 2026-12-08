@@ -4,6 +4,7 @@
 
 use vrc_core::config::Config;
 use vrc_core::state::StopReason;
+use vrc_osc::OscEvent;
 
 /// Where a start request came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,8 @@ pub enum Command {
     },
     /// Stop any recording and exit the application.
     Quit,
+    /// Apply a change received over OSC.
+    Osc(OscEvent),
     /// Validate and apply new settings.
     SaveConfig(Config),
     /// Open or focus the settings window.

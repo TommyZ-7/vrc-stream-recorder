@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use vrc_core::config::{Config, ConfigError, Language};
+use vrc_core::config::{Config, ConfigError, Language, OscConfig};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{AppSnapshot, State};
 use vrc_diagnostics::Diagnostics;
 use vrc_ipc::{IpcListener, IpcMessage};
+use vrc_osc::{OscError, OscEvent, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
 use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel};
@@ -272,6 +273,9 @@ pub struct Shell {
     ui_actions_rx: Option<Receiver<UiAction>>,
     tray_bridge: Option<JoinHandle<()>>,
     controller_thread: Option<JoinHandle<()>>,
+    osc: Option<OscService>,
+    osc_tx: Option<Sender<OscEvent>>,
+    osc_config: OscConfig,
     first_run: bool,
     launched_by_autostart: bool,
     quit: bool,
@@ -291,6 +295,7 @@ impl Shell {
     ) -> Shell {
         let first_run = !config_path(paths.as_ref()).exists();
         let language = resolve_language(config.system.language);
+        let osc_config = config.osc.clone();
         let (ui_actions, ui_actions_rx) = unbounded();
 
         Shell {
@@ -311,6 +316,9 @@ impl Shell {
             ui_actions_rx: Some(ui_actions_rx),
             tray_bridge: None,
             controller_thread: None,
+            osc: None,
+            osc_tx: None,
+            osc_config,
             first_run,
             launched_by_autostart: false,
             quit: false,
@@ -326,6 +334,7 @@ impl Shell {
         let file = config_path(paths.as_ref());
         let first_run = !file.exists();
         let (config, _) = Config::load_or_default(&file);
+        let osc_config = config.osc.clone();
 
         let (commands, _commands_rx) = unbounded::<Command>();
         let (_tray_tx, tray_rx) = unbounded::<TrayCommand>();
@@ -350,6 +359,9 @@ impl Shell {
             ui_actions_rx: Some(ui_actions_rx),
             tray_bridge: None,
             controller_thread: None,
+            osc: None,
+            osc_tx: None,
+            osc_config,
             first_run,
             launched_by_autostart: autostart,
             quit: false,
@@ -406,6 +418,18 @@ impl Shell {
     /// Install the controller worker handle so shutdown can join it.
     pub fn with_controller_thread(mut self, handle: JoinHandle<()>) -> Shell {
         self.controller_thread = Some(handle);
+        self
+    }
+
+    /// Install the OSC service and the sender used to rebuild it after a
+    /// settings change.
+    ///
+    /// `service` is `None` when OSC is disabled or its initial bind failed, but
+    /// the sender is kept so enabling OSC in the settings window can start the
+    /// service without restarting the application.
+    pub fn with_osc(mut self, service: Option<OscService>, tx: Sender<OscEvent>) -> Shell {
+        self.osc = service;
+        self.osc_tx = Some(tx);
         self
     }
 
@@ -470,8 +494,16 @@ impl Shell {
         for effect in effects {
             match effect {
                 SideEffect::Notify(notification) => self.notify(&notification),
-                // Task 25 routes these to the OSC service.
-                SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {}
+                SideEffect::OscRecord(on) => {
+                    if let Some(osc) = &self.osc {
+                        osc.set_record(on);
+                    }
+                }
+                SideEffect::Chatbox(message) => {
+                    if let Some(osc) = &self.osc {
+                        osc.chatbox(&message);
+                    }
+                }
                 // A snapshot follows every effect list.
                 SideEffect::SnapshotChanged => {}
                 SideEffect::ShowSettings => self.open_settings(),
@@ -575,12 +607,87 @@ impl Shell {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .set_language(language);
                 self.apply_autostart(self.config.system.autostart);
+                self.restart_osc_if_changed();
             }
             Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => log::warn!("failed to reload config after settings: {err}"),
         }
 
         self.refresh_tray_from_snapshot();
+    }
+
+    /// Start, stop, or restart the OSC service after settings changed.
+    ///
+    /// When only non-port settings changed, the old listener holds the same
+    /// port, so it is stopped before the replacement binds. If the new config
+    /// cannot bind, the old config is restarted and the failure is reported;
+    /// `osc_config` stays old so a later reload retries.
+    fn restart_osc_if_changed(&mut self) {
+        if self.config.osc == self.osc_config {
+            return;
+        }
+
+        let Some(tx) = self.osc_tx.clone() else {
+            // Test shells do not run an OSC service.
+            self.osc_config = self.config.osc.clone();
+            return;
+        };
+
+        if !self.config.osc.enabled {
+            self.stop_osc_service();
+            self.osc_config = self.config.osc.clone();
+            return;
+        }
+
+        let new_config = self.config.osc.clone();
+        let old_config = self.osc_config.clone();
+        let same_listen_port = new_config.listen_port == old_config.listen_port;
+
+        if same_listen_port && self.osc.is_some() {
+            self.stop_osc_service();
+            match OscService::start(new_config.clone(), tx.clone()) {
+                Ok(service) => {
+                    self.osc = Some(service);
+                    self.osc_config = new_config;
+                }
+                Err(err) => {
+                    self.notify_osc_error(&err);
+                    match OscService::start(old_config.clone(), tx) {
+                        Ok(service) => {
+                            log::info!("restored the previous OSC configuration");
+                            self.osc = Some(service);
+                        }
+                        Err(restore_err) => {
+                            self.notify_osc_error(&restore_err);
+                            self.osc = None;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        match OscService::start(new_config.clone(), tx) {
+            Ok(service) => {
+                if let Some(old) = self.osc.replace(service) {
+                    old.shutdown();
+                }
+                self.osc_config = new_config;
+            }
+            Err(err) => self.notify_osc_error(&err),
+        }
+    }
+
+    fn stop_osc_service(&mut self) {
+        if let Some(service) = self.osc.take() {
+            service.shutdown();
+        }
+    }
+
+    fn notify_osc_error(&self, err: &OscError) {
+        let detail = format!("OSC is unavailable: {err}");
+        log::warn!("{detail}");
+        self.notify(&Notification::Other(detail));
     }
 
     /// Apply effects that queued while the settings window blocked the shell.
@@ -608,6 +715,8 @@ impl Shell {
     }
 
     fn shutdown(&mut self) {
+        self.stop_osc_service();
+
         if let Some(handle) = self.controller_thread.take() {
             let deadline = Instant::now() + CONTROLLER_SHUTDOWN_TIMEOUT;
             while !handle.is_finished() {
@@ -662,6 +771,21 @@ fn spawn_ui_action_bridge(
             };
 
             if commands.send(command).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Map OSC parameter events to controller commands.
+///
+/// This thread keeps the OSC listener independent of the controller worker and
+/// the shell event loop. It exits when the controller or the OSC sender goes
+/// away.
+pub fn spawn_osc_bridge(events: Receiver<OscEvent>, commands: Sender<Command>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        for event in events {
+            if commands.send(Command::Osc(event)).is_err() {
                 break;
             }
         }
@@ -876,5 +1000,86 @@ mod tests {
         );
         drop(tray_tx);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn osc_bridge_maps_events_to_commands() {
+        let (osc_tx, osc_rx) = unbounded();
+        let (commands_tx, commands_rx) = unbounded();
+        let handle = spawn_osc_bridge(osc_rx, commands_tx);
+
+        osc_tx.send(OscEvent::Record(true)).unwrap();
+        osc_tx.send(OscEvent::Mic(false)).unwrap();
+        osc_tx.send(OscEvent::VrchatAudio(false)).unwrap();
+        drop(osc_tx);
+
+        handle.join().unwrap();
+        assert_eq!(
+            commands_rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                Command::Osc(OscEvent::Record(true)),
+                Command::Osc(OscEvent::Mic(false)),
+                Command::Osc(OscEvent::VrchatAudio(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn osc_service_restarts_and_keeps_the_old_service_on_bind_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (osc_tx, _osc_rx) = unbounded();
+        let mut shell = Shell::for_test(dir.path(), false).with_osc(None, osc_tx);
+
+        let disabled = OscConfig {
+            enabled: false,
+            listen_port: 0,
+            vrchat_input_port: receiver.local_addr().unwrap().port(),
+            chatbox: false,
+            ..OscConfig::default()
+        };
+        shell.osc_config = disabled.clone();
+
+        let mut enabled = disabled.clone();
+        enabled.enabled = true;
+        shell.config.osc = enabled.clone();
+        shell.restart_osc_if_changed();
+        assert!(shell.osc.is_some(), "enabling OSC must start the service");
+
+        // A non-port change must restart the listener on the same port.
+        enabled.chatbox = true;
+        shell.config.osc = enabled.clone();
+        shell.restart_osc_if_changed();
+        assert!(shell.osc.is_some());
+        shell.osc.as_ref().unwrap().chatbox("restarted");
+        let mut buffer = [0_u8; 1024];
+        let (len, _) = receiver.recv_from(&mut buffer).unwrap();
+        assert!(len > 0, "the restarted service must still send write-back");
+
+        // A conflicting listen port must leave the previous service running.
+        let old_port = shell.osc.as_ref().unwrap().local_addr().port();
+        let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut conflicting = shell.config.osc.clone();
+        conflicting.listen_port = blocker.local_addr().unwrap().port();
+        shell.config.osc = conflicting;
+        shell.restart_osc_if_changed();
+        assert_eq!(
+            shell
+                .osc
+                .as_ref()
+                .map(|service| service.local_addr().port()),
+            Some(old_port),
+            "a failed restart must keep the old service"
+        );
+        assert_eq!(shell.osc_config, enabled);
+
+        shell.config.osc.enabled = false;
+        shell.restart_osc_if_changed();
+        assert!(shell.osc.is_none(), "disabling OSC must stop the service");
+
+        shell.shutdown();
     }
 }

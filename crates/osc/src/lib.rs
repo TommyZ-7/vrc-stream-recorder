@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! OSC control surface for VRChat.
+//!
+//! The service receives parameter updates on the configured listen port,
+//! applies an initial grace period and edge detection, and forwards changes to
+//! the application as [`OscEvent`]s. The same service writes the recording
+//! toggle and chatbox messages back to VRChat's OSC input port.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use rosc::{OscMessage, OscPacket, OscType};
+use vrc_core::config::OscConfig;
+
+/// An actionable change received from VRChat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscEvent {
+    /// The recording parameter changed.
+    Record(bool),
+    /// The microphone parameter changed.
+    Mic(bool),
+    /// The VRChat audio parameter changed.
+    VrchatAudio(bool),
+}
+
+/// OSC service failure.
+#[derive(Debug, thiserror::Error)]
+pub enum OscError {
+    /// The listener port is already in use or cannot be bound.
+    #[error("failed to bind the OSC listener on 127.0.0.1:{port}: {source}")]
+    Bind {
+        /// The configured listen port.
+        port: u16,
+        /// The underlying bind failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A socket operation failed.
+    #[error("OSC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A packet could not be encoded.
+    #[error("OSC encode error: {0}")]
+    Encode(#[from] rosc::OscError),
+}
+
+/// Prefix used by VRChat avatar parameters.
+const PARAMETER_PREFIX: &str = "/avatar/parameters/";
+/// VRChat's chatbox input address.
+const CHATBOX_ADDRESS: &str = "/chatbox/input";
+/// Time to wait for a packet before checking the stop flag.
+const READ_TIMEOUT: Duration = Duration::from_millis(50);
+/// Default initial grace period before parameter changes are acted on.
+const DEFAULT_GRACE: Duration = Duration::from_secs(2);
+
+/// The three VRChat parameters the controller consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedParameter {
+    Record,
+    Mic,
+    VrchatAudio,
+}
+
+impl TrackedParameter {
+    /// Map a tracker key to the tracked parameter.
+    fn from_key(name: &str) -> Option<Self> {
+        match name {
+            "record" => Some(Self::Record),
+            "mic" => Some(Self::Mic),
+            "vrchat_audio" => Some(Self::VrchatAudio),
+            _ => None,
+        }
+    }
+
+    /// Map an OSC address using the configured parameter names.
+    fn from_address(config: &OscConfig, address: &str) -> Option<Self> {
+        let name = address.strip_prefix(PARAMETER_PREFIX)?;
+        if name == config.record_param {
+            Some(Self::Record)
+        } else if name == config.mic_param {
+            Some(Self::Mic)
+        } else if name == config.vrchat_audio_param {
+            Some(Self::VrchatAudio)
+        } else {
+            None
+        }
+    }
+
+    /// Tracker key for this parameter.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Mic => "mic",
+            Self::VrchatAudio => "vrchat_audio",
+        }
+    }
+
+    /// Index in [`EdgeTracker::last`].
+    fn index(self) -> usize {
+        match self {
+            Self::Record => 0,
+            Self::Mic => 1,
+            Self::VrchatAudio => 2,
+        }
+    }
+
+    /// The initial value VRChat reports for this parameter.
+    fn initial(self) -> bool {
+        !matches!(self, Self::Record)
+    }
+
+    /// Build the application event for a changed value.
+    fn event(self, value: bool) -> OscEvent {
+        match self {
+            Self::Record => OscEvent::Record(value),
+            Self::Mic => OscEvent::Mic(value),
+            Self::VrchatAudio => OscEvent::VrchatAudio(value),
+        }
+    }
+}
+
+/// Edge detector with an initial grace period.
+///
+/// VRChat sends its current avatar parameters after the application starts.
+/// Those initial values must update the tracked state without pretending the
+/// user just toggled something. After the grace period, only changes produce a
+/// value.
+#[derive(Debug)]
+pub struct EdgeTracker {
+    grace: Duration,
+    started_at: Option<Instant>,
+    last: [bool; 3],
+}
+
+impl EdgeTracker {
+    /// Create a tracker with defaults record=false and mic/VRChat audio=true.
+    pub fn new(grace: Duration) -> EdgeTracker {
+        let mut last = [false; 3];
+        last[TrackedParameter::Mic.index()] = TrackedParameter::Mic.initial();
+        last[TrackedParameter::VrchatAudio.index()] = TrackedParameter::VrchatAudio.initial();
+        EdgeTracker {
+            grace,
+            started_at: None,
+            last,
+        }
+    }
+
+    /// Observe `name` with `value`, returning the value only when it changed
+    /// after the initial grace window.
+    ///
+    /// Unknown names return `None`. The grace window starts with the first
+    /// observation.
+    pub fn observe(&mut self, name: &str, value: bool, now: Instant) -> Option<bool> {
+        let parameter = TrackedParameter::from_key(name)?;
+        let started_at = *self.started_at.get_or_insert(now);
+        let index = parameter.index();
+        let previous = std::mem::replace(&mut self.last[index], value);
+
+        if now.saturating_duration_since(started_at) < self.grace {
+            return None;
+        }
+
+        (previous != value).then_some(value)
+    }
+}
+
+/// A running OSC listener plus the socket used for write-back.
+#[derive(Debug)]
+pub struct OscService {
+    config: OscConfig,
+    sender: Mutex<UdpSocket>,
+    target: SocketAddr,
+    stop: Arc<AtomicBool>,
+    listener: Mutex<Option<JoinHandle<()>>>,
+    local_addr: SocketAddr,
+}
+
+impl OscService {
+    /// Bind the listener and sender, then start the listener thread.
+    ///
+    /// A bind failure, including a port conflict, is returned as
+    /// [`OscError::Bind`]. The listener socket is bound before the thread is
+    /// spawned, so a successful return means the port is owned.
+    pub fn start(config: OscConfig, tx: Sender<OscEvent>) -> Result<OscService, OscError> {
+        Self::start_with_grace(config, tx, DEFAULT_GRACE)
+    }
+
+    /// Start with a custom grace period. Production always uses two seconds;
+    /// tests use this to avoid sleeping.
+    fn start_with_grace(
+        config: OscConfig,
+        tx: Sender<OscEvent>,
+        grace: Duration,
+    ) -> Result<OscService, OscError> {
+        let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.listen_port));
+        let listener_socket = UdpSocket::bind(listen_addr).map_err(|source| OscError::Bind {
+            port: config.listen_port,
+            source,
+        })?;
+        listener_socket.set_read_timeout(Some(READ_TIMEOUT))?;
+        let local_addr = listener_socket.local_addr()?;
+
+        let sender_socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, config.vrchat_input_port));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_config = config.clone();
+        let listener = thread::Builder::new()
+            .name("vrc-osc-listener".into())
+            .spawn(move || listen_loop(listener_socket, thread_config, tx, thread_stop, grace))?;
+
+        Ok(OscService {
+            config,
+            sender: Mutex::new(sender_socket),
+            target,
+            stop,
+            listener: Mutex::new(Some(listener)),
+            local_addr,
+        })
+    }
+
+    /// Address and port the listener actually bound.
+    ///
+    /// This is useful when the configured listen port is zero (ephemeral).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Write the configured recording parameter back to VRChat.
+    pub fn set_record(&self, on: bool) {
+        if !self.config.enabled {
+            return;
+        }
+
+        let packet = OscPacket::Message(OscMessage {
+            addr: format!("{PARAMETER_PREFIX}{}", self.config.record_param),
+            args: vec![OscType::Bool(on)],
+        });
+        let _ = self.send_packet(&packet);
+    }
+
+    /// Send a chatbox message when the chatbox is enabled.
+    pub fn chatbox(&self, message: &str) {
+        if !self.config.enabled || !self.config.chatbox {
+            return;
+        }
+
+        let packet = OscPacket::Message(OscMessage {
+            addr: CHATBOX_ADDRESS.to_string(),
+            args: vec![
+                OscType::String(message.to_string()),
+                OscType::Bool(true),
+                OscType::Bool(false),
+            ],
+        });
+        let _ = self.send_packet(&packet);
+    }
+
+    /// Encode and send one packet on the shared sender socket.
+    fn send_packet(&self, packet: &OscPacket) -> Result<(), OscError> {
+        let bytes = rosc::encoder::encode(packet)?;
+        let socket = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        socket.send_to(&bytes, self.target)?;
+        Ok(())
+    }
+
+    /// Stop and join the listener thread. Safe to call more than once.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = listener {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OscService {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Listener thread body.
+fn listen_loop(
+    socket: UdpSocket,
+    config: OscConfig,
+    tx: Sender<OscEvent>,
+    stop: Arc<AtomicBool>,
+    grace: Duration,
+) {
+    let mut tracker = EdgeTracker::new(grace);
+    let mut buffer = vec![0_u8; 65_535];
+
+    while !stop.load(Ordering::SeqCst) {
+        match socket.recv_from(&mut buffer) {
+            Ok((len, _source)) => {
+                if let Ok((_rest, packet)) = rosc::decoder::decode_udp(&buffer[..len]) {
+                    handle_packet(&packet, &config, &mut tracker, &tx);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Process a message or every message in a bundle.
+fn handle_packet(
+    packet: &OscPacket,
+    config: &OscConfig,
+    tracker: &mut EdgeTracker,
+    tx: &Sender<OscEvent>,
+) {
+    match packet {
+        OscPacket::Message(message) => {
+            let Some(parameter) = TrackedParameter::from_address(config, &message.addr) else {
+                return;
+            };
+            let Some(value) = message_value(&message.args) else {
+                return;
+            };
+            let Some(changed) = tracker.observe(parameter.key(), value, Instant::now()) else {
+                return;
+            };
+            let _ = tx.send(parameter.event(changed));
+        }
+        OscPacket::Bundle(bundle) => {
+            for packet in &bundle.content {
+                handle_packet(packet, config, tracker, tx);
+            }
+        }
+    }
+}
+
+/// Read a boolean from the first OSC argument, accepting int 0/1.
+fn message_value(args: &[OscType]) -> Option<bool> {
+    match args.first() {
+        Some(OscType::Bool(value)) => Some(*value),
+        Some(OscType::Int(0)) => Some(false),
+        Some(OscType::Int(1)) => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crossbeam_channel::unbounded;
+    use rosc::{OscBundle, OscMessage, OscPacket, OscTime, OscType};
+    use vrc_core::config::OscConfig;
+
+    use super::*;
+
+    fn test_config() -> OscConfig {
+        OscConfig {
+            enabled: true,
+            listen_port: 0,
+            chatbox: true,
+            ..OscConfig::default()
+        }
+    }
+
+    fn receive_event(
+        rx: &crossbeam_channel::Receiver<OscEvent>,
+        timeout: Duration,
+    ) -> Option<OscEvent> {
+        rx.recv_timeout(timeout).ok()
+    }
+
+    fn send_packet(port: u16, packet: &OscPacket) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bytes = rosc::encoder::encode(packet).unwrap();
+        socket.send_to(&bytes, ("127.0.0.1", port)).unwrap();
+    }
+
+    fn send_raw(port: u16, bytes: &[u8]) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(bytes, ("127.0.0.1", port)).unwrap();
+    }
+
+    fn parameter_message(name: &str, value: OscType) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: format!("/avatar/parameters/{name}"),
+            args: vec![value],
+        })
+    }
+
+    fn receive_packet(socket: &UdpSocket) -> OscPacket {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buffer = [0_u8; 2048];
+        let (len, _) = socket.recv_from(&mut buffer).unwrap();
+        let (_, packet) = rosc::decoder::decode_udp(&buffer[..len]).unwrap();
+        packet
+    }
+
+    fn message_addr_and_args(packet: OscPacket) -> (String, Vec<OscType>) {
+        match packet {
+            OscPacket::Message(message) => (message.addr, message.args),
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initial_true_during_grace_does_not_trigger() {
+        let mut tracker = EdgeTracker::new(Duration::from_secs(2));
+        let start = Instant::now();
+        assert_eq!(tracker.observe("record", true, start), None);
+        assert_eq!(
+            tracker.observe("record", true, start + Duration::from_millis(500)),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_after_grace_triggers_once() {
+        let mut tracker = EdgeTracker::new(Duration::from_secs(2));
+        let start = Instant::now();
+        tracker.observe("record", false, start);
+        assert_eq!(
+            tracker.observe("record", true, start + Duration::from_secs(3)),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.observe("record", true, start + Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(
+            tracker.observe("record", false, start + Duration::from_secs(5)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn tracker_defaults_and_unknown_names() {
+        let mut tracker = EdgeTracker::new(Duration::ZERO);
+        let now = Instant::now();
+
+        // VRChat starts with mic and VRChat audio enabled and recording off.
+        assert_eq!(tracker.observe("mic", true, now), None);
+        assert_eq!(tracker.observe("vrchat_audio", true, now), None);
+        assert_eq!(tracker.observe("record", false, now), None);
+        assert_eq!(tracker.observe("unknown", true, now), None);
+        assert_eq!(tracker.observe("record", true, now), Some(true));
+    }
+
+    #[test]
+    fn changes_during_grace_update_the_last_value() {
+        let mut tracker = EdgeTracker::new(Duration::from_secs(2));
+        let start = Instant::now();
+        assert_eq!(tracker.observe("record", true, start), None);
+        assert_eq!(
+            tracker.observe("record", false, start + Duration::from_secs(1)),
+            None
+        );
+        // The value did not change since the in-grace update.
+        assert_eq!(
+            tracker.observe("record", false, start + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            tracker.observe("record", true, start + Duration::from_secs(4)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn udp_round_trip_maps_parameters_and_suppresses_repeats() {
+        let (tx, rx) = unbounded();
+        let config = test_config();
+        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let port = service.local_addr().port();
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(true)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(true))
+        );
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(true)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_millis(150)),
+            None,
+            "a repeated value must not produce another event"
+        );
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Mic", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Mic(false))
+        );
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_VRChatAudio", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::VrchatAudio(false))
+        );
+
+        // Integer 0/1 is accepted for compatibility with VRChat avatars that
+        // drive parameter toggles as ints.
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Int(0)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(false))
+        );
+
+        service.shutdown();
+        service.shutdown();
+    }
+
+    #[test]
+    fn bundles_are_processed_and_bad_packets_are_ignored() {
+        let (tx, rx) = unbounded();
+        let config = test_config();
+        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let port = service.local_addr().port();
+
+        send_raw(port, b"this is not an OSC packet");
+        send_packet(
+            port,
+            &OscPacket::Message(OscMessage {
+                addr: "/some/unknown/address".into(),
+                args: vec![OscType::Bool(true)],
+            }),
+        );
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Float(1.0)),
+        );
+
+        let bundle = OscPacket::Bundle(OscBundle {
+            timetag: OscTime::from((0, 0)),
+            content: vec![
+                parameter_message("VRCStreamCam_Record", OscType::Bool(true)),
+                parameter_message("VRCStreamCam_Mic", OscType::Bool(false)),
+            ],
+        });
+        send_packet(port, &bundle);
+
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(true))
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Mic(false))
+        );
+
+        // The listener is still alive after malformed input.
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(false))
+        );
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn service_applies_initial_grace() {
+        let (tx, rx) = unbounded();
+        let config = test_config();
+        let grace = Duration::from_millis(200);
+        let service = OscService::start_with_grace(config, tx, grace).unwrap();
+        let port = service.local_addr().port();
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(true)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_millis(50)),
+            None,
+            "initial true during the grace window must not trigger"
+        );
+
+        thread::sleep(grace + Duration::from_millis(50));
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(false))
+        );
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn write_back_sends_record_parameter_and_chatbox() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (tx, _rx) = unbounded();
+        let mut config = test_config();
+        config.vrchat_input_port = receiver.local_addr().unwrap().port();
+        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+
+        service.set_record(true);
+        let (addr, args) = message_addr_and_args(receive_packet(&receiver));
+        assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
+        assert_eq!(args, vec![OscType::Bool(true)]);
+
+        service.set_record(false);
+        let (addr, args) = message_addr_and_args(receive_packet(&receiver));
+        assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
+        assert_eq!(args, vec![OscType::Bool(false)]);
+
+        service.chatbox("hello VRChat");
+        let (addr, args) = message_addr_and_args(receive_packet(&receiver));
+        assert_eq!(addr, "/chatbox/input");
+        assert_eq!(
+            args,
+            vec![
+                OscType::String("hello VRChat".into()),
+                OscType::Bool(true),
+                OscType::Bool(false),
+            ]
+        );
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn chatbox_is_silent_when_disabled() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let (tx, _rx) = unbounded();
+        let mut config = test_config();
+        config.chatbox = false;
+        config.vrchat_input_port = receiver.local_addr().unwrap().port();
+        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+
+        service.chatbox("must not be sent");
+        let mut buffer = [0_u8; 512];
+        assert!(
+            receiver.recv_from(&mut buffer).is_err(),
+            "chatbox must stay silent when disabled"
+        );
+
+        // Other write-back still works.
+        service.set_record(true);
+        let (addr, _) = message_addr_and_args(receive_packet(&receiver));
+        assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn disabled_service_does_not_send() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let (tx, _rx) = unbounded();
+        let mut config = test_config();
+        config.enabled = false;
+        config.vrchat_input_port = receiver.local_addr().unwrap().port();
+        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+
+        service.set_record(true);
+        service.chatbox("must not be sent");
+        let mut buffer = [0_u8; 512];
+        assert!(receiver.recv_from(&mut buffer).is_err());
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn public_types_satisfy_the_api_contract() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_event<T: std::fmt::Debug + Clone + Copy + PartialEq + Eq>() {}
+
+        assert_send_sync::<OscService>();
+        assert_event::<OscEvent>();
+    }
+
+    #[test]
+    fn port_conflict_returns_bind_error() {
+        let blocker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        let (tx, _rx) = unbounded();
+        let mut config = test_config();
+        config.listen_port = port;
+
+        match OscService::start(config, tx) {
+            Err(OscError::Bind { .. }) => {}
+            Err(other) => panic!("expected a bind error, got {other:?}"),
+            Ok(service) => {
+                service.shutdown();
+                panic!("expected a bind error, but the service started");
+            }
+        }
+    }
+}

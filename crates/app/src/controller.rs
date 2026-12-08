@@ -22,12 +22,13 @@ use vrc_core::state::{
 use vrc_gstpipe::audio::build_audio_tracks;
 use vrc_gstpipe::encoder::{ResolvedEncoder, resolve_encoders};
 use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
+use vrc_osc::OscEvent;
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
 };
 use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 
-use crate::commands::{Command, StopOrigin};
+use crate::commands::{Command, StartOrigin, StopOrigin};
 
 /// Bytes in one GiB.
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -129,8 +130,9 @@ impl Controller {
     /// Handle one command and return the effects the app shell must apply.
     pub fn handle(&mut self, cmd: Command) -> Vec<SideEffect> {
         match cmd {
-            Command::Start { .. } => self.start(),
+            Command::Start { origin } => self.start(origin),
             Command::Stop { origin } => self.stop(origin),
+            Command::Osc(event) => self.osc(event),
             Command::Quit => self.quit(),
             Command::SaveConfig(config) => self.save_config(config),
             Command::ShowSettings => vec![SideEffect::ShowSettings],
@@ -151,7 +153,39 @@ impl Controller {
         }
     }
 
-    fn start(&mut self) -> Vec<SideEffect> {
+    /// Apply one OSC parameter change.
+    ///
+    /// Record edges behave like tray/UI start and stop commands. Audio toggles
+    /// only change the configuration used by the next recording; the active
+    /// plan is never mutated.
+    fn osc(&mut self, event: OscEvent) -> Vec<SideEffect> {
+        match event {
+            OscEvent::Record(true) => {
+                if matches!(&self.state, State::Idle | State::Error(_)) {
+                    self.start(StartOrigin::Osc)
+                } else {
+                    Vec::new()
+                }
+            }
+            OscEvent::Record(false) => {
+                if self.state.is_recording() {
+                    self.stop(StopOrigin::Osc)
+                } else {
+                    Vec::new()
+                }
+            }
+            OscEvent::Mic(enabled) => {
+                self.config.audio.mic_enabled = enabled;
+                vec![SideEffect::SnapshotChanged]
+            }
+            OscEvent::VrchatAudio(enabled) => {
+                self.config.audio.vrchat_enabled = enabled;
+                vec![SideEffect::SnapshotChanged]
+            }
+        }
+    }
+
+    fn start(&mut self, _origin: StartOrigin) -> Vec<SideEffect> {
         if !matches!(&self.state, State::Idle | State::Error(_)) {
             return vec![SideEffect::Notify(Notification::Other(
                 self.localized("notify.already_recording"),

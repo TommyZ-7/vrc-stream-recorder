@@ -26,6 +26,7 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
 crossbeam-channel = "0.5"
+rosc = "0.11"
 tempfile = "3"
 directories = "6"
 sys-locale = "0.3"

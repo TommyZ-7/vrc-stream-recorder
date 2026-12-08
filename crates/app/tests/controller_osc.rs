@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Controller behavior for OSC commands, without a real OSC socket.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use vrc_app::commands::{Command, StartOrigin};
+use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
+use vrc_core::config::{Config, EncoderId, Language};
+use vrc_core::error::{FinalizeError, StartError};
+use vrc_core::plan::AudioPlan;
+use vrc_core::state::{RecordingSession, ResolvedPath, State, StopReason};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_osc::OscEvent;
+use vrc_test_support::fake::{
+    FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
+};
+
+#[derive(Debug, Default)]
+struct FakeEngineState {
+    start_calls: usize,
+    stop_calls: usize,
+    last_stop_reason: Option<StopReason>,
+    last_audio: Option<AudioPlan>,
+    events: Vec<EngineEvent>,
+}
+
+/// Recording engine fake shared with the harness so the test can inspect what
+/// the controller requested after ownership moved into the controller.
+#[derive(Debug, Clone, Default)]
+struct FakeEngine {
+    state: Arc<Mutex<FakeEngineState>>,
+}
+
+impl FakeEngine {
+    fn start_calls(&self) -> usize {
+        self.state.lock().unwrap().start_calls
+    }
+
+    fn stop_calls(&self) -> usize {
+        self.state.lock().unwrap().stop_calls
+    }
+
+    fn last_stop_reason(&self) -> Option<StopReason> {
+        self.state.lock().unwrap().last_stop_reason
+    }
+
+    fn last_audio(&self) -> Option<AudioPlan> {
+        self.state.lock().unwrap().last_audio.clone()
+    }
+}
+
+impl RecordingEngine for FakeEngine {
+    fn start(&mut self, req: StartRequest) -> Result<RecordingSession, StartError> {
+        let mut state = self.state.lock().unwrap();
+        state.start_calls += 1;
+        state.last_audio = Some(req.plan.audio.clone());
+
+        let path = req.plan.output_dir.join("fake-recording.mp4");
+        Ok(RecordingSession {
+            path,
+            started_at: req.plan.started_at,
+            resolved: ResolvedPath {
+                video: "videotestsrc".into(),
+                convert: "videoconvert".into(),
+                encoder: "x264enc".into(),
+                zero_copy: false,
+                cpu_fallback: true,
+            },
+            plan: req.plan,
+            split_index: 0,
+        })
+    }
+
+    fn stop(&mut self, reason: StopReason) -> Result<FinalizeResult, FinalizeError> {
+        let mut state = self.state.lock().unwrap();
+        state.stop_calls += 1;
+        state.last_stop_reason = Some(reason);
+        Ok(FinalizeResult {
+            path: PathBuf::from("fake-recording.mp4"),
+            bytes: 1024,
+        })
+    }
+
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+        Err(StartError::Other(
+            "FakeEngine does not implement split".into(),
+        ))
+    }
+
+    fn poll_events(&mut self) -> Vec<EngineEvent> {
+        std::mem::take(&mut self.state.lock().unwrap().events)
+    }
+
+    fn is_recording(&self) -> bool {
+        true
+    }
+}
+
+struct TestHarness {
+    controller: Controller,
+    video: FakeVideoInput,
+    engine: FakeEngine,
+    _temp: tempfile::TempDir,
+}
+
+impl TestHarness {
+    fn new() -> Self {
+        vrc_gstpipe::init().unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let video = FakeVideoInput::new();
+        let engine = FakeEngine::default();
+        let clock = FakeClock::new(Instant::now());
+        let disk = FakeDisk::with_gb(10.0);
+        let paths = FakePaths::new(root);
+
+        let mut config = Config::default();
+        config.output.encoder = EncoderId::X264;
+        config.system.disk_threshold_gb = 1;
+        config.system.language = Language::Ja;
+
+        let deps = ControllerDeps {
+            config,
+            paths: Box::new(paths),
+            video: Box::new(video.clone()),
+            vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
+            mic_audio: Box::new(FakeAudioInput::new("mic")),
+            engine: Box::new(engine.clone()),
+            notifier: Box::new(FakeNotifier::default()),
+            osc: Box::new(FakeOsc::default()),
+            clock: Box::new(clock),
+            disk: Box::new(disk),
+        };
+
+        Self {
+            controller: Controller::new(deps),
+            video,
+            engine,
+            _temp: temp,
+        }
+    }
+
+    fn handle(&mut self, command: Command) -> Vec<SideEffect> {
+        self.controller.handle(command)
+    }
+
+    fn recording_plan(&self) -> vrc_core::plan::RecordingPlan {
+        match &self.controller.snapshot().state {
+            State::Recording(session) => session.plan.clone(),
+            other => panic!("expected recording, got {other:?}"),
+        }
+    }
+}
+
+fn count_osc_record(effects: &[SideEffect], expected: bool) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, SideEffect::OscRecord(value) if *value == expected))
+        .count()
+}
+
+fn chatbox_messages(effects: &[SideEffect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SideEffect::Chatbox(message) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn osc_record_starts_and_stops_with_a_single_write_back() {
+    let mut h = TestHarness::new();
+
+    let effects = h.handle(Command::Osc(OscEvent::Record(true)));
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 1);
+    assert_eq!(count_osc_record(&effects, false), 0);
+    assert_eq!(chatbox_messages(&effects), vec!["録画を開始しました"]);
+
+    let effects = h.handle(Command::Osc(OscEvent::Record(true)));
+    assert_eq!(
+        h.engine.start_calls(),
+        1,
+        "a duplicate true must not start another recording"
+    );
+    assert!(effects.is_empty(), "duplicate true must be silent");
+
+    let effects = h.handle(Command::Osc(OscEvent::Record(false)));
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::Osc));
+    assert_eq!(count_osc_record(&effects, false), 1);
+    assert_eq!(chatbox_messages(&effects), vec!["録画を停止しました"]);
+
+    let effects = h.handle(Command::Osc(OscEvent::Record(false)));
+    assert!(effects.is_empty(), "duplicate false must be silent");
+    assert_eq!(h.engine.stop_calls(), 1);
+}
+
+#[test]
+fn osc_audio_toggles_apply_to_the_next_recording_only() {
+    let mut h = TestHarness::new();
+    h.handle(Command::Osc(OscEvent::Record(true)));
+    let active_plan = h.recording_plan();
+    assert!(active_plan.audio.mic_enabled);
+    assert!(active_plan.audio.vrchat_enabled);
+
+    let effects = h.handle(Command::Osc(OscEvent::Mic(false)));
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    let effects = h.handle(Command::Osc(OscEvent::VrchatAudio(false)));
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+
+    assert_eq!(
+        h.recording_plan().audio,
+        active_plan.audio,
+        "the active recording plan must not change"
+    );
+
+    h.handle(Command::Osc(OscEvent::Record(false)));
+    h.handle(Command::Osc(OscEvent::Record(true)));
+
+    let next_audio = h.engine.last_audio().expect("the engine received a plan");
+    assert!(!next_audio.mic_enabled);
+    assert!(!next_audio.vrchat_enabled);
+    assert_eq!(next_audio.mic_source, active_plan.audio.mic_source);
+    assert_eq!(next_audio.vrchat_source, active_plan.audio.vrchat_source);
+}
+
+#[test]
+fn osc_record_restarts_from_an_error_state() {
+    let mut h = TestHarness::new();
+    h.video.set_missing(true);
+
+    let effects = h.handle(Command::Osc(OscEvent::Record(true)));
+    assert!(matches!(h.controller.snapshot().state, State::Error(_)));
+    assert_eq!(count_osc_record(&effects, false), 1);
+    assert_eq!(h.engine.start_calls(), 0);
+
+    h.video.set_missing(false);
+    let effects = h.handle(Command::Osc(OscEvent::Record(true)));
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 1);
+}
+
+#[test]
+fn regular_start_commands_still_work() {
+    let mut h = TestHarness::new();
+    let effects = h.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(count_osc_record(&effects, true), 1);
+}
