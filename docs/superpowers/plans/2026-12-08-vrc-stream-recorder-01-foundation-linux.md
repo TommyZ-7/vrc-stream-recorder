@@ -2525,8 +2525,10 @@ git commit -m "feat: add ksni tray and desktop notifications"
 - Produces: `SettingsModel::is_pipeline_field_enabled(&self, field: Field) -> bool`; `Field` enum: `OutputDir`, `FilenameTemplate`, `Fps`, `ResolutionCap`, `ColorRange`, `Bitrate`, `Encoder`, `AudioEnabled`, `AudioSources`, `Volumes`, `TrackLayout`, `OscEnabled`, `OscPorts`, `OscParams`, `Chatbox`, `DiskThreshold`, `Autostart`, `AutoUpdate`, `Language`.
 - Produces: `SettingsApp::new(cc: &eframe::CreationContext, deps: UiDeps) -> SettingsApp`; `impl eframe::App`.
 - Produces: `UiAction { Start, Stop, SaveConfig(Config), CheckUpdate, ApplyUpdate, OpenFolder, Close }`.
-- Produces: `UiDeps { snapshot: Arc<RwLock<AppSnapshot>>, actions: Sender<UiAction>, i18n: Arc<RwLock<I18n>> }`.
+- Produces: `UiDeps { snapshot: Arc<RwLock<AppSnapshot>>, actions: crossbeam_channel::Sender<UiAction>, i18n: Arc<RwLock<I18n>>, focus_requested: Arc<AtomicBool>, context: Arc<Mutex<Option<egui::Context>>> }`.
 - Produces: `run_settings(deps: UiDeps) -> Result<(), eframe::Error>`.
+
+> **Controller corrections (2026-12-09):** use `eframe = "0.32"` (0.32.3 is the latest version compatible with the Rust 1.85 workspace MSRV; 0.38 needs a newer compiler). The plan's Noto download URL is dead; use the Google Fonts variable TTF URL in the updated download block below. Native eframe needs X11/Wayland/OpenGL development packages in CI (`libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxkbcommon-x11-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`). `UiDeps` carries a focus flag and the egui context so Task 24 can focus an already-open window. See `task-23-notes.md` for the exact egui 0.32 font API.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2567,6 +2569,9 @@ Expected: FAIL.
 - [ ] **Step 3: Implement**
 
 - `SettingsModel` holds draft config, last saved config, errors, recording flag, snapshot fields.
+- `crates/ui` dependencies: `eframe = "0.32"`, `vrc-core`, `vrc-app`, `crossbeam-channel`. Use `eframe::egui`; do not add a separate `egui` dependency.
+- `SettingsApp::new` installs the included Noto Sans JP font in both proportional and monospace families, as shown in `task-23-notes.md`.
+- `SettingsApp` stores the egui context in `UiDeps.context` and checks `UiDeps.focus_requested`, calling `ViewportCommand::Focus` when set.
 - `validate` calls `draft.validate()` and stores errors.
 - `can_save` = no errors && draft != last_saved.
 - `save` sends `UiAction::SaveConfig(draft.clone())` and updates last_saved.
@@ -2588,10 +2593,12 @@ Expected: FAIL.
 - Download the font:
 ```bash
 mkdir -p crates/ui/assets/fonts
-curl -L -o crates/ui/assets/fonts/NotoSansJP-Regular.otf \
-  https://github.com/googlefonts/noto-cjk/raw/main/Sans/OTF/Japanese/NotoSansJP-Regular.otf
+curl -L -o crates/ui/assets/fonts/NotoSansJP-VF.ttf \
+  'https://github.com/google/fonts/raw/main/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf'
+curl -L -o crates/ui/assets/fonts/OFL.txt \
+  https://raw.githubusercontent.com/google/fonts/main/ofl/notosansjp/OFL.txt
 ```
-If the URL 404s, use the Google Fonts Noto Sans JP variable TTF. Commit the font and its OFL license (`assets/fonts/OFL.txt`).
+The OFL URL and the variable TTF both resolve; the older Noto CJK OTF URL in the original plan returns 404. Commit the font and `OFL.txt`.
 - `run_settings` uses `eframe::run_native` with `NativeOptions { viewport: ViewportBuilder::default().with_inner_size([900.0,700.0]).with_min_inner_size([760.0,560.0]), ..Default::default() }`.
 - UI tests are model-level; no screenshot tests.
 
