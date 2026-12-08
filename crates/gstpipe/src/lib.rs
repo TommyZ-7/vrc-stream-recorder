@@ -12,7 +12,9 @@ pub mod encoder;
 pub mod engine;
 pub mod video;
 
-pub use check::{CheckReport, aac_factory, check, init, optional_elements, required_elements};
+pub use check::{
+    CheckReport, aac_factory, check, init, optional_elements, required_elements, runtime_version,
+};
 pub use encoder::{
     ResolvedEncoder, apply_encoder_properties, probe_encoder, resolve_encoder, resolve_encoders,
 };

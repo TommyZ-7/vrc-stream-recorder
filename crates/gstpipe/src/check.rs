@@ -112,13 +112,18 @@ pub struct CheckReport {
     pub aac: Option<String>,
 }
 
+/// Version string of the linked GStreamer runtime.
+pub fn runtime_version() -> String {
+    let (major, minor, micro, _nano) = gst::version();
+    format!("{major}.{minor}.{micro}")
+}
+
 /// Inspect the GStreamer installation for `platform`.
 ///
 /// Call [`init`] first. This is intended to be called with the host platform;
 /// [`Platform::All`] uses the Linux element lists and the platform-independent
 /// encoder rows.
 pub fn check(platform: Platform) -> CheckReport {
-    let (major, minor, micro, _nano) = gst::version();
     let missing = |elements: &[&str]| {
         elements
             .iter()
@@ -128,7 +133,7 @@ pub fn check(platform: Platform) -> CheckReport {
     };
 
     CheckReport {
-        gstreamer_version: format!("{major}.{minor}.{micro}"),
+        gstreamer_version: runtime_version(),
         missing_required: missing(required_elements(platform)),
         missing_optional: missing(optional_elements(platform)),
         encoders: ENCODERS

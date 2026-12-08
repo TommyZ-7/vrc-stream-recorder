@@ -31,7 +31,10 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
     use vrc_app::platform_linux;
-    use vrc_app::shell::{Shell, ShellEvent, spawn_controller, spawn_osc_bridge, tray_model};
+    use vrc_app::shell::{
+        Shell, ShellEvent, spawn_controller_with_remote, spawn_osc_bridge, spawn_signal_bridge,
+        tray_model,
+    };
     use vrc_core::config::Config;
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
@@ -50,6 +53,10 @@ fn run_app(args: AppArgs) -> ExitCode {
     if let Err(err) = init_logging(diagnostics.clone(), args.debug) {
         eprintln!("failed to install the diagnostics logger: {err}");
     }
+    log::info!(
+        "GStreamer {} initialized (build API 1.24)",
+        vrc_gstpipe::runtime_version()
+    );
 
     if args.check {
         return platform_linux::check_command();
@@ -89,11 +96,9 @@ fn run_app(args: AppArgs) -> ExitCode {
         }
     };
 
-    let controller = Controller::new(deps);
     let (commands_tx, commands_rx) = unbounded::<Command>();
     let (events_tx, events_rx) = unbounded::<ShellEvent>();
     let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
-    let controller_thread = spawn_controller(controller, commands_rx, events_tx, snapshot.clone());
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
@@ -115,15 +120,30 @@ fn run_app(args: AppArgs) -> ExitCode {
         config,
         Box::new(paths.clone()),
         ipc,
-        commands_tx,
+        commands_tx.clone(),
         snapshot.clone(),
         tray_rx,
         events_rx,
-    )
-    .with_controller_thread(controller_thread)
-    .with_osc(osc_service, osc_tx)
-    .with_diagnostics(diagnostics)
-    .with_launched_by_autostart(args.autostart);
+    );
+    let remote_tx = shell
+        .remote_effects_sender()
+        .expect("a freshly built shell always owns the remote effects sender");
+    let controller = Controller::new(deps);
+    let controller_thread = spawn_controller_with_remote(
+        controller,
+        commands_rx,
+        events_tx,
+        snapshot.clone(),
+        remote_tx,
+    );
+
+    shell = shell
+        .with_controller_thread(controller_thread)
+        .with_osc(osc_service, osc_tx)
+        .with_diagnostics(diagnostics)
+        .with_launched_by_autostart(args.autostart);
+
+    let _signal_thread = spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 
     if let Some(err) = osc_startup_error {
         shell = shell.with_osc_startup_error(err);

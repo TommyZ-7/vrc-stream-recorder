@@ -24,6 +24,7 @@
 "notify.busy" = "The recorder is busy"
 "notify.invalid_config" = "The settings are invalid"
 "notify.save_failed" = "The settings could not be saved"
+"notify.save_timeout" = "The settings save did not finish in time; the previous file is still in use"
 "notify.osc_unavailable" = "OSC is unavailable: {detail}"
 
 "chatbox.start" = "Recording started"

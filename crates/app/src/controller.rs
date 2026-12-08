@@ -72,6 +72,9 @@ pub enum SideEffect {
     OscRecord(bool),
     /// Send a message to VRChat's chatbox.
     Chatbox(String),
+    /// The controller persisted a new configuration and the shell may reload
+    /// the file.
+    ConfigSaved,
     /// The snapshot changed and the tray/UI must refresh.
     SnapshotChanged,
     /// Open or focus the settings window.
@@ -153,6 +156,29 @@ impl Controller {
         }
     }
 
+    /// Provisional snapshot to publish before a slow start or stop runs.
+    ///
+    /// The controller worker sends this so the tray and settings window show
+    /// `Starting`/`Stopping` while encoder preroll or finalization blocks.
+    /// Invalid commands return `None` so an active recording is never replaced
+    /// by a provisional state that does not match reality.
+    pub fn provisional_snapshot(&self, command: &Command) -> Option<AppSnapshot> {
+        let state = match command {
+            Command::Start { .. } if matches!(&self.state, State::Idle | State::Error(_)) => {
+                State::Starting(StartStep::CheckVideo)
+            }
+            Command::Stop { origin } if self.state.is_recording() => {
+                State::Stopping(stop_reason(*origin))
+            }
+            _ => return None,
+        };
+
+        Some(AppSnapshot {
+            state,
+            ..self.snapshot()
+        })
+    }
+
     /// Apply one OSC parameter change.
     ///
     /// Record edges behave like tray/UI start and stop commands. Audio toggles
@@ -175,10 +201,12 @@ impl Controller {
                 }
             }
             OscEvent::Mic(enabled) => {
+                log::info!("OSC microphone toggle: enabled={enabled}");
                 self.config.audio.mic_enabled = enabled;
                 vec![SideEffect::SnapshotChanged]
             }
             OscEvent::VrchatAudio(enabled) => {
+                log::info!("OSC VRChat audio toggle: enabled={enabled}");
                 self.config.audio.vrchat_enabled = enabled;
                 vec![SideEffect::SnapshotChanged]
             }
@@ -186,7 +214,9 @@ impl Controller {
     }
 
     fn start(&mut self, _origin: StartOrigin) -> Vec<SideEffect> {
+        log::info!("start: requested");
         if !matches!(&self.state, State::Idle | State::Error(_)) {
+            log::info!("start: rejected because the recorder is busy");
             return vec![SideEffect::Notify(Notification::Other(
                 self.localized("notify.already_recording"),
             ))];
@@ -196,10 +226,20 @@ impl Controller {
             Ok(session) => {
                 self.last_error = None;
                 self.resolved = Some(session.resolved.clone());
-                self.state = State::Recording(session);
+                self.state = State::Recording(session.clone());
                 let now = self.clock.now();
                 self.last_frame_at = Some(now);
                 self.last_disk_check = Some(now);
+
+                log::info!(
+                    "recording started: path={} encoder={} size={}x{} fps={} bitrate_kbps={}",
+                    session.path.display(),
+                    session.resolved.encoder,
+                    session.plan.output_width,
+                    session.plan.output_height,
+                    session.plan.fps.as_u32(),
+                    session.plan.bitrate_kbps,
+                );
 
                 let mut effects = vec![SideEffect::OscRecord(true)];
                 if self.config.osc.chatbox {
@@ -215,26 +255,43 @@ impl Controller {
     /// Run the preflight checks in order and start the engine.
     fn preflight_and_start(&mut self) -> Result<RecordingSession, StartError> {
         self.state = State::Starting(StartStep::CheckVideo);
+        log::info!("start: probing the video input");
         let info = self.video.probe()?;
+        log::info!(
+            "start: video input is {}x{} {} (zero_copy={})",
+            info.width,
+            info.height,
+            info.format,
+            info.zero_copy,
+        );
 
         self.state = State::Starting(StartStep::CheckAudio);
         let vrchat_cfg = self.vrchat_config();
         let mic_cfg = self.mic_config();
         if vrchat_cfg.enabled {
+            log::info!("start: probing VRChat audio source `{}`", vrchat_cfg.source);
             let probe = self.vrchat_audio.probe(&vrchat_cfg)?;
             if !probe.available {
                 return Err(StartError::AudioUnavailable(probe.description));
             }
+            log::info!("start: VRChat audio is {}", probe.description);
+        } else {
+            log::info!("start: VRChat audio is disabled");
         }
         if mic_cfg.enabled {
+            log::info!("start: probing microphone source `{}`", mic_cfg.source);
             let probe = self.mic_audio.probe(&mic_cfg)?;
             if !probe.available {
                 return Err(StartError::AudioUnavailable(probe.description));
             }
+            log::info!("start: microphone is {}", probe.description);
+        } else {
+            log::info!("start: microphone is disabled");
         }
 
         self.state = State::Starting(StartStep::CheckDisk);
         let output_dir = self.output_dir();
+        log::info!("start: checking output directory {}", output_dir.display());
         std::fs::create_dir_all(&output_dir).map_err(|err| {
             StartError::OutputDirUnavailable(format!("{}: {err}", output_dir.display()))
         })?;
@@ -250,11 +307,19 @@ impl Controller {
                 required_gb,
             });
         }
+        log::info!(
+            "start: {:.1} GiB free, {required_gb} GiB required",
+            available as f64 / GIB as f64,
+        );
 
         let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
             .with_source_size(info.width, info.height);
 
         self.state = State::Starting(StartStep::ProbeEncoder);
+        log::info!(
+            "start: resolving encoders (configured={:?})",
+            self.config.output.encoder
+        );
         let encoders = resolve_encoders(&self.config.output, &info, host_platform());
         if encoders.is_empty() {
             return Err(if self.config.output.encoder.is_auto() {
@@ -270,8 +335,22 @@ impl Controller {
                 )
             });
         }
+        log::info!(
+            "start: encoder candidates: {}",
+            encoders
+                .iter()
+                .map(|encoder| encoder.spec.factory)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
 
         self.state = State::Starting(StartStep::BuildPipeline);
+        log::info!(
+            "start: building the pipeline at {}x{} for {} fps",
+            plan.output_width,
+            plan.output_height,
+            plan.fps.as_u32(),
+        );
         let video = self.video.build_src(&info)?;
         let vrchat_spec = if vrchat_cfg.enabled {
             Some(self.vrchat_audio.build_src(&vrchat_cfg)?)
@@ -295,11 +374,13 @@ impl Controller {
             encoders,
             platform: host_platform(),
         };
+        log::info!("start: opening the output file");
         self.engine.start(request)
     }
 
     fn fail_start(&mut self, err: StartError) -> Vec<SideEffect> {
         let detail = err.detail();
+        log::warn!("recording start failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Start,
             message_key: err.message_key(),
@@ -326,20 +407,27 @@ impl Controller {
         self.encoders.clear();
 
         if !self.state.is_recording() {
-            return match &self.state {
-                State::Starting(_) => vec![SideEffect::Notify(Notification::Other(
+            if matches!(&self.state, State::Starting(_)) {
+                log::info!("stop: rejected because start is still running");
+                return vec![SideEffect::Notify(Notification::Other(
                     self.localized("notify.busy"),
-                ))],
-                _ => Vec::new(),
-            };
+                ))];
+            }
+            return Vec::new();
         }
 
         let reason = stop_reason(origin);
+        log::info!("stop: requested (reason={reason:?})");
         self.state = State::Stopping(reason);
 
         match self.engine.stop(reason) {
-            Ok(_) => {
+            Ok(result) => {
                 self.state = State::Idle;
+                log::info!(
+                    "recording stopped: path={} bytes={} reason={reason:?}",
+                    result.path.display(),
+                    result.bytes,
+                );
 
                 let mut effects = vec![SideEffect::OscRecord(false)];
                 if origin_wants_chatbox(origin) && self.config.osc.chatbox {
@@ -354,6 +442,7 @@ impl Controller {
 
     fn fail_finalize(&mut self, err: FinalizeError) -> Vec<SideEffect> {
         let detail = err.to_string();
+        log::error!("recording finalization failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Finalize,
             message_key: err.message_key(),
@@ -370,6 +459,7 @@ impl Controller {
     }
 
     fn quit(&mut self) -> Vec<SideEffect> {
+        log::info!("quit: requested");
         let mut effects = if self.state.is_recording() {
             self.stop(StopOrigin::AppExit)
         } else if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
@@ -390,15 +480,25 @@ impl Controller {
 
         for event in self.engine.poll_events() {
             match event {
+                EngineEvent::Warning(detail) => {
+                    log::warn!("recording engine warning: {detail}");
+                }
                 EngineEvent::Error(detail) => {
+                    log::error!("recording engine error: {detail}");
                     let mut effects = vec![SideEffect::Notify(Notification::Other(detail))];
                     effects.extend(self.stop(StopOrigin::Auto(StopReason::PipelineError)));
                     return effects;
                 }
                 EngineEvent::ResolutionChanged { width, height } => {
+                    log::info!("recording engine reported a resolution change to {width}x{height}");
                     return self.split_resolution(width, height);
                 }
-                _ => {}
+                EngineEvent::Eos => {
+                    log::info!("recording engine reported end of stream");
+                }
+                EngineEvent::StateChanged(state) => {
+                    log::info!("recording engine state changed to {state:?}");
+                }
             }
         }
 
@@ -431,6 +531,7 @@ impl Controller {
 
     /// Continue recording into a new file after the source resolution changed.
     fn split_resolution(&mut self, width: u32, height: u32) -> Vec<SideEffect> {
+        log::info!("split: preparing a new file for {width}x{height}");
         let State::Recording(session) = &self.state else {
             return Vec::new();
         };
@@ -489,6 +590,11 @@ impl Controller {
 
         match self.engine.split(request) {
             Ok(session) => {
+                log::info!(
+                    "split: recording continues at {} (split_index={})",
+                    session.path.display(),
+                    session.split_index,
+                );
                 self.last_error = None;
                 self.resolved = Some(session.resolved.clone());
                 self.state = State::Recording(session);
@@ -506,12 +612,14 @@ impl Controller {
     /// Discard the old recording after a failed split preparation, then report
     /// the start error through the normal path.
     fn split_preparation_failed(&mut self, err: StartError) -> Vec<SideEffect> {
+        log::warn!("split preparation failed: {}", err.detail());
         let _ = self.stop(StopOrigin::Auto(StopReason::ResolutionSplit));
         self.fail_start(err)
     }
 
     /// Stop an active recording automatically and notify the user.
     fn auto_stop(&mut self, reason: StopReason, notification: Notification) -> Vec<SideEffect> {
+        log::info!("auto-stop: reason={reason:?}");
         let mut effects = vec![SideEffect::Notify(notification)];
         effects.extend(self.stop(StopOrigin::Auto(reason)));
         effects
@@ -531,14 +639,18 @@ impl Controller {
                 let threshold = u64::from(self.config.system.disk_threshold_gb) * GIB;
                 if available < threshold {
                     let available_gb = available as f64 / GIB as f64;
+                    log::warn!("disk check: {available_gb:.1} GiB is below the threshold");
                     self.auto_stop(StopReason::DiskLow, Notification::DiskLow { available_gb })
                 } else {
                     Vec::new()
                 }
             }
-            Err(err) => vec![SideEffect::Notify(Notification::Other(
-                self.disk_check_failed(&err),
-            ))],
+            Err(err) => {
+                log::warn!("disk check failed: {err}");
+                vec![SideEffect::Notify(Notification::Other(
+                    self.disk_check_failed(&err),
+                ))]
+            }
         }
     }
 
@@ -547,14 +659,16 @@ impl Controller {
             Ok(()) => {
                 let path = self.paths.config_dir().join("config.toml");
                 if let Err(err) = config.save_atomic(&path) {
+                    log::warn!("config save failed: {err}");
                     return vec![SideEffect::Notify(Notification::Other(format!(
                         "{}: {err}",
                         self.localized("notify.save_failed")
                     )))];
                 }
 
+                log::info!("config saved: {}", path.display());
                 self.config = config;
-                vec![SideEffect::SnapshotChanged]
+                vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged]
             }
             Err(errors) => {
                 let detail = errors
@@ -562,6 +676,7 @@ impl Controller {
                     .map(|error| format!("{}: {}", error.field, error.message))
                     .collect::<Vec<_>>()
                     .join("; ");
+                log::warn!("config rejected: {detail}");
                 vec![SideEffect::Notify(Notification::Other(format!(
                     "{}: {detail}",
                     self.localized("notify.invalid_config")

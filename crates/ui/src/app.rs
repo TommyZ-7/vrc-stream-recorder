@@ -3,7 +3,7 @@
 //! The eframe settings window.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::Local;
@@ -29,7 +29,7 @@ pub struct UiDeps {
     pub actions: Sender<UiAction>,
     pub i18n: Arc<RwLock<I18n>>,
     pub focus_requested: Arc<AtomicBool>,
-    pub context: Arc<Mutex<Option<egui::Context>>>,
+    pub context: crate::SharedUiContext,
     /// Shared diagnostics ring buffer. Task 24 builds this alongside its
     /// logger installation and passes the same handle here.
     pub diagnostics: Arc<Diagnostics>,

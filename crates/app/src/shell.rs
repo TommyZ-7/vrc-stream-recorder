@@ -8,17 +8,19 @@
 //! window, and notification daemon are never touched from the controller or
 //! `ksni` D-Bus callbacks.
 
+use std::any::Any;
 use std::ffi::OsString;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use vrc_core::config::{Config, ConfigError, Language, OscConfig};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{AppSnapshot, State};
@@ -28,7 +30,7 @@ use vrc_osc::{OscError, OscEvent, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
 use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel};
-use vrc_ui::{UiAction, UiDeps};
+use vrc_ui::{SharedUiContext, UiAction, UiDeps};
 
 use crate::commands::{Command, StartOrigin, StopOrigin};
 use crate::controller::{Controller, SideEffect};
@@ -41,6 +43,10 @@ const TICK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum time shutdown waits for the controller worker to finish.
 const CONTROLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time the shell waits for a save acknowledgement after the settings
+/// window closes.
+const CONFIG_SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Duplicate IPC show requests inside this window are coalesced.
 const IPC_SHOW_COALESCE: Duration = Duration::from_millis(500);
@@ -137,11 +143,184 @@ pub enum ShellEvent {
     Snapshot(AppSnapshot),
 }
 
+/// Shared OSC service slot used by the shell and the remote-effects
+/// dispatcher.
+///
+/// The concrete service stays behind a lock because the shell replaces it
+/// after a settings change while the dispatcher must keep applying OSC effects
+/// immediately.
+pub type SharedOsc = Arc<RwLock<Option<Arc<OscService>>>>;
+
+/// Create a shared OSC slot around an optional service.
+pub fn shared_osc(service: Option<OscService>) -> SharedOsc {
+    Arc::new(RwLock::new(service.map(Arc::new)))
+}
+
+/// Split effects into the ones applied away from the shell main thread and the
+/// ones that need the tray, settings window, or event loop.
+///
+/// Notifications and OSC writes must not wait for eframe to return, so the
+/// controller worker routes them through the remote dispatcher. Everything
+/// else, including [`SideEffect::ConfigSaved`], stays on the shell channel.
+pub fn partition_effects(effects: Vec<SideEffect>) -> (Vec<SideEffect>, Vec<SideEffect>) {
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+
+    for effect in effects {
+        match effect {
+            SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {
+                remote.push(effect);
+            }
+            _ => local.push(effect),
+        }
+    }
+
+    (local, remote)
+}
+
 /// Run the controller on a worker thread.
 ///
-/// The thread sends the effects and the updated snapshot after every command,
-/// updates the shared snapshot before publishing, and stops after a command
-/// produced [`SideEffect::Quit`].
+/// Every command publishes a provisional state before a slow start or stop,
+/// catches controller panics, and sends remote effects through `remote_tx` so
+/// notifications and OSC writes do not wait for the settings window.
+pub fn spawn_controller_with_remote(
+    mut controller: Controller,
+    commands: Receiver<Command>,
+    events: Sender<ShellEvent>,
+    snapshot: Arc<RwLock<AppSnapshot>>,
+    remote_tx: Sender<Vec<SideEffect>>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while let Ok(command) = commands.recv() {
+            if let Some(provisional) = controller.provisional_snapshot(&command) {
+                publish_snapshot(&snapshot, &events, provisional);
+            }
+
+            let result = catch_unwind(AssertUnwindSafe(|| controller.handle(command)));
+            let effects = match result {
+                Ok(effects) => effects,
+                Err(payload) => {
+                    let detail = panic_message(payload);
+                    log::error!("controller worker panicked: {detail}");
+
+                    // Try to finalize an active recording before reporting the
+                    // failure. A second panic must not keep the shell alive.
+                    let _ = catch_unwind(AssertUnwindSafe(|| controller.handle(Command::Quit)));
+                    let _ = remote_tx.send(vec![
+                        SideEffect::Notify(Notification::Other(
+                            "controller worker panicked".to_owned(),
+                        )),
+                        SideEffect::OscRecord(false),
+                    ]);
+
+                    let updated = controller.snapshot();
+                    *snapshot
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
+                    let _ = events.send(ShellEvent::Effects(vec![SideEffect::Quit]));
+                    let _ = events.send(ShellEvent::Snapshot(updated));
+                    break;
+                }
+            };
+
+            let quit = effects
+                .iter()
+                .any(|effect| matches!(effect, SideEffect::Quit));
+            let (local, remote) = partition_effects(effects);
+            if !remote.is_empty() && remote_tx.send(remote).is_err() {
+                log::warn!("remote effects channel closed; dropping effects");
+            }
+
+            let updated = controller.snapshot();
+            *snapshot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
+            if !local.is_empty() {
+                let _ = events.send(ShellEvent::Effects(local));
+            }
+            let _ = events.send(ShellEvent::Snapshot(updated));
+            if quit {
+                break;
+            }
+        }
+    })
+}
+
+/// Publish one snapshot to the shared slot and the shell channel.
+fn publish_snapshot(
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    events: &Sender<ShellEvent>,
+    updated: AppSnapshot,
+) {
+    *snapshot
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
+    let _ = events.send(ShellEvent::Snapshot(updated));
+}
+
+/// Format a panic payload for diagnostics.
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Apply remote effects on a dedicated thread.
+///
+/// The dispatcher owns shared notifier/OSC handles, so notifications and OSC
+/// record/chatbox writes still happen while eframe blocks the main thread.
+pub fn spawn_remote_dispatcher(
+    effects: Receiver<Vec<SideEffect>>,
+    notifier: Option<Arc<dyn Notifier>>,
+    osc: SharedOsc,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        for effects in effects {
+            apply_remote_effects(effects, notifier.as_deref(), &osc);
+        }
+    })
+}
+
+/// Apply one batch of remote effects to the shared sinks.
+pub fn apply_remote_effects(
+    effects: Vec<SideEffect>,
+    notifier: Option<&dyn Notifier>,
+    osc: &SharedOsc,
+) {
+    let service = osc
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    for effect in effects {
+        match effect {
+            SideEffect::Notify(notification) => match notifier {
+                Some(notifier) => notifier.notify(&notification),
+                None => log::info!("notification without a notifier: {notification:?}"),
+            },
+            SideEffect::OscRecord(on) => {
+                if let Some(service) = &service {
+                    service.set_record(on);
+                }
+            }
+            SideEffect::Chatbox(message) => {
+                if let Some(service) = &service {
+                    service.chatbox(&message);
+                }
+            }
+            other => log::debug!("remote dispatcher ignored a local effect: {other:?}"),
+        }
+    }
+}
+
+/// Run the controller on a worker thread without a remote dispatcher.
+///
+/// This keeps the original test-facing helper: every effect, including
+/// notifications and OSC writes, is published on the shell channel. The app
+/// binary uses [`spawn_controller_with_remote`].
 pub fn spawn_controller(
     mut controller: Controller,
     commands: Receiver<Command>,
@@ -150,15 +329,17 @@ pub fn spawn_controller(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(command) = commands.recv() {
+            if let Some(provisional) = controller.provisional_snapshot(&command) {
+                publish_snapshot(&snapshot, &events, provisional);
+            }
             let effects = controller.handle(command);
             let updated = controller.snapshot();
-            *snapshot
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
-
             let quit = effects
                 .iter()
                 .any(|effect| matches!(effect, SideEffect::Quit));
+            *snapshot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
             let _ = events.send(ShellEvent::Effects(effects));
             let _ = events.send(ShellEvent::Snapshot(updated));
             if quit {
@@ -264,16 +445,21 @@ pub struct Shell {
     tray: Option<Box<dyn TrayBackend>>,
     tray_rx: Option<Receiver<TrayCommand>>,
     effects_rx: Receiver<ShellEvent>,
-    notifier: Option<Box<dyn Notifier>>,
+    remote_tx: Option<Sender<Vec<SideEffect>>>,
+    remote_rx: Option<Receiver<Vec<SideEffect>>>,
+    remote_thread: Option<JoinHandle<()>>,
+    notifier: Option<Arc<dyn Notifier>>,
     autostart: Option<AutostartFn>,
     i18n: Arc<RwLock<I18n>>,
     focus_requested: Arc<AtomicBool>,
+    save_requested: Arc<AtomicBool>,
+    ui_context: SharedUiContext,
     diagnostics: Arc<Diagnostics>,
     ui_actions: Sender<UiAction>,
     ui_actions_rx: Option<Receiver<UiAction>>,
     tray_bridge: Option<JoinHandle<()>>,
     controller_thread: Option<JoinHandle<()>>,
-    osc: Option<OscService>,
+    osc: SharedOsc,
     osc_tx: Option<Sender<OscEvent>>,
     osc_config: OscConfig,
     osc_startup_error: Option<OscError>,
@@ -298,6 +484,7 @@ impl Shell {
         let language = resolve_language(config.system.language);
         let osc_config = config.osc.clone();
         let (ui_actions, ui_actions_rx) = unbounded();
+        let (remote_tx, remote_rx) = unbounded();
 
         Shell {
             config,
@@ -308,16 +495,21 @@ impl Shell {
             tray: None,
             tray_rx: Some(tray_rx),
             effects_rx,
+            remote_tx: Some(remote_tx),
+            remote_rx: Some(remote_rx),
+            remote_thread: None,
             notifier: None,
             autostart: None,
             i18n: Arc::new(RwLock::new(I18n::new(language))),
             focus_requested: Arc::new(AtomicBool::new(false)),
+            save_requested: Arc::new(AtomicBool::new(false)),
+            ui_context: vrc_ui::new_context_handle(),
             diagnostics: Arc::new(Diagnostics::new(0)),
             ui_actions,
             ui_actions_rx: Some(ui_actions_rx),
             tray_bridge: None,
             controller_thread: None,
-            osc: None,
+            osc: shared_osc(None),
             osc_tx: None,
             osc_config,
             osc_startup_error: None,
@@ -342,6 +534,7 @@ impl Shell {
         let (_tray_tx, tray_rx) = unbounded::<TrayCommand>();
         let (_events_tx, effects_rx) = unbounded::<ShellEvent>();
         let (ui_actions, ui_actions_rx) = unbounded::<UiAction>();
+        let (remote_tx, remote_rx) = unbounded();
 
         Shell {
             config,
@@ -352,16 +545,21 @@ impl Shell {
             tray: None,
             tray_rx: Some(tray_rx),
             effects_rx,
+            remote_tx: Some(remote_tx),
+            remote_rx: Some(remote_rx),
+            remote_thread: None,
             notifier: None,
             autostart: None,
             i18n: Arc::new(RwLock::new(I18n::new(Language::En))),
             focus_requested: Arc::new(AtomicBool::new(false)),
+            save_requested: Arc::new(AtomicBool::new(false)),
+            ui_context: vrc_ui::new_context_handle(),
             diagnostics: Arc::new(Diagnostics::new(0)),
             ui_actions,
             ui_actions_rx: Some(ui_actions_rx),
             tray_bridge: None,
             controller_thread: None,
-            osc: None,
+            osc: shared_osc(None),
             osc_tx: None,
             osc_config,
             osc_startup_error: None,
@@ -405,6 +603,12 @@ impl Shell {
 
     /// Install the shell-owned notifier used for controller effects.
     pub fn with_notifier(mut self, notifier: Box<dyn Notifier>) -> Shell {
+        self.notifier = Some(Arc::from(notifier));
+        self
+    }
+
+    /// Install an already-shared notifier.
+    pub fn with_shared_notifier(mut self, notifier: Arc<dyn Notifier>) -> Shell {
         self.notifier = Some(notifier);
         self
     }
@@ -431,9 +635,25 @@ impl Shell {
     /// the sender is kept so enabling OSC in the settings window can start the
     /// service without restarting the application.
     pub fn with_osc(mut self, service: Option<OscService>, tx: Sender<OscEvent>) -> Shell {
-        self.osc = service;
+        self.osc = shared_osc(service);
         self.osc_tx = Some(tx);
         self
+    }
+
+    /// Sender for effects the remote dispatcher applies off the main thread.
+    ///
+    /// The binary passes a clone to [`spawn_controller_with_remote`] before
+    /// calling [`Shell::run`].
+    pub fn remote_effects_sender(&self) -> Option<Sender<Vec<SideEffect>>> {
+        self.remote_tx.clone()
+    }
+
+    /// Shared slot holding the live egui context while settings is open.
+    ///
+    /// The signal bridge uses it to close a window that is blocking the main
+    /// thread.
+    pub fn ui_context_handle(&self) -> SharedUiContext {
+        self.ui_context.clone()
     }
 
     /// Remember an OSC bind failure from startup so [`Shell::run`] can notify
@@ -466,8 +686,16 @@ impl Shell {
     }
 
     fn start_background_threads(&mut self) {
+        if let Some(effects) = self.remote_rx.take() {
+            self.remote_thread = Some(spawn_remote_dispatcher(
+                effects,
+                self.notifier.clone(),
+                self.osc.clone(),
+            ));
+        }
         if let Some(actions) = self.ui_actions_rx.take() {
-            let _ = spawn_ui_action_bridge(actions, self.commands.clone());
+            let _ =
+                spawn_ui_action_bridge(actions, self.commands.clone(), self.save_requested.clone());
         }
         if let Some(tray_rx) = self.tray_rx.take() {
             self.tray_bridge = Some(spawn_tray_bridge(
@@ -504,17 +732,12 @@ impl Shell {
     fn apply_effects(&mut self, effects: Vec<SideEffect>) {
         for effect in effects {
             match effect {
-                SideEffect::Notify(notification) => self.notify(&notification),
-                SideEffect::OscRecord(on) => {
-                    if let Some(osc) = &self.osc {
-                        osc.set_record(on);
-                    }
+                // Remote effects are applied by the dispatcher thread and must
+                // never be replayed on the main thread.
+                SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {
+                    log::debug!("shell main thread ignored a remote effect: {effect:?}");
                 }
-                SideEffect::Chatbox(message) => {
-                    if let Some(osc) = &self.osc {
-                        osc.chatbox(&message);
-                    }
-                }
+                SideEffect::ConfigSaved => {}
                 // A snapshot follows every effect list.
                 SideEffect::SnapshotChanged => {}
                 SideEffect::ShowSettings => self.open_settings(),
@@ -526,6 +749,7 @@ impl Shell {
                     }
                 }
                 SideEffect::Quit => {
+                    vrc_ui::request_close(&self.ui_context);
                     self.quit = true;
                     return;
                 }
@@ -577,6 +801,15 @@ impl Shell {
         }
     }
 
+    /// Translate `key` with the shell's active locale.
+    fn localized(&self, key: &str) -> String {
+        self.i18n
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .t(key)
+            .to_owned()
+    }
+
     fn apply_autostart(&self, enabled: bool) {
         let Some(set) = &self.autostart else {
             return;
@@ -595,7 +828,7 @@ impl Shell {
             actions: self.ui_actions.clone(),
             i18n: self.i18n.clone(),
             focus_requested: self.focus_requested.clone(),
-            context: Arc::new(Mutex::new(None)),
+            context: self.ui_context.clone(),
             diagnostics: self.diagnostics.clone(),
         };
 
@@ -604,8 +837,66 @@ impl Shell {
             log::warn!("settings window failed: {err}");
         }
 
+        if self.save_requested.swap(false, Ordering::SeqCst) {
+            self.await_config_save_ack();
+        }
+        if self.quit {
+            return;
+        }
         self.reload_config_after_window();
-        self.drain_queued_after_window();
+        if self.drain_queued_after_window() {
+            // A ConfigSaved effect queued just as the window closed may have
+            // arrived after the acknowledgement wait. Reload once more so the
+            // shell never keeps the old language/OSC/autostart settings.
+            self.reload_config_after_window();
+        }
+    }
+
+    /// Wait for the controller to acknowledge a queued config save.
+    ///
+    /// The save runs on the controller worker while eframe blocks the main
+    /// thread. Reloading before the acknowledgement would read the old file,
+    /// so queued snapshots and effects are applied while waiting.
+    fn await_config_save_ack(&mut self) {
+        match await_config_saved(&self.effects_rx, CONFIG_SAVE_TIMEOUT) {
+            ConfigSaveWait::Acknowledged(events) => {
+                self.apply_shell_events(events);
+            }
+            ConfigSaveWait::TimedOut(events) => {
+                self.apply_shell_events(events);
+                let detail = self.localized("notify.save_timeout");
+                log::warn!("{detail}");
+                self.notify(&Notification::Other(detail));
+            }
+            ConfigSaveWait::Disconnected(events) => {
+                self.apply_shell_events(events);
+                log::warn!("controller channel closed while waiting for a config save");
+            }
+        }
+    }
+
+    /// Apply already-received shell events in order.
+    ///
+    /// Returns whether a [`SideEffect::ConfigSaved`] marker was seen.
+    fn apply_shell_events(&mut self, events: Vec<ShellEvent>) -> bool {
+        let mut config_saved = false;
+        for event in events {
+            match event {
+                ShellEvent::Effects(effects) => {
+                    config_saved |= effects.contains(&SideEffect::ConfigSaved);
+                    let effects = effects
+                        .into_iter()
+                        .filter(|effect| !matches!(effect, SideEffect::ShowSettings))
+                        .collect();
+                    self.apply_effects(effects);
+                    if self.quit {
+                        return config_saved;
+                    }
+                }
+                ShellEvent::Snapshot(snapshot) => self.apply_snapshot(snapshot),
+            }
+        }
+        config_saved
     }
 
     fn reload_config_after_window(&mut self) {
@@ -625,6 +916,23 @@ impl Shell {
         }
 
         self.refresh_tray_from_snapshot();
+    }
+
+    /// Current OSC service, if one is running.
+    fn current_osc(&self) -> Option<Arc<OscService>> {
+        self.osc
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replace the shared OSC service and return the previous one.
+    fn replace_osc(&self, service: Option<OscService>) -> Option<Arc<OscService>> {
+        let mut slot = self
+            .osc
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *slot, service.map(Arc::new))
     }
 
     /// Start, stop, or restart the OSC service after settings changed.
@@ -653,12 +961,13 @@ impl Shell {
         let new_config = self.config.osc.clone();
         let old_config = self.osc_config.clone();
         let same_listen_port = new_config.listen_port == old_config.listen_port;
+        let old_service = self.current_osc();
 
-        if same_listen_port && self.osc.is_some() {
+        if same_listen_port && old_service.is_some() {
             self.stop_osc_service();
             match OscService::start(new_config.clone(), tx.clone()) {
                 Ok(service) => {
-                    self.osc = Some(service);
+                    self.replace_osc(Some(service));
                     self.osc_config = new_config;
                 }
                 Err(err) => {
@@ -666,11 +975,11 @@ impl Shell {
                     match OscService::start(old_config.clone(), tx) {
                         Ok(service) => {
                             log::info!("restored the previous OSC configuration");
-                            self.osc = Some(service);
+                            self.replace_osc(Some(service));
                         }
                         Err(restore_err) => {
                             self.notify_osc_error(&restore_err);
-                            self.osc = None;
+                            self.replace_osc(None);
                         }
                     }
                 }
@@ -680,7 +989,7 @@ impl Shell {
 
         match OscService::start(new_config.clone(), tx) {
             Ok(service) => {
-                if let Some(old) = self.osc.replace(service) {
+                if let Some(old) = self.replace_osc(Some(service)) {
                     old.shutdown();
                 }
                 self.osc_config = new_config;
@@ -690,7 +999,7 @@ impl Shell {
     }
 
     fn stop_osc_service(&mut self) {
-        if let Some(service) = self.osc.take() {
+        if let Some(service) = self.replace_osc(None) {
             service.shutdown();
         }
     }
@@ -720,28 +1029,13 @@ impl Shell {
     ///
     /// A queued `ShowSettings` effect only meant "focus the open window"; the
     /// window has already closed, so it must not reopen it.
-    fn drain_queued_after_window(&mut self) {
+    fn drain_queued_after_window(&mut self) -> bool {
         let events: Vec<ShellEvent> = self.effects_rx.try_iter().collect();
-
-        for event in events {
-            match event {
-                ShellEvent::Effects(effects) => {
-                    let effects = effects
-                        .into_iter()
-                        .filter(|effect| !matches!(effect, SideEffect::ShowSettings))
-                        .collect();
-                    self.apply_effects(effects);
-                    if self.quit {
-                        return;
-                    }
-                }
-                ShellEvent::Snapshot(snapshot) => self.apply_snapshot(snapshot),
-            }
-        }
+        self.apply_shell_events(events)
     }
 
     fn shutdown(&mut self) {
-        self.stop_osc_service();
+        vrc_ui::request_close(&self.ui_context);
 
         if let Some(handle) = self.controller_thread.take() {
             let deadline = Instant::now() + CONTROLLER_SHUTDOWN_TIMEOUT;
@@ -761,6 +1055,16 @@ impl Shell {
             }
         }
 
+        // Drain remote effects (notifications and OSC writes) after the
+        // controller finished its final stop, then stop the OSC listener.
+        self.remote_tx = None;
+        if let Some(handle) = self.remote_thread.take() {
+            if handle.join().is_err() {
+                log::warn!("remote effects dispatcher panicked during shutdown");
+            }
+        }
+        self.stop_osc_service();
+
         // Stop the SNI service first so the tray bridge's receiver disconnects.
         self.tray = None;
         if let Some(handle) = self.tray_bridge.take() {
@@ -771,16 +1075,114 @@ impl Shell {
     }
 }
 
+/// Result of waiting for the controller's config-save acknowledgement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigSaveWait {
+    /// The controller saved the file; every received event is included.
+    Acknowledged(Vec<ShellEvent>),
+    /// No acknowledgement arrived before the deadline.
+    TimedOut(Vec<ShellEvent>),
+    /// The controller channel closed first.
+    Disconnected(Vec<ShellEvent>),
+}
+
+/// Wait for [`SideEffect::ConfigSaved`] on the shell event channel.
+///
+/// This is a pure helper so the timeout and ordering behavior can be tested
+/// without a window or controller. The caller applies the returned events in
+/// order; the `ConfigSaved` marker itself is a no-op for the shell.
+pub fn await_config_saved(events: &Receiver<ShellEvent>, timeout: Duration) -> ConfigSaveWait {
+    let deadline = Instant::now() + timeout;
+    let mut collected = Vec::new();
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ConfigSaveWait::TimedOut(collected);
+        }
+
+        match events.recv_timeout(remaining) {
+            Ok(event) => {
+                let acknowledged = matches!(
+                    &event,
+                    ShellEvent::Effects(effects) if effects.contains(&SideEffect::ConfigSaved)
+                );
+                collected.push(event);
+                if acknowledged {
+                    return ConfigSaveWait::Acknowledged(collected);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return ConfigSaveWait::TimedOut(collected);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return ConfigSaveWait::Disconnected(collected);
+            }
+        }
+    }
+}
+
+/// Forward one terminating signal to the controller and close the settings
+/// window.
+///
+/// Returning `false` means the controller channel is closed. The function is
+/// called from a normal thread fed by `signal-hook`'s self-pipe iterator, so
+/// only the signal-hook registration runs in the signal handler itself.
+#[cfg(target_os = "linux")]
+pub fn handle_signal(
+    signal: i32,
+    commands: &Sender<Command>,
+    ui_context: &SharedUiContext,
+) -> bool {
+    log::info!("received signal {signal}; finalizing and quitting");
+    vrc_ui::request_close(ui_context);
+    commands.send(Command::Quit).is_ok()
+}
+
+/// Install SIGTERM/SIGINT handling and forward both to [`Command::Quit`].
+///
+/// The controller finalizes an active recording before the shell exits. If the
+/// settings window is open, it is closed through the shared egui context and
+/// the queued Quit is processed after eframe returns.
+#[cfg(target_os = "linux")]
+pub fn spawn_signal_bridge(
+    commands: Sender<Command>,
+    ui_context: SharedUiContext,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut signals = match signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ]) {
+            Ok(signals) => signals,
+            Err(err) => {
+                log::warn!("failed to install termination signal handlers: {err}");
+                return;
+            }
+        };
+
+        for signal in signals.forever() {
+            if !handle_signal(signal, &commands, &ui_context) {
+                break;
+            }
+        }
+    })
+}
+
 /// Bridge UI actions to controller commands.
 ///
 /// The settings window blocks the shell main thread, so this thread keeps
-/// Start/Stop/Save working while the window is open.
+/// Start/Stop/Save working while the window is open. It also marks a save as
+/// requested so the shell waits for the controller's acknowledgement before
+/// reloading the file.
 fn spawn_ui_action_bridge(
     actions: Receiver<UiAction>,
     commands: Sender<Command>,
+    save_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         for action in actions {
+            let is_save = matches!(action, UiAction::SaveConfig(_));
             let command = match action {
                 UiAction::Start => Command::Start {
                     origin: StartOrigin::Ui,
@@ -798,6 +1200,9 @@ fn spawn_ui_action_bridge(
 
             if commands.send(command).is_err() {
                 break;
+            }
+            if is_save {
+                save_requested.store(true, Ordering::SeqCst);
             }
         }
     })
@@ -950,7 +1355,8 @@ mod tests {
     fn ui_action_bridge_maps_actions_and_ignores_close() {
         let (actions_tx, actions_rx) = unbounded();
         let (commands_tx, commands_rx) = unbounded();
-        let handle = spawn_ui_action_bridge(actions_rx, commands_tx);
+        let save_requested = Arc::new(AtomicBool::new(false));
+        let handle = spawn_ui_action_bridge(actions_rx, commands_tx, save_requested.clone());
 
         actions_tx.send(UiAction::Start).unwrap();
         actions_tx.send(UiAction::Stop).unwrap();
@@ -978,6 +1384,10 @@ mod tests {
                 Command::ApplyUpdate,
                 Command::SaveConfig(Config::default()),
             ]
+        );
+        assert!(
+            save_requested.load(Ordering::SeqCst),
+            "forwarding SaveConfig must mark a save as requested"
         );
     }
 
@@ -1062,6 +1472,133 @@ mod tests {
     }
 
     #[test]
+    fn remote_effects_are_partitioned_away_from_the_shell_channel() {
+        let effects = vec![
+            SideEffect::Notify(Notification::InputLost),
+            SideEffect::OscRecord(false),
+            SideEffect::Chatbox("stop".into()),
+            SideEffect::ConfigSaved,
+            SideEffect::SnapshotChanged,
+            SideEffect::Quit,
+        ];
+
+        let (local, remote) = partition_effects(effects);
+        assert_eq!(
+            remote,
+            vec![
+                SideEffect::Notify(Notification::InputLost),
+                SideEffect::OscRecord(false),
+                SideEffect::Chatbox("stop".into()),
+            ]
+        );
+        assert_eq!(
+            local,
+            vec![
+                SideEffect::ConfigSaved,
+                SideEffect::SnapshotChanged,
+                SideEffect::Quit,
+            ]
+        );
+    }
+
+    #[test]
+    fn config_save_wait_acknowledges_a_delayed_save() {
+        let (events_tx, events_rx) = unbounded();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            events_tx
+                .send(ShellEvent::Snapshot(AppSnapshot::default()))
+                .unwrap();
+            events_tx
+                .send(ShellEvent::Effects(vec![
+                    SideEffect::ConfigSaved,
+                    SideEffect::SnapshotChanged,
+                ]))
+                .unwrap();
+        });
+
+        let wait = await_config_saved(&events_rx, Duration::from_secs(1));
+        match wait {
+            ConfigSaveWait::Acknowledged(events) => {
+                assert_eq!(events.len(), 2, "both queued events must be returned");
+                assert!(matches!(events[0], ShellEvent::Snapshot(_)));
+                assert!(matches!(
+                    &events[1],
+                    ShellEvent::Effects(effects) if effects.contains(&SideEffect::ConfigSaved)
+                ));
+            }
+            other => panic!("expected an acknowledgement, got {other:?}"),
+        }
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn config_save_wait_times_out_without_an_acknowledgement() {
+        let (_events_tx, events_rx) = unbounded();
+        assert_eq!(
+            await_config_saved(&events_rx, Duration::from_millis(20)),
+            ConfigSaveWait::TimedOut(Vec::new())
+        );
+    }
+
+    #[test]
+    fn remote_dispatcher_applies_notifications_and_osc_immediately() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (osc_events, _osc_rx) = unbounded();
+        let config = OscConfig {
+            enabled: true,
+            listen_port: 0,
+            vrchat_input_port: receiver.local_addr().unwrap().port(),
+            chatbox: true,
+            ..OscConfig::default()
+        };
+        let service = OscService::start(config, osc_events).unwrap();
+        let osc = shared_osc(Some(service));
+        let notifier = FakeNotifier::default();
+        let (remote_tx, remote_rx) = unbounded();
+        let handle =
+            spawn_remote_dispatcher(remote_rx, Some(Arc::new(notifier.clone())), osc.clone());
+
+        remote_tx
+            .send(vec![
+                SideEffect::Notify(Notification::InputLost),
+                SideEffect::OscRecord(false),
+                SideEffect::Chatbox("recording stopped".into()),
+            ])
+            .unwrap();
+        drop(remote_tx);
+        handle.join().unwrap();
+
+        assert_eq!(notifier.notifications(), vec![Notification::InputLost]);
+        let mut buffer = [0_u8; 2048];
+        for _ in 0..2 {
+            let (len, _) = receiver.recv_from(&mut buffer).unwrap();
+            assert!(len > 0, "each OSC write must reach the VRChat port");
+        }
+        if let Some(service) = osc.read().unwrap().clone() {
+            service.shutdown();
+        }
+    }
+
+    #[test]
+    fn sigterm_requests_quit_and_closes_the_settings_window() {
+        let (commands_tx, commands_rx) = unbounded();
+        let ui_context = vrc_ui::new_context_handle();
+        assert!(handle_signal(
+            signal_hook::consts::SIGTERM,
+            &commands_tx,
+            &ui_context
+        ));
+        assert_eq!(
+            commands_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Command::Quit
+        );
+    }
+
+    #[test]
     fn osc_service_restarts_and_keeps_the_old_service_on_bind_failure() {
         let dir = tempfile::tempdir().unwrap();
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1085,27 +1622,33 @@ mod tests {
         enabled.enabled = true;
         shell.config.osc = enabled.clone();
         shell.restart_osc_if_changed();
-        assert!(shell.osc.is_some(), "enabling OSC must start the service");
-        assert_eq!(shell.osc.as_ref().unwrap().local_addr().port(), listen_port);
+        assert!(
+            shell.current_osc().is_some(),
+            "enabling OSC must start the service"
+        );
+        assert_eq!(
+            shell.current_osc().unwrap().local_addr().port(),
+            listen_port
+        );
 
         // A non-port change must restart the listener on the same concrete
         // port, proving the old listener released it first.
         enabled.chatbox = true;
         shell.config.osc = enabled.clone();
         shell.restart_osc_if_changed();
-        assert!(shell.osc.is_some());
+        assert!(shell.current_osc().is_some());
         assert_eq!(
-            shell.osc.as_ref().unwrap().local_addr().port(),
+            shell.current_osc().unwrap().local_addr().port(),
             listen_port,
             "the restarted listener must reuse the configured port"
         );
-        shell.osc.as_ref().unwrap().chatbox("restarted");
+        shell.current_osc().unwrap().chatbox("restarted");
         let mut buffer = [0_u8; 1024];
         let (len, _) = receiver.recv_from(&mut buffer).unwrap();
         assert!(len > 0, "the restarted service must still send write-back");
 
         // A conflicting listen port must leave the previous service running.
-        let old_port = shell.osc.as_ref().unwrap().local_addr().port();
+        let old_port = shell.current_osc().unwrap().local_addr().port();
         let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut conflicting = shell.config.osc.clone();
         conflicting.listen_port = blocker.local_addr().unwrap().port();
@@ -1113,8 +1656,7 @@ mod tests {
         shell.restart_osc_if_changed();
         assert_eq!(
             shell
-                .osc
-                .as_ref()
+                .current_osc()
                 .map(|service| service.local_addr().port()),
             Some(old_port),
             "a failed restart must keep the old service"
@@ -1123,7 +1665,10 @@ mod tests {
 
         shell.config.osc.enabled = false;
         shell.restart_osc_if_changed();
-        assert!(shell.osc.is_none(), "disabling OSC must stop the service");
+        assert!(
+            shell.current_osc().is_none(),
+            "disabling OSC must stop the service"
+        );
 
         shell.shutdown();
     }
