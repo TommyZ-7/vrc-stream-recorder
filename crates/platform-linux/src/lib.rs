@@ -7,10 +7,12 @@
 //! On non-Linux targets the crate-level `cfg` above removes every item, so the
 //! crate still builds as an empty library there.
 
+pub mod audio;
 pub mod autostart;
 pub mod paths;
 pub mod video;
 
+pub use audio::{AudioDevice, LinuxMicInput, build_mic_source, list_input_devices};
 pub use autostart::LinuxAutostart;
 pub use paths::LinuxPaths;
 #[cfg(feature = "test-source")]
