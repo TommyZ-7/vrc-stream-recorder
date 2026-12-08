@@ -25,6 +25,13 @@ const TEST_APP: &str = "VRChat";
 
 struct ChildGuard(Child);
 
+impl ChildGuard {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -256,6 +263,122 @@ fn file_has_audio_data(path: &Path) -> bool {
     // 96 KiB of S16LE stereo at 48 kHz is about 0.5 s of captured audio; the
     // WAV header alone is much smaller.
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 96 * 1024)
+}
+
+#[test]
+#[ignore = "requires PIPEWIRE_TEST=1 and a live PipeWire server"]
+fn losing_vrchat_posts_an_error_on_the_capture_bus() {
+    if !prerequisites_met() {
+        return;
+    }
+
+    gst::init().expect("GStreamer initialization failed");
+    let dir = tempfile::tempdir().expect("failed to create the test directory");
+    let tone = dir.path().join("tone.wav");
+
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=20",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&tone)
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to generate the test tone");
+
+    let play = Command::new("pw-play")
+        .args([
+            "-P",
+            "application.name=VRChat application.process.binary=VRChat.exe",
+        ])
+        .arg(&tone)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to start pw-play");
+    let mut play = ChildGuard(play);
+
+    let input = LinuxVrchatInput::for_test_app(TEST_APP);
+    let cfg = AudioSourceConfig {
+        enabled: true,
+        source: "auto".to_owned(),
+        volume_db: 0.0,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match input.probe(&cfg) {
+            Ok(_) => break,
+            Err(error) if Instant::now() < deadline => {
+                eprintln!("waiting for VRChat playback: {error}");
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => panic!("VRChat playback never appeared: {error}"),
+        }
+    }
+
+    let spec = input
+        .build_src(&cfg)
+        .expect("failed to build the VRChat capture source");
+    let mut handle = spec.handle;
+
+    let pipeline = gst::Pipeline::new();
+    let convert = gst::ElementFactory::make("audioconvert")
+        .build()
+        .expect("failed to create audioconvert");
+    let sink = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .build()
+        .expect("failed to create fakesink");
+    pipeline
+        .add_many([&spec.element, &convert, &sink])
+        .expect("failed to add the test pipeline");
+    gst::Element::link_many([&spec.element, &convert, &sink])
+        .expect("failed to link the test pipeline");
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("failed to start the test pipeline");
+
+    // Give the live pipeline a moment to consume captured buffers before the
+    // playback node disappears.
+    thread::sleep(Duration::from_millis(500));
+    play.kill();
+
+    let bus = pipeline.bus().expect("the test pipeline has no bus");
+    let message = bus.timed_pop_filtered(
+        gst::ClockTime::from_seconds(8),
+        &[gst::MessageType::Error, gst::MessageType::Eos],
+    );
+
+    let failed = match message {
+        Some(message) => match message.view() {
+            gst::MessageView::Error(error) => {
+                let detail = error.error().message().to_string();
+                eprintln!("capture loss surfaced as: {detail}");
+                detail.contains("VRChat")
+            }
+            gst::MessageView::Eos(_) => false,
+            _ => false,
+        },
+        None => false,
+    };
+
+    let _ = pipeline.set_state(gst::State::Null);
+    drop(handle.take());
+
+    assert!(
+        failed,
+        "losing the VRChat node did not post a capture error on the bus"
+    );
 }
 
 #[test]

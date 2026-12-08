@@ -16,9 +16,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -84,14 +84,18 @@ pub struct VrchatAudioNode {
 /// `Stream/Output/Audio` are returned. The application label prefers
 /// `application.process.binary` and falls back to `application.name`.
 pub fn parse_playback_nodes(json: &str) -> Vec<VrchatAudioNode> {
-    let Ok(objects) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
+    parse_playback_nodes_or_error(json).unwrap_or_default()
+}
 
-    objects
+/// Fallible parser used by discovery so a corrupt `pw-dump` is distinguishable
+/// from a valid dump that simply has no matching playback node.
+fn parse_playback_nodes_or_error(json: &str) -> Result<Vec<VrchatAudioNode>, serde_json::Error> {
+    let objects: Vec<serde_json::Value> = serde_json::from_str(json)?;
+
+    Ok(objects
         .into_iter()
         .filter_map(parse_playback_node)
-        .collect()
+        .collect())
 }
 
 fn parse_playback_node(object: serde_json::Value) -> Option<VrchatAudioNode> {
@@ -252,7 +256,8 @@ impl<R: CommandRunner> LinuxVrchatInput<R> {
             .run("pw-dump", &[])
             .map_err(|err| unavailable(format!("pw-dump: {err}")))?;
 
-        Ok(parse_playback_nodes(&json))
+        parse_playback_nodes_or_error(&json)
+            .map_err(|err| unavailable(format!("pw-dump returned invalid JSON: {err}")))
     }
 
     fn selected<'a>(
@@ -371,14 +376,93 @@ struct PortRef {
     port_id: u32,
 }
 
+#[derive(Default)]
+struct FailureState {
+    failed: bool,
+    detail: Option<String>,
+}
+
+/// Posts a fatal capture error, ends the `appsrc` stream, and stops the loop.
+///
+/// Clones share one failure state, so the first failure wins and every later
+/// signal is ignored. The GStreamer error message is what makes the recording
+/// engine surface the loss as an error; EOS alone is not treated as a loss by
+/// the controller.
+#[derive(Clone)]
+struct CaptureFailure {
+    state: Arc<Mutex<FailureState>>,
+    shutdown: Arc<AtomicBool>,
+    appsrc: gst_app::AppSrc,
+    stop: pw::channel::Sender<()>,
+}
+
+impl CaptureFailure {
+    fn new(
+        appsrc: gst_app::AppSrc,
+        stop: pw::channel::Sender<()>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FailureState::default())),
+            shutdown,
+            appsrc,
+            stop,
+        }
+    }
+
+    fn fail(&self, detail: impl Into<String>) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        let detail = detail.into();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.failed {
+                return;
+            }
+            state.failed = true;
+            state.detail = Some(detail.clone());
+        }
+
+        let _ = self
+            .appsrc
+            .post_message(gst::message::Error::new(gst::LibraryError::Failed, &detail));
+        let _ = self.appsrc.end_of_stream();
+        let _ = self.stop.send(());
+    }
+
+    fn failed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failed
+    }
+
+    fn error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .detail
+            .clone()
+    }
+}
+
 /// Owns the dedicated PipeWire thread and its GStreamer pusher.
 ///
 /// Dropping the handle asks the capture thread to quit and joins both helper
-/// threads. PipeWire objects never leave the capture thread.
+/// threads. Tear the recording pipeline down before dropping the handle so
+/// the final buffers are flushed; `Drop` ends the `appsrc` stream before
+/// joining, so a live pipeline cannot leave the pusher blocked indefinitely.
+/// PipeWire objects never leave the capture thread.
 pub struct PipeWireAppCapture {
     stop: Option<pw::channel::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     pusher: Option<Pusher>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl PipeWireAppCapture {
@@ -391,17 +475,19 @@ impl PipeWireAppCapture {
         appsrc: gst_app::AppSrc,
     ) -> Result<PipeWireAppCapture, StartError> {
         pw::init();
+        ensure_gst()?;
 
+        let shutdown = Arc::new(AtomicBool::new(false));
         let (stop_tx, stop_rx) = pw::channel::channel::<()>();
         let (setup_tx, setup_rx) = mpsc::sync_channel::<Result<(), StartError>>(1);
         let (queue_tx, queue_rx) = mpsc::sync_channel::<CapturedChunk>(QUEUE_CAPACITY);
+        let failure = CaptureFailure::new(appsrc.clone(), stop_tx.clone(), Arc::clone(&shutdown));
 
-        let mut pusher = Pusher::spawn(appsrc.clone(), queue_rx, stop_tx.clone())?;
-        let thread_stop = stop_tx.clone();
+        let mut pusher = Pusher::spawn(appsrc.clone(), queue_rx, failure.clone())?;
         let thread = match thread::Builder::new()
             .name("vrchat-audio-pw".to_owned())
             .spawn(move || {
-                capture_thread(node, appsrc, queue_tx, thread_stop, stop_rx, setup_tx);
+                capture_thread(node, appsrc, queue_tx, failure, stop_rx, setup_tx);
             }) {
             Ok(thread) => thread,
             Err(err) => {
@@ -417,22 +503,26 @@ impl PipeWireAppCapture {
                 stop: Some(stop_tx),
                 thread: Some(thread),
                 pusher: Some(pusher),
+                shutdown,
             }),
             Ok(Err(err)) => {
-                stop_capture(&stop_tx, thread);
+                shutdown.store(true, Ordering::Release);
                 pusher.stop();
+                stop_capture(&stop_tx, thread);
                 Err(err)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                stop_capture(&stop_tx, thread);
+                shutdown.store(true, Ordering::Release);
                 pusher.stop();
+                stop_capture(&stop_tx, thread);
                 Err(unavailable(format!(
-                    "timed out after {SETUP_TIMEOUT:?} setting up VRChat audio capture"
+                    "timed out after {START_TIMEOUT:?} setting up VRChat audio capture"
                 )))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                stop_capture(&stop_tx, thread);
+                shutdown.store(true, Ordering::Release);
                 pusher.stop();
+                stop_capture(&stop_tx, thread);
                 Err(unavailable(
                     "the PipeWire capture thread exited before setup completed",
                 ))
@@ -443,6 +533,13 @@ impl PipeWireAppCapture {
 
 impl Drop for PipeWireAppCapture {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+
+        if let Some(mut pusher) = self.pusher.take() {
+            // end_of_stream() broadcasts the appsrc queue condition, so a
+            // pusher blocked in push_buffer() returns EOS before we join it.
+            pusher.begin_shutdown();
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -463,6 +560,7 @@ fn stop_capture(stop: &pw::channel::Sender<()>, thread: JoinHandle<()>) {
 
 /// GStreamer pusher that drains captured buffers off the realtime thread.
 struct Pusher {
+    appsrc: gst_app::AppSrc,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -471,14 +569,15 @@ impl Pusher {
     fn spawn(
         appsrc: gst_app::AppSrc,
         queue: Receiver<CapturedChunk>,
-        stop: pw::channel::Sender<()>,
+        failure: CaptureFailure,
     ) -> Result<Self, StartError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = stopped.clone();
+        let thread_appsrc = appsrc.clone();
 
         let thread = thread::Builder::new()
             .name("vrchat-audio-push".to_owned())
-            .spawn(move || push_loop(appsrc, queue, stop, thread_stopped))
+            .spawn(move || push_loop(thread_appsrc, queue, failure, thread_stopped))
             .map_err(|err| {
                 unavailable(format!(
                     "failed to spawn the VRChat audio pusher thread: {err}"
@@ -486,13 +585,20 @@ impl Pusher {
             })?;
 
         Ok(Self {
+            appsrc,
             stop: stopped,
             thread: Some(thread),
         })
     }
 
-    fn stop(&mut self) {
+    /// Mark the pusher as stopping and unblock a pending `push_buffer`.
+    fn begin_shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.appsrc.end_of_stream();
+    }
+
+    fn stop(&mut self) {
+        self.begin_shutdown();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -509,14 +615,17 @@ impl Drop for Pusher {
 ///
 /// Buffers that arrive before the recording pipeline reaches PAUSED are
 /// dropped on purpose: `appsrc` has `block=true`, so pushing while the engine
-/// is still assembling the pipeline would stall this thread.
+/// is still assembling the pipeline would stall this thread. PTS is rebased
+/// to the first buffer actually pushed so the capture-to-pipeline startup
+/// delay does not become a constant audio offset.
 fn push_loop(
     appsrc: gst_app::AppSrc,
     queue: Receiver<CapturedChunk>,
-    stop: pw::channel::Sender<()>,
+    failure: CaptureFailure,
     stopped: Arc<AtomicBool>,
 ) {
     let mut failures = 0u32;
+    let mut base_pts = None;
 
     loop {
         match queue.recv_timeout(WAIT_STEP) {
@@ -530,7 +639,10 @@ fn push_loop(
 
                 let mut buffer = gst::Buffer::from_mut_slice(chunk.samples);
                 if let Some(buffer) = buffer.get_mut() {
-                    buffer.set_pts(gst::ClockTime::from_nseconds(chunk.pts));
+                    buffer.set_pts(gst::ClockTime::from_nseconds(rebase_pts(
+                        chunk.pts,
+                        &mut base_pts,
+                    )));
                     buffer.set_duration(gst::ClockTime::from_nseconds(
                         chunk.frames * 1_000_000_000 / u64::from(SAMPLE_RATE),
                     ));
@@ -538,11 +650,12 @@ fn push_loop(
 
                 match appsrc.push_buffer(buffer) {
                     Ok(_) => failures = 0,
-                    Err(gst::FlowError::Flushing | gst::FlowError::Eos) => {}
-                    Err(_) => {
+                    Err(gst::FlowError::Flushing) => {}
+                    Err(gst::FlowError::Eos) => break,
+                    Err(error) => {
                         failures += 1;
                         if failures >= 3 {
-                            let _ = stop.send(());
+                            failure.fail(format!("failed to push VRChat audio: {error}"));
                             break;
                         }
                     }
@@ -553,9 +666,20 @@ fn push_loop(
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !stopped.load(Ordering::Acquire) {
+                    failure.fail("the PipeWire capture thread stopped unexpectedly");
+                }
+                break;
+            }
         }
     }
+}
+
+/// Rebase a captured PTS to the first buffer that actually reaches GStreamer.
+fn rebase_pts(pts: u64, base: &mut Option<u64>) -> u64 {
+    let base = *base.get_or_insert(pts);
+    pts.saturating_sub(base)
 }
 
 /// Capture-thread entry point.
@@ -563,7 +687,7 @@ fn capture_thread(
     node: VrchatAudioNode,
     appsrc: gst_app::AppSrc,
     queue: SyncSender<CapturedChunk>,
-    stop: pw::channel::Sender<()>,
+    failure: CaptureFailure,
     stop_rx: pw::channel::Receiver<()>,
     setup_tx: SyncSender<Result<(), StartError>>,
 ) {
@@ -583,8 +707,18 @@ fn capture_thread(
     };
 
     let deadline = Instant::now() + SETUP_TIMEOUT;
-    match setup_session(&mainloop, &node, appsrc, queue, stop, deadline) {
+    match setup_session(&mainloop, &node, appsrc, queue, &failure, deadline) {
         Ok(session) => {
+            if failure.failed() {
+                let detail = failure
+                    .error()
+                    .unwrap_or_else(|| "unknown PipeWire failure".to_owned());
+                let _ = setup_tx.send(Err(unavailable(format!(
+                    "VRChat audio capture was lost during setup: {detail}"
+                ))));
+                drop(session);
+                return;
+            }
             let _ = setup_tx.send(Ok(()));
             mainloop.run();
             drop(session);
@@ -604,11 +738,13 @@ struct CaptureSession {
     _stream_listener: pw::stream::StreamListener<CaptureData>,
     _stream: pw::stream::StreamRc,
     _link_listeners: Vec<pw::link::LinkListener>,
+    _link_removed_listeners: Vec<pw::proxy::ProxyListener>,
     _links: Vec<pw::link::Link>,
     _sink_listener: pw::proxy::ProxyListener,
     _sink: pw::node::Node,
     _registry_listener: pw::registry::Listener,
     _registry: pw::registry::RegistryRc,
+    _core_listener: pw::core::Listener,
     _core: pw::core::CoreRc,
 }
 
@@ -617,7 +753,7 @@ fn setup_session(
     node: &VrchatAudioNode,
     appsrc: gst_app::AppSrc,
     queue: SyncSender<CapturedChunk>,
-    stop: pw::channel::Sender<()>,
+    failure: &CaptureFailure,
     deadline: Instant,
 ) -> Result<CaptureSession, StartError> {
     let context = pw::context::ContextRc::new(mainloop, None)
@@ -634,8 +770,7 @@ fn setup_session(
         let globals = globals.clone();
         let removed_globals = globals.clone();
         let target_node = node.node_id;
-        let removed_appsrc = appsrc.clone();
-        let removed_stop = stop.clone();
+        let removed_failure = failure.clone();
 
         registry
             .add_listener_local()
@@ -667,8 +802,20 @@ fn setup_session(
             .global_remove(move |id| {
                 removed_globals.borrow_mut().remove(&id);
                 if id == target_node {
-                    let _ = removed_appsrc.end_of_stream();
-                    let _ = removed_stop.send(());
+                    removed_failure.fail("VRChat's playback node disappeared");
+                }
+            })
+            .register()
+    };
+
+    let core_listener = {
+        let failure = failure.clone();
+        core.add_listener_local()
+            .error(move |id, _seq, result, message| {
+                if id == pw::core::PW_ID_CORE {
+                    failure.fail(format!(
+                        "the PipeWire core reported an error ({result}): {message}"
+                    ));
                 }
             })
             .register()
@@ -695,20 +842,39 @@ fn setup_session(
             .register()
     };
 
-    wait_for(mainloop, &core, deadline, "the virtual sink", || {
-        (sink_id.get() != 0).then_some(sink_id.get())
-    })?;
+    wait_for(
+        mainloop,
+        &core,
+        deadline,
+        failure,
+        "the virtual sink",
+        || (sink_id.get() != 0).then_some(sink_id.get()),
+    )?;
     let sink_id = sink_id.get();
 
-    let sink_inputs = wait_for(mainloop, &core, deadline, "the virtual sink ports", || {
-        let ports = node_ports(&globals, sink_id, "in");
-        (!ports.is_empty()).then_some(ports)
-    })?;
+    let sink_inputs = wait_for(
+        mainloop,
+        &core,
+        deadline,
+        failure,
+        "the virtual sink ports",
+        || {
+            let ports = node_ports(&globals, sink_id, "in");
+            (!ports.is_empty()).then_some(ports)
+        },
+    )?;
 
-    let output_ports = wait_for(mainloop, &core, deadline, "VRChat's playback ports", || {
-        let ports = node_ports(&globals, node.node_id, "out");
-        (!ports.is_empty()).then_some(ports)
-    })?;
+    let output_ports = wait_for(
+        mainloop,
+        &core,
+        deadline,
+        failure,
+        "VRChat's playback ports",
+        || {
+            let ports = node_ports(&globals, node.node_id, "out");
+            (!ports.is_empty()).then_some(ports)
+        },
+    )?;
 
     let port_pairs = match_ports(&output_ports, &sink_inputs);
     if port_pairs.is_empty() {
@@ -717,9 +883,9 @@ fn setup_session(
         ));
     }
 
-    let link_errors = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut links = Vec::with_capacity(port_pairs.len());
     let mut link_listeners = Vec::with_capacity(port_pairs.len());
+    let mut link_removed_listeners = Vec::with_capacity(port_pairs.len());
     for (output_port, input_port) in port_pairs {
         let props = properties! {
             "link.output.node" => node.node_id.to_string(),
@@ -731,26 +897,32 @@ fn setup_session(
             .create_object::<pw::link::Link>("link-factory", &props)
             .map_err(|err| unavailable(format!("failed to link VRChat audio: {err}")))?;
 
-        let errors = link_errors.clone();
+        let info_failure = failure.clone();
         let listener = link
             .add_listener_local()
             .info(move |info| {
                 if let pw::link::LinkState::Error(error) = info.state() {
-                    errors.borrow_mut().push(error.to_owned());
+                    info_failure.fail(format!("VRChat audio link error: {error}"));
                 }
             })
             .register();
+        let removed_failure = failure.clone();
+        let removed_listener = link
+            .upcast_ref()
+            .add_listener_local()
+            .removed(move || removed_failure.fail("a VRChat audio link was removed"))
+            .register();
         links.push(link);
         link_listeners.push(listener);
+        link_removed_listeners.push(removed_listener);
     }
 
     roundtrip(mainloop, &core, deadline)?;
-    if let Some(error) = link_errors.borrow().first() {
-        return Err(unavailable(format!("failed to link VRChat audio: {error}")));
+    if let Some(error) = capture_failure_error(failure) {
+        return Err(error);
     }
 
     let status = Rc::new(Cell::new(StreamStatus::Connecting));
-    let status_error = Rc::new(RefCell::new(None::<String>));
     let stream_props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -764,9 +936,8 @@ fn setup_session(
 
     let stream_listener = {
         let status = status.clone();
-        let status_error = status_error.clone();
-        let state_appsrc = appsrc.clone();
-        let state_stop = stop.clone();
+        let was_ready = Rc::new(Cell::new(false));
+        let state_failure = failure.clone();
 
         stream
             .add_local_listener_with_user_data(CaptureData {
@@ -787,12 +958,17 @@ fn setup_session(
             .state_changed(move |_stream, _data, _old, new| match new {
                 pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
                     status.set(StreamStatus::Ready);
+                    was_ready.set(true);
+                }
+                pw::stream::StreamState::Unconnected => {
+                    if was_ready.get() {
+                        status.set(StreamStatus::Error);
+                        state_failure.fail("the PipeWire capture stream disconnected");
+                    }
                 }
                 pw::stream::StreamState::Error(message) => {
-                    *status_error.borrow_mut() = Some(message);
                     status.set(StreamStatus::Error);
-                    let _ = state_appsrc.end_of_stream();
-                    let _ = state_stop.send(());
+                    state_failure.fail(format!("the capture stream failed: {message}"));
                 }
                 _ => {}
             })
@@ -835,6 +1011,7 @@ fn setup_session(
         mainloop,
         &core,
         deadline,
+        failure,
         "the capture stream",
         || match status.get() {
             StreamStatus::Ready => Some(()),
@@ -842,25 +1019,24 @@ fn setup_session(
             StreamStatus::Error => Some(()),
         },
     )?;
+    if let Some(error) = capture_failure_error(failure) {
+        return Err(error);
+    }
     if status.get() == StreamStatus::Error {
-        let detail = status_error
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| "unknown PipeWire error".to_owned());
-        return Err(unavailable(format!(
-            "the capture stream failed to connect: {detail}"
-        )));
+        return Err(unavailable("the capture stream failed to connect"));
     }
 
     Ok(CaptureSession {
         _stream_listener: stream_listener,
         _stream: stream,
         _link_listeners: link_listeners,
+        _link_removed_listeners: link_removed_listeners,
         _links: links,
         _sink_listener: sink_listener,
         _sink: sink,
         _registry_listener: registry_listener,
         _registry: registry,
+        _core_listener: core_listener,
         _core: core,
     })
 }
@@ -1020,10 +1196,14 @@ fn wait_for<T>(
     mainloop: &pw::main_loop::MainLoopRc,
     core: &pw::core::CoreRc,
     deadline: Instant,
+    failure: &CaptureFailure,
     description: &str,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<T, StartError> {
     loop {
+        if let Some(error) = capture_failure_error(failure) {
+            return Err(error);
+        }
         if let Some(value) = ready() {
             return Ok(value);
         }
@@ -1033,6 +1213,20 @@ fn wait_for<T>(
         roundtrip(mainloop, core, deadline)?;
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Turn the first recorded capture failure into a start error.
+fn capture_failure_error(failure: &CaptureFailure) -> Option<StartError> {
+    if !failure.failed() {
+        return None;
+    }
+
+    let detail = failure
+        .error()
+        .unwrap_or_else(|| "unknown PipeWire failure".to_owned());
+    Some(unavailable(format!(
+        "VRChat audio capture failed: {detail}"
+    )))
 }
 
 fn ensure_gst() -> Result<(), StartError> {
@@ -1149,6 +1343,29 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].client_id, 9);
         assert_eq!(nodes[0].app, "pw-play");
+    }
+
+    #[test]
+    fn parses_numeric_client_id() {
+        let json = r#"[
+            {
+                "id": 12,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Output/Audio",
+                        "node.name": "VRChat",
+                        "application.process.binary": "VRChat.exe",
+                        "client.id": 9
+                    }
+                }
+            }
+        ]"#;
+
+        let nodes = parse_playback_nodes(json);
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].client_id, 9);
     }
 
     #[test]
@@ -1269,6 +1486,18 @@ mod tests {
     }
 
     #[test]
+    fn probe_with_invalid_pw_dump_reports_the_parse_error() {
+        let input = LinuxVrchatInput::with_runner(FakeRunner::ok("not json"));
+
+        let error = input.probe(&config(AUTO_SOURCE)).unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("invalid JSON")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
     fn build_src_with_a_missing_explicit_source_is_unavailable() {
         let input = LinuxVrchatInput::with_runner(FakeRunner::ok(FIXTURE));
 
@@ -1321,6 +1550,84 @@ mod tests {
     fn capture_handle_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<PipeWireAppCapture>();
+    }
+
+    #[test]
+    fn capture_failure_is_idempotent_and_ignores_shutdown() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("appsrc").is_none() {
+            eprintln!("skipping: the appsrc plugin is not installed");
+            return;
+        }
+
+        let appsrc = build_appsrc().unwrap();
+        let (stop, _stop_rx) = pw::channel::channel::<()>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let failure = CaptureFailure::new(appsrc.clone(), stop, shutdown);
+
+        assert!(!failure.failed());
+        failure.fail("first failure");
+        failure.fail("second failure");
+
+        assert!(failure.failed());
+        assert_eq!(failure.error().as_deref(), Some("first failure"));
+        assert!(capture_failure_error(&failure).is_some());
+
+        let (stopped_tx, _stopped_rx) = pw::channel::channel::<()>();
+        let already_shutdown =
+            CaptureFailure::new(appsrc, stopped_tx, Arc::new(AtomicBool::new(true)));
+        already_shutdown.fail("must be ignored");
+        assert!(!already_shutdown.failed());
+        assert!(already_shutdown.error().is_none());
+    }
+
+    #[test]
+    fn capture_failure_posts_a_gstreamer_error() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("appsrc").is_none()
+            || gst::ElementFactory::find("fakesink").is_none()
+        {
+            eprintln!("skipping: appsrc/fakesink are not installed");
+            return;
+        }
+
+        let appsrc = build_appsrc().unwrap();
+        let (stop, _stop_rx) = pw::channel::channel::<()>();
+        let failure = CaptureFailure::new(appsrc.clone(), stop, Arc::new(AtomicBool::new(false)));
+        let element: gst::Element = appsrc.upcast();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&element, &sink]).unwrap();
+        gst::Element::link_many([&element, &sink]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let _ = pipeline.state(gst::ClockTime::from_mseconds(200));
+
+        failure.fail("VRChat audio test failure");
+
+        let bus = pipeline.bus().unwrap();
+        let message =
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(2), &[gst::MessageType::Error]);
+        let detail = message.and_then(|message| match message.view() {
+            gst::MessageView::Error(error) => Some(error.error().message().to_string()),
+            _ => None,
+        });
+
+        let _ = pipeline.set_state(gst::State::Null);
+
+        assert_eq!(detail.as_deref(), Some("VRChat audio test failure"));
+    }
+
+    #[test]
+    fn rebase_pts_subtracts_the_first_pushed_pts() {
+        let mut base = None;
+
+        assert_eq!(rebase_pts(500_000_000, &mut base), 0);
+        assert_eq!(base, Some(500_000_000));
+        assert_eq!(rebase_pts(520_833_333, &mut base), 20_833_333);
+        assert_eq!(rebase_pts(541_666_666, &mut base), 41_666_666);
     }
 
     #[test]
