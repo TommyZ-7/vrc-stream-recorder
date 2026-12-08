@@ -7,6 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod video;
+
+pub use video::{CommandRunner, VideoInput, VideoInputInfo, VideoNode};
+
 /// Standard application directories plus the platform's "open folder" action.
 pub trait AppPaths: Send + Sync {
     /// Directory holding the application's configuration files.

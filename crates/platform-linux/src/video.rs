@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! PipeWire video discovery for the Spout2PW camera source.
+//!
+//! VRChat's camera reaches Linux through Spout2PW, which publishes a PipeWire
+//! video node named `VRCSender1`. Discovery reads `pw-dump`, selects that
+//! node, and probes its negotiated caps so the recording pipeline can be
+//! planned before playback starts.
+
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use gst::prelude::*;
+use gstreamer as gst;
+use gstreamer_video as gst_video;
+use vrc_core::error::StartError;
+use vrc_platform::{CommandRunner, PlatformError, VideoInput, VideoInputInfo, VideoNode};
+
+/// PipeWire node name used by Spout2PW for the VRChat camera.
+const VRC_SENDER: &str = "VRCSender1";
+
+/// Lower-case match strings used when selecting the camera node.
+const VRC_SENDER_MATCH: &str = "vrcsender1";
+const SPOUT2PW_MATCH: &str = "spout2pw";
+
+/// Maximum time `probe` waits for the source to negotiate caps.
+const PROBE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
+
+/// Runs helper programs through [`std::process::Command`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, PlatformError> {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|source| PlatformError::Command {
+                command: program.to_owned(),
+                source,
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            let message = if detail.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                format!("exited with {}: {detail}", output.status)
+            };
+            return Err(PlatformError::Command {
+                command: program.to_owned(),
+                source: std::io::Error::other(message),
+            });
+        }
+
+        String::from_utf8(output.stdout).map_err(|err| {
+            PlatformError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+    }
+}
+
+/// PipeWire-backed video input for the Spout2PW camera.
+pub struct PipeWireVideoInput<R: CommandRunner> {
+    runner: R,
+    last_frame: Arc<Mutex<Option<Instant>>>,
+}
+
+impl<R: CommandRunner> PipeWireVideoInput<R> {
+    /// Create an input that discovers nodes through `runner`.
+    pub fn new(runner: R) -> Self {
+        Self {
+            runner,
+            last_frame: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// List the PipeWire nodes that produce video.
+    pub fn discover_nodes(&self) -> Result<Vec<VideoNode>, StartError> {
+        let json = self
+            .runner
+            .run("pw-dump", &[])
+            .map_err(|err| unavailable(err.to_string()))?;
+
+        parse_video_nodes(&json).map_err(|err| unavailable(err.to_string()))
+    }
+
+    /// Attach a non-blocking probe that records when a buffer arrives.
+    fn attach_frame_probe(&self, src: &gst::Element) -> Result<(), StartError> {
+        let pad = src
+            .static_pad("src")
+            .ok_or_else(|| pipeline_error("pipewiresrc has no src pad"))?;
+
+        let last_frame = Arc::clone(&self.last_frame);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            match last_frame.lock() {
+                Ok(mut slot) => *slot = Some(Instant::now()),
+                Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .ok_or_else(|| pipeline_error("failed to attach the frame probe"))?;
+
+        Ok(())
+    }
+}
+
+impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
+    fn probe(&self) -> Result<VideoInputInfo, StartError> {
+        let nodes = self.discover_nodes()?;
+        let node = select_vrc_node(&nodes).ok_or_else(missing_vrc_sender)?;
+        let caps = probe_caps(node.id)?;
+        video_info_from_caps(&caps, Some(node.id))
+    }
+
+    fn build_src(&self, info: &VideoInputInfo) -> Result<gst::Element, StartError> {
+        ensure_gst()?;
+        let node_id = info.node_id.ok_or_else(missing_vrc_sender)?;
+
+        let src = gst::ElementFactory::make("pipewiresrc")
+            .property("target-object", node_id.to_string())
+            .property("do-timestamp", true)
+            .property("always-copy", false)
+            .build()
+            .map_err(|err| pipeline_error(format!("failed to create pipewiresrc: {err}")))?;
+
+        self.attach_frame_probe(&src)?;
+        Ok(src)
+    }
+
+    fn last_new_frame(&self) -> Option<Instant> {
+        self.last_frame
+            .lock()
+            .map(|slot| *slot)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+}
+
+/// Test pattern source used by `--test-source` and integration tests.
+#[cfg(feature = "test-source")]
+pub struct TestVideoInput {
+    last_frame: Arc<Mutex<Option<Instant>>>,
+}
+
+#[cfg(feature = "test-source")]
+impl TestVideoInput {
+    /// Create a test source that has not produced a frame yet.
+    pub fn new() -> Self {
+        Self {
+            last_frame: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_frame(&self) {
+        match self.last_frame.lock() {
+            Ok(mut slot) => *slot = Some(Instant::now()),
+            Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
+        }
+    }
+
+    fn attach_frame_probe(&self, src: &gst::Element) -> Result<(), StartError> {
+        let pad = src
+            .static_pad("src")
+            .ok_or_else(|| pipeline_error("videotestsrc has no src pad"))?;
+
+        let last_frame = Arc::clone(&self.last_frame);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            match last_frame.lock() {
+                Ok(mut slot) => *slot = Some(Instant::now()),
+                Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .ok_or_else(|| pipeline_error("failed to attach the frame probe"))?;
+
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-source")]
+impl Default for TestVideoInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "test-source")]
+impl VideoInput for TestVideoInput {
+    fn probe(&self) -> Result<VideoInputInfo, StartError> {
+        self.record_frame();
+        Ok(VideoInputInfo {
+            width: 1920,
+            height: 1080,
+            format: "BGRA".to_string(),
+            node_id: None,
+            zero_copy: false,
+        })
+    }
+
+    fn build_src(&self, _info: &VideoInputInfo) -> Result<gst::Element, StartError> {
+        ensure_gst()?;
+
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .property_from_str("pattern", "smpte")
+            .build()
+            .map_err(|err| pipeline_error(format!("failed to create videotestsrc: {err}")))?;
+
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build();
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .map_err(|err| pipeline_error(format!("failed to create capsfilter: {err}")))?;
+
+        let bin = gst::Bin::new();
+        bin.add_many([&src, &filter])
+            .map_err(|err| pipeline_error(format!("failed to build test source: {err}")))?;
+        gst::Element::link_many([&src, &filter])
+            .map_err(|err| pipeline_error(format!("failed to link test source: {err}")))?;
+
+        self.attach_frame_probe(&src)?;
+
+        let target = filter
+            .static_pad("src")
+            .ok_or_else(|| pipeline_error("capsfilter has no src pad"))?;
+        let ghost = gst::GhostPad::with_target(&target)
+            .map_err(|err| pipeline_error(format!("failed to create ghost pad: {err}")))?;
+        bin.add_pad(&ghost)
+            .map_err(|err| pipeline_error(format!("failed to export test source: {err}")))?;
+
+        Ok(bin.upcast())
+    }
+
+    fn last_new_frame(&self) -> Option<Instant> {
+        self.last_frame
+            .lock()
+            .map(|slot| *slot)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+}
+
+/// Parse the JSON printed by `pw-dump` into video source nodes.
+///
+/// Only `PipeWire:Interface:Node` objects whose `media.class` is
+/// `Video/Source` are returned. A missing `node.description` falls back to the
+/// node name.
+pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error> {
+    let objects: Vec<serde_json::Value> = serde_json::from_str(json)?;
+    let mut nodes = Vec::new();
+
+    for object in objects {
+        if object.get("type").and_then(serde_json::Value::as_str) != Some("PipeWire:Interface:Node")
+        {
+            continue;
+        }
+
+        let Some(props) = object.pointer("/info/props") else {
+            continue;
+        };
+        if props.get("media.class").and_then(serde_json::Value::as_str) != Some("Video/Source") {
+            continue;
+        }
+
+        let Some(id) = object
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            continue;
+        };
+
+        let name = props
+            .get("node.name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let description = props
+            .get("node.description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.clone());
+
+        nodes.push(VideoNode {
+            id,
+            name,
+            description,
+        });
+    }
+
+    Ok(nodes)
+}
+
+/// Pick the Spout2PW camera node, preferring `VRCSender1`.
+///
+/// Matching is case-insensitive across both the node name and description.
+/// `VRCSender1` wins over a plain `Spout2PW` node because Spout2PW can publish
+/// several senders and only the first is VRChat's camera.
+pub fn select_vrc_node(nodes: &[VideoNode]) -> Option<&VideoNode> {
+    nodes
+        .iter()
+        .find(|node| node_contains(node, VRC_SENDER_MATCH))
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|node| node_contains(node, SPOUT2PW_MATCH))
+        })
+}
+
+fn node_contains(node: &VideoNode, needle: &str) -> bool {
+    node.name.to_lowercase().contains(needle) || node.description.to_lowercase().contains(needle)
+}
+
+/// Run a short pipeline against `node_id` and return the negotiated caps.
+///
+/// The capsfilter keeps negotiation in raw video, so `fakesink` never sees an
+/// audio stream from PipeWire.
+fn probe_caps(node_id: u32) -> Result<gst::Caps, StartError> {
+    ensure_gst()?;
+
+    let src = gst::ElementFactory::make("pipewiresrc")
+        .property("target-object", node_id.to_string())
+        .property("do-timestamp", true)
+        .build()
+        .map_err(|err| unavailable(format!("failed to create pipewiresrc: {err}")))?;
+    let filter = gst::ElementFactory::make("capsfilter")
+        .property("caps", gst::Caps::builder("video/x-raw").build())
+        .build()
+        .map_err(|err| unavailable(format!("failed to create capsfilter: {err}")))?;
+    let sink = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .build()
+        .map_err(|err| unavailable(format!("failed to create fakesink: {err}")))?;
+
+    let pipeline = gst::Pipeline::new();
+    pipeline
+        .add_many([&src, &filter, &sink])
+        .map_err(|err| unavailable(format!("failed to assemble the probe pipeline: {err}")))?;
+    gst::Element::link_many([&src, &filter, &sink])
+        .map_err(|err| unavailable(format!("failed to link the probe pipeline: {err}")))?;
+
+    let caps = run_probe(&pipeline, &src, &filter);
+    let _ = pipeline.set_state(gst::State::Null);
+    caps
+}
+
+fn run_probe(
+    pipeline: &gst::Pipeline,
+    src: &gst::Element,
+    filter: &gst::Element,
+) -> Result<gst::Caps, StartError> {
+    pipeline
+        .set_state(gst::State::Paused)
+        .map_err(|err| unavailable(format!("probe pipeline failed to start: {err}")))?;
+
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| unavailable("probe pipeline has no bus"))?;
+    let message = bus.timed_pop_filtered(
+        PROBE_TIMEOUT,
+        &[gst::MessageType::AsyncDone, gst::MessageType::Error],
+    );
+
+    match message {
+        Some(message) => {
+            if let gst::MessageView::Error(error) = message.view() {
+                return Err(unavailable(format!("pipewiresrc error: {}", error.error())));
+            }
+        }
+        None => {
+            return Err(unavailable(format!(
+                "timed out after {} waiting for video caps",
+                PROBE_TIMEOUT
+            )));
+        }
+    }
+
+    src.static_pad("src")
+        .and_then(|pad| pad.current_caps())
+        .or_else(|| filter.static_pad("sink").and_then(|pad| pad.current_caps()))
+        .ok_or_else(|| unavailable("pipewiresrc did not negotiate video caps"))
+}
+
+/// Turn negotiated raw-video caps into the format reported by `probe`.
+fn video_info_from_caps(
+    caps: &gst::Caps,
+    node_id: Option<u32>,
+) -> Result<VideoInputInfo, StartError> {
+    let info = gst_video::VideoInfo::from_caps(caps)
+        .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
+
+    if colorimetry_is_hdr(&info.colorimetry()) {
+        return Err(StartError::VideoHdrUnsupported);
+    }
+
+    Ok(VideoInputInfo {
+        width: info.width(),
+        height: info.height(),
+        format: info.format().to_string(),
+        node_id,
+        zero_copy: caps_use_dmabuf(caps),
+    })
+}
+
+/// Whether colorimetry describes an HDR signal.
+///
+/// The recorder only handles SDR; BT.2020 primaries and the PQ/HLG transfer
+/// functions mean the source is HDR even before the bit depth is known.
+fn colorimetry_is_hdr(colorimetry: &gst_video::VideoColorimetry) -> bool {
+    use gst_video::{VideoColorPrimaries, VideoTransferFunction};
+
+    matches!(colorimetry.primaries(), VideoColorPrimaries::Bt2020)
+        || matches!(
+            colorimetry.transfer(),
+            VideoTransferFunction::Smpte2084 | VideoTransferFunction::AribStdB67
+        )
+}
+
+/// Whether any structure in `caps` carries the `memory:DMABuf` feature.
+fn caps_use_dmabuf(caps: &gst::Caps) -> bool {
+    (0..caps.size()).any(|index| {
+        caps.features(index)
+            .is_some_and(|features| features.contains("memory:DMABuf"))
+    })
+}
+
+fn ensure_gst() -> Result<(), StartError> {
+    gst::init().map_err(|err| StartError::GstInitFailed(err.to_string()))
+}
+
+fn unavailable(detail: impl std::fmt::Display) -> StartError {
+    StartError::VideoUnavailable(format!("{VRC_SENDER}: {detail}"))
+}
+
+fn missing_vrc_sender() -> StartError {
+    StartError::VideoUnavailable(VRC_SENDER.to_owned())
+}
+
+fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
+    StartError::PipelineError(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/pw_dump_video.json");
+
+    #[derive(Debug, Clone, Default)]
+    struct FakeRunner {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeState {
+        stdout: String,
+        fail: bool,
+        calls: Vec<(String, Vec<String>)>,
+    }
+
+    impl FakeRunner {
+        fn ok(stdout: &str) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(FakeState {
+                    stdout: stdout.to_owned(),
+                    ..FakeState::default()
+                })),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(FakeState {
+                    fail: true,
+                    ..FakeState::default()
+                })),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.state.lock().unwrap().calls.clone()
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, PlatformError> {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push((
+                program.to_owned(),
+                args.iter().map(|arg| arg.to_string()).collect(),
+            ));
+
+            if state.fail {
+                Err(PlatformError::Unsupported)
+            } else {
+                Ok(state.stdout.clone())
+            }
+        }
+    }
+
+    fn raw_caps(format: &str) -> gst::Caps {
+        gst::Caps::builder("video/x-raw")
+            .field("format", format)
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build()
+    }
+
+    #[test]
+    fn discovery_finds_vrc_sender_from_pw_dump() {
+        let json = include_str!("../tests/fixtures/pw_dump_video.json");
+        let nodes = parse_video_nodes(json).unwrap();
+        assert!(nodes.iter().any(|n| n.name.contains("VRCSender1")));
+    }
+
+    #[test]
+    fn discovery_keeps_only_video_source_nodes() {
+        let nodes = parse_video_nodes(FIXTURE).unwrap();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, 42);
+        assert_eq!(nodes[0].name, "spout2pw-VRCSender1");
+        assert_eq!(nodes[0].description, "Spout2PW VRCSender1");
+    }
+
+    #[test]
+    fn discovery_falls_back_to_the_node_name_for_description() {
+        let json = r#"[
+            {
+                "id": 7,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Video/Source",
+                        "node.name": "spout2pw-Camera"
+                    }
+                }
+            }
+        ]"#;
+
+        let nodes = parse_video_nodes(json).unwrap();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].description, "spout2pw-Camera");
+    }
+
+    #[test]
+    fn selection_prefers_vrc_sender_name() {
+        let nodes = vec![
+            VideoNode {
+                id: 1,
+                name: "other".into(),
+                description: "Other".into(),
+            },
+            VideoNode {
+                id: 2,
+                name: "spout2pw-VRCSender1".into(),
+                description: "Spout2PW VRCSender1".into(),
+            },
+        ];
+        assert_eq!(select_vrc_node(&nodes).unwrap().id, 2);
+    }
+
+    #[test]
+    fn selection_matches_names_case_insensitively() {
+        let nodes = vec![
+            VideoNode {
+                id: 1,
+                name: "spout2pw-sender2".into(),
+                description: "Second sender".into(),
+            },
+            VideoNode {
+                id: 2,
+                name: "SPOUT2PW-vrcSENDER1".into(),
+                description: "Camera".into(),
+            },
+        ];
+
+        assert_eq!(select_vrc_node(&nodes).unwrap().id, 2);
+    }
+
+    #[test]
+    fn selection_falls_back_to_any_spout2pw_node() {
+        let nodes = vec![
+            VideoNode {
+                id: 1,
+                name: "camera".into(),
+                description: "Camera".into(),
+            },
+            VideoNode {
+                id: 2,
+                name: "spout2pw-sender2".into(),
+                description: "Spout2PW Sender 2".into(),
+            },
+        ];
+
+        assert_eq!(select_vrc_node(&nodes).unwrap().id, 2);
+    }
+
+    #[test]
+    fn missing_vrc_sender_is_an_error() {
+        let nodes = vec![VideoNode {
+            id: 1,
+            name: "camera".into(),
+            description: "Camera".into(),
+        }];
+        assert!(select_vrc_node(&nodes).is_none());
+    }
+
+    #[test]
+    fn discover_nodes_runs_pw_dump_and_parses_the_output() {
+        let runner = FakeRunner::ok(FIXTURE);
+        let input = PipeWireVideoInput::new(runner.clone());
+
+        let nodes = input.discover_nodes().unwrap();
+
+        assert_eq!(nodes, parse_video_nodes(FIXTURE).unwrap());
+        assert_eq!(runner.calls(), vec![("pw-dump".to_owned(), Vec::new())]);
+    }
+
+    #[test]
+    fn discover_nodes_maps_runner_failures_to_video_unavailable() {
+        let input = PipeWireVideoInput::new(FakeRunner::failing());
+
+        let error = input.discover_nodes().unwrap_err();
+
+        assert!(matches!(error, StartError::VideoUnavailable(_)));
+    }
+
+    #[test]
+    fn probe_without_a_vrc_sender_reports_it_as_unavailable() {
+        let input = PipeWireVideoInput::new(FakeRunner::ok("[]"));
+
+        let error = input.probe().unwrap_err();
+
+        assert_eq!(error, StartError::VideoUnavailable("VRCSender1".into()));
+    }
+
+    #[test]
+    fn last_new_frame_is_none_until_a_buffer_arrives() {
+        let input = PipeWireVideoInput::new(FakeRunner::ok("[]"));
+
+        assert_eq!(input.last_new_frame(), None);
+    }
+
+    #[test]
+    fn caps_info_reports_dimensions_and_format() {
+        gst::init().unwrap();
+
+        let info = video_info_from_caps(&raw_caps("BGRA"), Some(42)).unwrap();
+
+        assert_eq!(
+            info,
+            VideoInputInfo {
+                width: 1280,
+                height: 720,
+                format: "BGRA".to_owned(),
+                node_id: Some(42),
+                zero_copy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn caps_info_rejects_bt2020_primaries() {
+        gst::init().unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("colorimetry", "bt2020")
+            .build();
+
+        let error = video_info_from_caps(&caps, Some(42)).unwrap_err();
+
+        assert_eq!(error, StartError::VideoHdrUnsupported);
+    }
+
+    #[test]
+    fn colorimetry_hdr_detects_pq_and_hlg_transfers() {
+        use gst_video::{
+            VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoColorimetry,
+            VideoTransferFunction,
+        };
+
+        for transfer in [
+            VideoTransferFunction::Smpte2084,
+            VideoTransferFunction::AribStdB67,
+        ] {
+            let colorimetry = VideoColorimetry::new(
+                VideoColorRange::Range0_255,
+                VideoColorMatrix::Bt709,
+                transfer,
+                VideoColorPrimaries::Bt709,
+            );
+            assert!(colorimetry_is_hdr(&colorimetry), "{transfer:?}");
+        }
+
+        let sdr = VideoColorimetry::new(
+            VideoColorRange::Range16_235,
+            VideoColorMatrix::Bt709,
+            VideoTransferFunction::Bt709,
+            VideoColorPrimaries::Bt709,
+        );
+        assert!(!colorimetry_is_hdr(&sdr));
+    }
+
+    #[test]
+    fn caps_info_marks_dmabuf_as_zero_copy() {
+        gst::init().unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "I420")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .build();
+
+        let info = video_info_from_caps(&caps, Some(42)).unwrap();
+
+        assert!(info.zero_copy);
+        assert!(!caps_use_dmabuf(&raw_caps("I420")));
+    }
+
+    #[test]
+    fn system_command_runner_returns_stdout() {
+        let output = SystemCommandRunner.run("printf", &["hello"]).unwrap();
+
+        assert_eq!(output, "hello");
+    }
+
+    #[test]
+    fn system_command_runner_reports_a_failed_command() {
+        let error = SystemCommandRunner
+            .run("sh", &["-c", "exit 7"])
+            .unwrap_err();
+
+        assert!(matches!(error, PlatformError::Command { .. }));
+    }
+
+    #[cfg(feature = "test-source")]
+    mod test_source {
+        use super::*;
+
+        #[test]
+        fn probe_reports_1080p_bgra_and_records_a_frame_time() {
+            let input = TestVideoInput::new();
+            assert_eq!(input.last_new_frame(), None);
+
+            let info = input.probe().unwrap();
+
+            assert_eq!(
+                info,
+                VideoInputInfo {
+                    width: 1920,
+                    height: 1080,
+                    format: "BGRA".to_owned(),
+                    node_id: None,
+                    zero_copy: false,
+                }
+            );
+            assert!(input.last_new_frame().is_some());
+        }
+
+        #[test]
+        fn build_src_pad_probe_records_frames_from_a_running_pipeline() {
+            gst::init().unwrap();
+            let input = TestVideoInput::new();
+            let info = VideoInputInfo {
+                width: 1920,
+                height: 1080,
+                format: "I420".to_owned(),
+                node_id: None,
+                zero_copy: false,
+            };
+            let src = input.build_src(&info).unwrap();
+            assert_eq!(input.last_new_frame(), None);
+
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .unwrap();
+            let pipeline = gst::Pipeline::new();
+            pipeline.add_many([&src, &sink]).unwrap();
+            gst::Element::link_many([&src, &sink]).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while input.last_new_frame().is_none() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            let _ = pipeline.set_state(gst::State::Null);
+            assert!(input.last_new_frame().is_some());
+        }
+
+        #[test]
+        fn build_src_returns_videotestsrc_with_i420_1080p60_caps() {
+            gst::init().unwrap();
+            let input = TestVideoInput::new();
+            let info = input.probe().unwrap();
+
+            let src = input.build_src(&info).unwrap();
+            let bin = src.downcast::<gst::Bin>().unwrap();
+            let children = bin.children();
+
+            assert!(children.iter().any(|element| {
+                element
+                    .factory()
+                    .is_some_and(|factory| factory.name().as_str() == "videotestsrc")
+            }));
+
+            let filter = children
+                .iter()
+                .find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.name().as_str() == "capsfilter")
+                })
+                .unwrap();
+            let caps = filter.property::<gst::Caps>("caps");
+            let caps_info = gst_video::VideoInfo::from_caps(&caps).unwrap();
+
+            assert_eq!(caps_info.width(), 1920);
+            assert_eq!(caps_info.height(), 1080);
+            assert_eq!(caps_info.format(), gst_video::VideoFormat::I420);
+            assert_eq!(caps_info.fps(), gst::Fraction::new(60, 1));
+        }
+    }
+}

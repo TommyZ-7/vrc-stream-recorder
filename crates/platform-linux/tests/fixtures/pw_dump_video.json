@@ -1,0 +1,19 @@
+[
+  {
+    "id": 42,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "props": {
+        "media.class": "Video/Source",
+        "node.name": "spout2pw-VRCSender1",
+        "node.description": "Spout2PW VRCSender1"
+      },
+      "params": {}
+    }
+  },
+  {
+    "id": 43,
+    "type": "PipeWire:Interface:Node",
+    "info": { "props": { "media.class": "Audio/Source", "node.name": "mic" } }
+  }
+]

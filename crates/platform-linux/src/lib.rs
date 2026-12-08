@@ -9,6 +9,10 @@
 
 pub mod autostart;
 pub mod paths;
+pub mod video;
 
 pub use autostart::LinuxAutostart;
 pub use paths::LinuxPaths;
+#[cfg(feature = "test-source")]
+pub use video::TestVideoInput;
+pub use video::{PipeWireVideoInput, SystemCommandRunner};

@@ -6,11 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+test-source = []
+
 [dependencies]
+serde_json.workspace = true
+vrc-core = { path = "../core" }
 vrc-platform = { path = "../platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 directories.workspace = true
+gstreamer.workspace = true
+gstreamer-video.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

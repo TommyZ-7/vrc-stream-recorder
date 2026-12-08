@@ -14,7 +14,7 @@ gstreamer = { version = "0.25", features = ["v1_24"] }
 gstreamer-base = "0.25"
 gstreamer-app = "0.25"
 gstreamer-audio = "0.25"
-gstreamer-video = "0.25"
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
 gstreamer-pbutils = "0.25"
 glib = "0.21"
 serde = { version = "1", features = ["derive"] }
