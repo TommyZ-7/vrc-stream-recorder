@@ -9,6 +9,10 @@
 
 #include <gst/gst.h>
 #include <gst/base/gstbasesrc.h>
+#include <gst/video/video.h>
+#include <gst/d3d11/gstd3d11.h>
+
+class spoutDX;
 
 G_BEGIN_DECLS
 
@@ -25,11 +29,28 @@ struct _GstSpout2Src
   /* Requested output frame rate in frames per second. */
   guint framerate;
 
-  /* Monotonic time of the last received sender frame, or 0 if none yet. */
+  /* Monotonic time of the last received sender frame, or 0 if none yet.
+   * Written and read under GST_OBJECT_LOCK. */
   guint64 last_frame_time;
 
-  /* Adapter LUID selected by the receiver, or 0 while unknown. */
+  /* Adapter LUID selected by the receiver, or 0 while unknown.
+   * Written and read under GST_OBJECT_LOCK. */
   gint64 adapter_luid;
+
+  /* Runtime state, valid between start and stop. */
+  GstD3D11Device *device;
+  spoutDX *receiver;
+  GstBuffer *last_buffer;
+  GstVideoInfo info;
+  GstVideoFormat video_format;
+  guint width;
+  guint height;
+  guint fps_n;
+  guint fps_d;
+  GstClockTime period;
+  GstClockID clock_id;
+  gboolean flushing;
+  guint64 frame_index;
 };
 
 G_END_DECLS

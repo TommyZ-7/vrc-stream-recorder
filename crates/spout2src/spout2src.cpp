@@ -3,18 +3,44 @@
  * spout2src: a GStreamer source element that receives frames from a Spout2
  * Direct3D 11 sender.
  *
- * Task W3 implements only the element skeleton: factory registration,
- * properties, pad template/caps, and the base-source lifecycle. The actual
- * Spout2 receive and D3D11 copy path is implemented in task W4.
+ * Task W4 implements the receive path:
+ *
+ *   - start() finds the sender, creates a GstD3D11Device on the sender's
+ *     adapter, and makes SpoutDX use that exact D3D11 device.
+ *   - create() ticks at the requested frame rate, receives the newest sender
+ *     texture into a GstD3D11Memory buffer, and repeats the previous buffer
+ *     when the sender has no new frame.
+ *   - last-frame-time is updated only when SpoutDX reports a new sender
+ *     frame. A sender that disappears therefore keeps producing the last
+ *     frame while the property stops advancing, which lets the controller
+ *     watchdog stop the recording after its timeout.
+ *
+ * SpoutDX::ReceiveTexture(ID3D11Texture2D **) performs the sender texture
+ * keyed-mutex AcquireSync/ReleaseSync around CopyResource internally. This
+ * element must not acquire the same keyed mutex again.
  */
 
+#include <windows.h>
+
+#include <d3d11.h>
+#include <dxgi.h>
+
 #include "spout2src.h"
+
+#include <gst/video/gstvideometa.h>
+
+#include "SpoutDX.h"
 
 GST_DEBUG_CATEGORY_STATIC (gst_spout2_src_debug);
 #define GST_CAT_DEFAULT gst_spout2_src_debug
 
 #define DEFAULT_SENDER_NAME "VRCSender1"
 #define DEFAULT_FRAMERATE 60
+
+#define MIN_FRAME_WIDTH 720
+#define MIN_FRAME_HEIGHT 720
+#define MAX_FRAME_WIDTH 3840
+#define MAX_FRAME_HEIGHT 2160
 
 enum
 {
@@ -45,10 +71,70 @@ static void gst_spout2_src_finalize (GObject * object);
 
 static GstCaps *gst_spout2_src_get_caps (GstBaseSrc * basesrc,
     GstCaps * filter);
+static gboolean gst_spout2_src_set_caps (GstBaseSrc * basesrc,
+    GstCaps * caps);
+static gboolean gst_spout2_src_decide_allocation (GstBaseSrc * basesrc,
+    GstQuery * query);
 static gboolean gst_spout2_src_start (GstBaseSrc * basesrc);
 static gboolean gst_spout2_src_stop (GstBaseSrc * basesrc);
+static gboolean gst_spout2_src_unlock (GstBaseSrc * basesrc);
+static gboolean gst_spout2_src_unlock_stop (GstBaseSrc * basesrc);
+static gboolean gst_spout2_src_query (GstBaseSrc * basesrc, GstQuery * query);
 static GstFlowReturn gst_spout2_src_create (GstBaseSrc * basesrc,
     guint64 offset, guint size, GstBuffer ** buf);
+
+static void gst_spout2_src_set_context (GstElement * element,
+    GstContext * context);
+
+static GstVideoFormat
+gst_spout2_src_video_format_from_dxgi (DWORD dxgi_format)
+{
+  switch (dxgi_format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+      return GST_VIDEO_FORMAT_BGRA;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+      return GST_VIDEO_FORMAT_RGBA;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+      return GST_VIDEO_FORMAT_BGRx;
+      /* SpoutDX maps the legacy D3D9 formats 21/22 to BGRA/BGRx. */
+    case 21:
+      return GST_VIDEO_FORMAT_BGRA;
+    case 22:
+      return GST_VIDEO_FORMAT_BGRx;
+    default:
+      return GST_VIDEO_FORMAT_UNKNOWN;
+  }
+}
+
+static void
+gst_spout2_src_clear_runtime (GstSpout2Src * src)
+{
+  GST_OBJECT_LOCK (src);
+  if (src->clock_id) {
+    gst_clock_id_unschedule (src->clock_id);
+    gst_clock_id_unref (src->clock_id);
+    src->clock_id = NULL;
+  }
+  GST_OBJECT_UNLOCK (src);
+
+  gst_clear_buffer (&src->last_buffer);
+
+  if (src->receiver) {
+    /* ReleaseReceiver handles the keyed-mutex/shared-texture cleanup. */
+    src->receiver->ReleaseReceiver ();
+    src->receiver->CloseDirectX11 ();
+    delete src->receiver;
+    src->receiver = NULL;
+  }
+
+  gst_clear_object (&src->device);
+
+  src->width = 0;
+  src->height = 0;
+  src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
+  src->frame_index = 0;
+  gst_video_info_init (&src->info);
+}
 
 static void
 gst_spout2_src_class_init (GstSpout2SrcClass * klass)
@@ -73,7 +159,7 @@ gst_spout2_src_class_init (GstSpout2SrcClass * klass)
   g_object_class_install_property (gobject_class, PROP_FRAMERATE,
       g_param_spec_uint ("framerate", "Frame rate",
           "Requested output frame rate in frames per second",
-          1, 240, DEFAULT_FRAMERATE,
+          30, 60, DEFAULT_FRAMERATE,
           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
   g_object_class_install_property (gobject_class, PROP_LAST_FRAME_TIME,
@@ -93,12 +179,19 @@ gst_spout2_src_class_init (GstSpout2SrcClass * klass)
       "Receives video frames from a Spout2 Direct3D 11 sender",
       "VRC Stream Recorder contributors");
 
+  element_class->set_context = gst_spout2_src_set_context;
+
   gst_element_class_add_static_pad_template (element_class,
       &gst_spout2_src_template);
 
   basesrc_class->get_caps = gst_spout2_src_get_caps;
+  basesrc_class->set_caps = gst_spout2_src_set_caps;
+  basesrc_class->decide_allocation = gst_spout2_src_decide_allocation;
   basesrc_class->start = gst_spout2_src_start;
   basesrc_class->stop = gst_spout2_src_stop;
+  basesrc_class->unlock = gst_spout2_src_unlock;
+  basesrc_class->unlock_stop = gst_spout2_src_unlock_stop;
+  basesrc_class->query = gst_spout2_src_query;
   basesrc_class->create = gst_spout2_src_create;
 }
 
@@ -109,6 +202,19 @@ gst_spout2_src_init (GstSpout2Src * src)
   src->framerate = DEFAULT_FRAMERATE;
   src->last_frame_time = 0;
   src->adapter_luid = 0;
+  src->device = NULL;
+  src->receiver = NULL;
+  src->last_buffer = NULL;
+  src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
+  src->width = 0;
+  src->height = 0;
+  src->fps_n = DEFAULT_FRAMERATE;
+  src->fps_d = 1;
+  src->period = gst_util_uint64_scale (GST_SECOND, 1, DEFAULT_FRAMERATE);
+  src->clock_id = NULL;
+  src->flushing = FALSE;
+  src->frame_index = 0;
+  gst_video_info_init (&src->info);
 
   gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
   gst_base_src_set_format (GST_BASE_SRC (src), GST_FORMAT_TIME);
@@ -153,10 +259,14 @@ gst_spout2_src_get_property (GObject * object, guint prop_id,
       g_value_set_uint (value, src->framerate);
       break;
     case PROP_LAST_FRAME_TIME:
+      GST_OBJECT_LOCK (src);
       g_value_set_uint64 (value, src->last_frame_time);
+      GST_OBJECT_UNLOCK (src);
       break;
     case PROP_ADAPTER_LUID:
+      GST_OBJECT_LOCK (src);
       g_value_set_int64 (value, src->adapter_luid);
+      GST_OBJECT_UNLOCK (src);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -169,6 +279,8 @@ gst_spout2_src_finalize (GObject * object)
 {
   GstSpout2Src *src = GST_SPOUT2_SRC (object);
 
+  gst_spout2_src_clear_runtime (src);
+
   g_free (src->sender_name);
   src->sender_name = NULL;
 
@@ -178,9 +290,25 @@ gst_spout2_src_finalize (GObject * object)
 static GstCaps *
 gst_spout2_src_get_caps (GstBaseSrc * basesrc, GstCaps * filter)
 {
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
   GstCaps *caps;
 
-  caps = gst_pad_get_pad_template_caps (GST_BASE_SRC_PAD (basesrc));
+  if (src->width > 0 && src->height > 0 &&
+      src->video_format != GST_VIDEO_FORMAT_UNKNOWN) {
+    GstCapsFeatures *features;
+
+    caps = gst_caps_new_simple ("video/x-raw",
+        "format", G_TYPE_STRING,
+        gst_video_format_to_string (src->video_format),
+        "width", G_TYPE_INT, (gint) src->width,
+        "height", G_TYPE_INT, (gint) src->height,
+        "framerate", GST_TYPE_FRACTION, (gint) src->framerate, 1, NULL);
+    features =
+        gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_D3D11_MEMORY, NULL);
+    gst_caps_set_features (caps, 0, features);
+  } else {
+    caps = gst_pad_get_pad_template_caps (GST_BASE_SRC_PAD (basesrc));
+  }
 
   if (filter != NULL) {
     GstCaps *filtered;
@@ -195,21 +323,332 @@ gst_spout2_src_get_caps (GstBaseSrc * basesrc, GstCaps * filter)
 }
 
 static gboolean
+gst_spout2_src_set_caps (GstBaseSrc * basesrc, GstCaps * caps)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+  GstVideoInfo info;
+  gint fps_n;
+  gint fps_d;
+
+  if (!gst_video_info_from_caps (&info, caps)) {
+    GST_ERROR_OBJECT (src, "Failed to parse negotiated caps");
+    return FALSE;
+  }
+
+  if (GST_VIDEO_INFO_FORMAT (&info) != src->video_format ||
+      (guint) GST_VIDEO_INFO_WIDTH (&info) != src->width ||
+      (guint) GST_VIDEO_INFO_HEIGHT (&info) != src->height) {
+    GST_ERROR_OBJECT (src,
+        "Negotiated caps %" GST_PTR_FORMAT
+        " do not match the sender (%ux%u, %s)", caps, src->width, src->height,
+        gst_video_format_to_string (src->video_format));
+    return FALSE;
+  }
+
+  fps_n = GST_VIDEO_INFO_FPS_N (&info);
+  fps_d = GST_VIDEO_INFO_FPS_D (&info);
+  if (fps_n <= 0 || fps_d <= 0) {
+    GST_ERROR_OBJECT (src, "Invalid negotiated frame rate %d/%d", fps_n, fps_d);
+    return FALSE;
+  }
+
+  src->info = info;
+  src->fps_n = (guint) fps_n;
+  src->fps_d = (guint) fps_d;
+  src->period =
+      gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+  gst_base_src_set_blocksize (basesrc, GST_VIDEO_INFO_SIZE (&info));
+
+  return TRUE;
+}
+
+static gboolean
+gst_spout2_src_decide_allocation (GstBaseSrc * basesrc, GstQuery * query)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+  GstCaps *caps = NULL;
+  GstBufferPool *pool = NULL;
+  GstStructure *config;
+  GstVideoInfo vinfo;
+  GstD3D11AllocationParams *params;
+  GstD3D11Format device_format;
+  GstCapsFeatures *features;
+  guint size;
+  guint min;
+  guint max;
+  guint bind_flags = D3D11_BIND_SHADER_RESOURCE;
+  gboolean update_pool;
+
+  gst_query_parse_allocation (query, &caps, NULL);
+  if (caps == NULL) {
+    GST_ERROR_OBJECT (src, "Allocation query has no caps");
+    return FALSE;
+  }
+
+  if (!gst_video_info_from_caps (&vinfo, caps)) {
+    GST_ERROR_OBJECT (src, "Failed to parse allocation caps %" GST_PTR_FORMAT,
+        caps);
+    return FALSE;
+  }
+
+  features = gst_caps_get_features (caps, 0);
+  if (features == NULL || !gst_caps_features_contains (features,
+          GST_CAPS_FEATURE_MEMORY_D3D11_MEMORY)) {
+    GST_ERROR_OBJECT (src, "Allocation caps are not D3D11Memory caps");
+    return FALSE;
+  }
+
+  if (src->device == NULL) {
+    GST_ERROR_OBJECT (src, "No D3D11 device for allocation");
+    return FALSE;
+  }
+
+  if (gst_query_get_n_allocation_pools (query) > 0) {
+    gst_query_parse_nth_allocation_pool (query, 0, &pool, &size, &min, &max);
+    update_pool = TRUE;
+  } else {
+    size = (guint) GST_VIDEO_INFO_SIZE (&vinfo);
+    min = 0;
+    max = 0;
+    update_pool = FALSE;
+  }
+
+  if (pool != NULL) {
+    if (!GST_IS_D3D11_BUFFER_POOL (pool) ||
+        GST_D3D11_BUFFER_POOL (pool)->device != src->device) {
+      gst_clear_object (&pool);
+    }
+  }
+
+  if (pool == NULL)
+    pool = gst_d3d11_buffer_pool_new (src->device);
+
+  if (pool == NULL) {
+    GST_ERROR_OBJECT (src, "Failed to create D3D11 buffer pool");
+    return FALSE;
+  }
+
+  /* The element keeps a reference to the most recent frame so that it can
+   * repeat it while the sender is idle. A one-buffer pool would deadlock on
+   * the next acquire. */
+  if (min < 2)
+    min = 2;
+  if (max != 0 && max < min)
+    max = min;
+
+  config = gst_buffer_pool_get_config (pool);
+  gst_buffer_pool_config_set_params (config, caps, size, min, max);
+  gst_buffer_pool_config_add_option (config,
+      GST_BUFFER_POOL_OPTION_VIDEO_META);
+
+  if (gst_d3d11_device_get_format (src->device,
+          GST_VIDEO_INFO_FORMAT (&vinfo), &device_format)) {
+    if ((device_format.format_support[0] & D3D11_FORMAT_SUPPORT_RENDER_TARGET)
+        != 0) {
+      bind_flags |= D3D11_BIND_RENDER_TARGET;
+    } else if ((device_format.format_support[0] &
+            D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) != 0) {
+      bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
+    }
+  }
+
+  params = gst_buffer_pool_config_get_d3d11_allocation_params (config);
+  if (params == NULL) {
+    params = gst_d3d11_allocation_params_new (src->device, &vinfo,
+        GST_D3D11_ALLOCATION_FLAG_DEFAULT, bind_flags, 0);
+  } else {
+    gst_d3d11_allocation_params_set_bind_flags (params, bind_flags);
+  }
+
+  if (params == NULL) {
+    GST_ERROR_OBJECT (src, "Failed to create D3D11 allocation params");
+    gst_object_unref (pool);
+    return FALSE;
+  }
+
+  gst_buffer_pool_config_set_d3d11_allocation_params (config, params);
+  gst_d3d11_allocation_params_free (params);
+
+  if (!gst_buffer_pool_set_config (pool, config)) {
+    GST_ERROR_OBJECT (src, "Failed to configure D3D11 buffer pool");
+    gst_object_unref (pool);
+    return FALSE;
+  }
+
+  if (update_pool)
+    gst_query_set_nth_allocation_pool (query, 0, pool, size, min, max);
+  else
+    gst_query_add_allocation_pool (query, pool, size, min, max);
+
+  gst_object_unref (pool);
+  return TRUE;
+}
+
+static gint64
+gst_spout2_src_sender_adapter_luid (GstSpout2Src * src)
+{
+  int adapter_index;
+  IDXGIAdapter *adapter;
+  DXGI_ADAPTER_DESC desc;
+  gint64 luid = 0;
+
+  adapter_index = src->receiver->GetSenderAdapter (src->sender_name, NULL, 0);
+  if (adapter_index >= 0)
+    adapter = src->receiver->GetAdapterPointer (adapter_index);
+  else
+    adapter = src->receiver->GetAdapterPointer (0);
+
+  if (adapter == NULL) {
+    GST_WARNING_OBJECT (src, "Could not get a DXGI adapter for the sender");
+    return 0;
+  }
+
+  if (SUCCEEDED (adapter->GetDesc (&desc)))
+    luid = gst_d3d11_luid_to_int64 (&desc.AdapterLuid);
+
+  adapter->Release ();
+  return luid;
+}
+
+static gboolean
 gst_spout2_src_start (GstBaseSrc * basesrc)
 {
   GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+  guint width = 0;
+  guint height = 0;
+  DWORD dw_format = 0;
+  HANDLE share_handle = NULL;
+  GstVideoFormat video_format;
+  GstD3D11Format device_format;
+  gint64 adapter_luid;
+  gint64 device_luid = 0;
 
+  gst_spout2_src_clear_runtime (src);
+
+  GST_OBJECT_LOCK (src);
   src->last_frame_time = 0;
   src->adapter_luid = 0;
+  GST_OBJECT_UNLOCK (src);
+  src->flushing = FALSE;
+  src->frame_index = 0;
+  src->fps_n = CLAMP (src->framerate, 30, 60);
+  src->fps_d = 1;
+  src->period = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
+
+  src->receiver = new spoutDX ();
+  src->receiver->SetReceiverName (src->sender_name);
+
+  if (!src->receiver->GetSenderInfo (src->sender_name, width, height,
+          share_handle, dw_format)) {
+    GST_ELEMENT_ERROR (src, RESOURCE, OPEN_READ,
+        ("Spout sender '%s' was not found", src->sender_name),
+        ("Start VRChat with a Spout2 output named '%s', or run "
+            "spout2-test-sender.", src->sender_name));
+    goto error;
+  }
+
+  video_format = gst_spout2_src_video_format_from_dxgi (dw_format);
+  if (video_format == GST_VIDEO_FORMAT_UNKNOWN) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("Spout sender '%s' uses unsupported Direct3D format %u",
+            src->sender_name, (guint) dw_format),
+        ("Only 8-bit BGRA, RGBA, and BGRx sender textures are supported."));
+    goto error;
+  }
+
+  if (share_handle == NULL) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("Spout sender '%s' has no shared texture handle", src->sender_name),
+        ("Spout 2.006 memory-share senders are not supported; use a "
+            "Direct3D 11 texture sender."));
+    goto error;
+  }
+
+  if (width < MIN_FRAME_WIDTH || width > MAX_FRAME_WIDTH ||
+      height < MIN_FRAME_HEIGHT || height > MAX_FRAME_HEIGHT) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("Spout sender '%s' has unsupported size %ux%u", src->sender_name,
+            width, height),
+        ("Supported width is %d..%d and height is %d..%d.", MIN_FRAME_WIDTH,
+            MAX_FRAME_WIDTH, MIN_FRAME_HEIGHT, MAX_FRAME_HEIGHT));
+    goto error;
+  }
+
+  src->width = width;
+  src->height = height;
+  src->video_format = video_format;
+
+  adapter_luid = gst_spout2_src_sender_adapter_luid (src);
+  if (adapter_luid == 0) {
+    GST_WARNING_OBJECT (src,
+        "Could not determine the sender adapter; using the default adapter");
+  }
+  GST_OBJECT_LOCK (src);
+  src->adapter_luid = adapter_luid;
+  GST_OBJECT_UNLOCK (src);
+
+  if (adapter_luid != 0) {
+    gst_d3d11_ensure_element_data_for_adapter_luid (GST_ELEMENT (src),
+        adapter_luid, &src->device);
+  }
+  if (src->device == NULL) {
+    if (!gst_d3d11_ensure_element_data (GST_ELEMENT (src), -1, &src->device)) {
+      GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+          ("Failed to create a Direct3D 11 device"), (NULL));
+      goto error;
+    }
+  }
+
+  g_object_get (src->device, "adapter-luid", &device_luid, NULL);
+  if (device_luid != 0) {
+    GST_OBJECT_LOCK (src);
+    src->adapter_luid = device_luid;
+    GST_OBJECT_UNLOCK (src);
+  }
+
+  if (!gst_d3d11_device_get_format (src->device, video_format,
+          &device_format)) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("The Direct3D 11 device does not support %s textures",
+            gst_video_format_to_string (video_format)), (NULL));
+    goto error;
+  }
+
+  /* Make SpoutDX use GStreamer's device so that the sender texture and the
+   * GstD3D11Memory destination texture live on the same adapter and the
+   * internal CopyResource in ReceiveTexture() is valid. OpenDirectX11()
+   * with an external device does not take ownership of it. */
+  if (!src->receiver->OpenDirectX11
+      (gst_d3d11_device_get_device_handle (src->device))) {
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("Failed to initialise the Spout2 Direct3D 11 receiver"), (NULL));
+    goto error;
+  }
 
   gst_base_src_set_live (basesrc, TRUE);
 
   GST_INFO_OBJECT (src,
-      "spout2src skeleton started for sender '%s' at %u fps; "
-      "the D3D11 receive path is implemented in task W4",
-      src->sender_name, src->framerate);
+      "receiving Spout sender '%s' (%ux%u, %s) on adapter LUID 0x%"
+      G_GINT64_MODIFIER "x at %u fps",
+      src->sender_name, src->width, src->height,
+      gst_video_format_to_string (src->video_format),
+      (guint64) src->adapter_luid, src->framerate);
 
   return TRUE;
+
+error:
+  if (src->receiver) {
+    src->receiver->ReleaseReceiver ();
+    src->receiver->CloseDirectX11 ();
+    delete src->receiver;
+    src->receiver = NULL;
+  }
+  gst_clear_object (&src->device);
+  src->width = 0;
+  src->height = 0;
+  src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
+  return FALSE;
 }
 
 static gboolean
@@ -217,7 +656,158 @@ gst_spout2_src_stop (GstBaseSrc * basesrc)
 {
   GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
 
+  gst_spout2_src_clear_runtime (src);
+
+  GST_OBJECT_LOCK (src);
+  src->last_frame_time = 0;
+  src->adapter_luid = 0;
+  GST_OBJECT_UNLOCK (src);
+  src->flushing = FALSE;
+
   GST_INFO_OBJECT (src, "spout2src stopped");
+
+  return TRUE;
+}
+
+static gboolean
+gst_spout2_src_unlock (GstBaseSrc * basesrc)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+
+  GST_OBJECT_LOCK (src);
+  src->flushing = TRUE;
+  if (src->clock_id)
+    gst_clock_id_unschedule (src->clock_id);
+  GST_OBJECT_UNLOCK (src);
+
+  return TRUE;
+}
+
+static gboolean
+gst_spout2_src_unlock_stop (GstBaseSrc * basesrc)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+
+  GST_OBJECT_LOCK (src);
+  src->flushing = FALSE;
+  GST_OBJECT_UNLOCK (src);
+
+  return TRUE;
+}
+
+static void
+gst_spout2_src_set_context (GstElement * element, GstContext * context)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (element);
+  gint64 adapter_luid;
+
+  GST_OBJECT_LOCK (src);
+  adapter_luid = src->adapter_luid;
+  GST_OBJECT_UNLOCK (src);
+
+  /* Before start() the sender adapter is unknown, so an arbitrary downstream
+   * device must not be accepted: it might be on a different adapter. */
+  if (adapter_luid != 0) {
+    gst_d3d11_handle_set_context_for_adapter_luid (element, context,
+        adapter_luid, &src->device);
+  }
+
+  GST_ELEMENT_CLASS (gst_spout2_src_parent_class)->set_context (element,
+      context);
+}
+
+static gboolean
+gst_spout2_src_query (GstBaseSrc * basesrc, GstQuery * query)
+{
+  GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+
+  switch (GST_QUERY_TYPE (query)) {
+    case GST_QUERY_CONTEXT:
+      if (gst_d3d11_handle_context_query (GST_ELEMENT (src), query,
+              src->device)) {
+        return TRUE;
+      }
+      break;
+    case GST_QUERY_LATENCY:{
+      GstClockTime period = src->period;
+
+      if (period == 0)
+        period = gst_util_uint64_scale (GST_SECOND, 1, DEFAULT_FRAMERATE);
+      gst_query_set_latency (query, TRUE, period, GST_CLOCK_TIME_NONE);
+      return TRUE;
+    }
+    default:
+      break;
+  }
+
+  return GST_BASE_SRC_CLASS (gst_spout2_src_parent_class)->query (basesrc,
+      query);
+}
+
+static gboolean
+gst_spout2_src_wait_for_tick (GstSpout2Src * src)
+{
+  GstClock *clock;
+  GstClockID id = NULL;
+  GstClockTime now;
+  GstClockReturn ret;
+
+  clock = gst_element_get_clock (GST_ELEMENT (src));
+  if (clock == NULL) {
+    if (src->frame_index > 0 && src->period > 0)
+      g_usleep ((gulong) MAX (src->period / 1000, 1));
+    return TRUE;
+  }
+
+  GST_OBJECT_LOCK (src);
+  if (src->flushing) {
+    GST_OBJECT_UNLOCK (src);
+    gst_object_unref (clock);
+    return FALSE;
+  }
+
+  if (src->clock_id == NULL) {
+    now = gst_clock_get_time (clock);
+    src->clock_id = gst_clock_new_periodic_id (clock, now, src->period);
+  }
+  if (src->clock_id != NULL)
+    id = gst_clock_id_ref (src->clock_id);
+  GST_OBJECT_UNLOCK (src);
+  gst_object_unref (clock);
+
+  if (id == NULL) {
+    if (src->frame_index > 0 && src->period > 0)
+      g_usleep ((gulong) MAX (src->period / 1000, 1));
+    return TRUE;
+  }
+
+  ret = gst_clock_id_wait (id, NULL);
+  gst_clock_id_unref (id);
+
+  return ret == GST_CLOCK_OK || ret == GST_CLOCK_EARLY;
+}
+
+static gboolean
+gst_spout2_src_sender_format_matches (GstSpout2Src * src)
+{
+  GstVideoFormat format;
+  guint width;
+  guint height;
+
+  width = src->receiver->GetSenderWidth ();
+  height = src->receiver->GetSenderHeight ();
+  format =
+      gst_spout2_src_video_format_from_dxgi ((DWORD)
+      src->receiver->GetSenderFormat ());
+
+  if (width != src->width || height != src->height ||
+      format != src->video_format) {
+    GST_WARNING_OBJECT (src,
+        "Sender changed from %ux%u %s to %ux%u %s", src->width, src->height,
+        gst_video_format_to_string (src->video_format), width, height,
+        gst_video_format_to_string (format));
+    return FALSE;
+  }
 
   return TRUE;
 }
@@ -227,15 +817,159 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
     GstBuffer ** buf)
 {
   GstSpout2Src *src = GST_SPOUT2_SRC (basesrc);
+  GstBufferPool *pool;
+  GstBuffer *buffer = NULL;
+  GstMemory *mem;
+  GstMemory *last_mem;
+  ID3D11Texture2D *dst = NULL;
+  ID3D11Texture2D *last = NULL;
+  ID3D11DeviceContext *context;
+  GstFlowReturn ret;
+  gboolean connected;
+  gboolean new_frame;
+  gboolean have_output;
+  guint attempts = 0;
+  guint max_attempts;
+  GstClockTime pts;
+  GstClockTime next_pts;
 
   (void) offset;
   (void) size;
-  (void) buf;
 
-  GST_ELEMENT_ERROR (src, LIBRARY, INIT,
-      ("spout2src is not implemented yet"),
-      ("The Spout2 receive path is added in task W4; this build only "
-          "registers the element."));
+  if (buf != NULL)
+    *buf = NULL;
 
-  return GST_FLOW_ERROR;
+  if (src->receiver == NULL || src->device == NULL) {
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("spout2src is not started"), (NULL));
+    return GST_FLOW_ERROR;
+  }
+
+  max_attempts = MAX (src->fps_n, 1u) * 5;
+
+  while (TRUE) {
+    if (!gst_spout2_src_wait_for_tick (src))
+      return GST_FLOW_FLUSHING;
+
+    pool = gst_base_src_get_buffer_pool (basesrc);
+    if (pool == NULL) {
+      GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+          ("No buffer pool was negotiated"), (NULL));
+      return GST_FLOW_ERROR;
+    }
+
+    buffer = NULL;
+    ret = gst_buffer_pool_acquire_buffer (pool, &buffer, NULL);
+    gst_object_unref (pool);
+    if (ret != GST_FLOW_OK)
+      return ret;
+
+    mem = gst_buffer_peek_memory (buffer, 0);
+    if (mem == NULL || !gst_is_d3d11_memory (mem)) {
+      GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+          ("The negotiated buffer is not a GstD3D11Memory buffer"), (NULL));
+      gst_buffer_unref (buffer);
+      return GST_FLOW_ERROR;
+    }
+
+    dst = (ID3D11Texture2D *)
+        gst_d3d11_memory_get_resource_handle (GST_D3D11_MEMORY_CAST (mem));
+    if (dst == NULL) {
+      GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+          ("GstD3D11Memory has no texture handle"), (NULL));
+      gst_buffer_unref (buffer);
+      return GST_FLOW_ERROR;
+    }
+
+    /* ID3D11DeviceContext is not thread-safe. GStreamer D3D11 elements share
+     * the device lock; hold it while SpoutDX copies into our texture. */
+    gst_d3d11_device_lock (src->device);
+
+    new_frame = FALSE;
+    have_output = FALSE;
+    connected = src->receiver->ReceiveTexture (&dst);
+    if (connected) {
+      if (src->receiver->IsUpdated ()) {
+        /* The sender connected or its shared texture changed. Consume the
+         * update flag and retry once so ReceiveTexture can copy a frame. */
+        if (!gst_spout2_src_sender_format_matches (src)) {
+          gst_d3d11_device_unlock (src->device);
+          GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+              ("The Spout sender format changed while streaming"),
+              ("Restart the pipeline to use the new sender size or format."));
+          gst_buffer_unref (buffer);
+          return GST_FLOW_ERROR;
+        }
+        connected = src->receiver->ReceiveTexture (&dst);
+      }
+
+      if (connected)
+        new_frame = src->receiver->IsFrameNew ();
+    }
+
+    if (new_frame) {
+      /* ReceiveTexture() has copied the sender texture into this buffer.
+       * Keep a reference so idle ticks can repeat it. */
+      gst_buffer_replace (&src->last_buffer, buffer);
+      have_output = TRUE;
+
+      GST_OBJECT_LOCK (src);
+      src->last_frame_time = (guint64) g_get_monotonic_time ();
+      GST_OBJECT_UNLOCK (src);
+    } else if (src->last_buffer != NULL) {
+      /* No new sender frame (or the sender disappeared): repeat the last
+       * frame into a fresh buffer. last-frame-time is deliberately not
+       * updated here. */
+      last = NULL;
+      last_mem = gst_buffer_peek_memory (src->last_buffer, 0);
+      if (last_mem != NULL && gst_is_d3d11_memory (last_mem)) {
+        last = (ID3D11Texture2D *)
+            gst_d3d11_memory_get_resource_handle (GST_D3D11_MEMORY_CAST
+            (last_mem));
+      }
+      if (last != NULL) {
+        context = gst_d3d11_device_get_device_context_handle (src->device);
+        context->CopyResource (dst, last);
+        context->Flush ();
+        have_output = TRUE;
+      }
+    }
+
+    gst_d3d11_device_unlock (src->device);
+
+    if (have_output)
+      break;
+
+    /* The sender exists but has not produced a frame yet. Wait for another
+     * tick instead of returning an uninitialised buffer. */
+    gst_buffer_unref (buffer);
+    buffer = NULL;
+
+    if (++attempts >= max_attempts) {
+      GST_ELEMENT_ERROR (src, RESOURCE, READ,
+          ("No video frame received from Spout sender '%s'",
+              src->sender_name),
+          ("The sender exists but did not provide a frame within 5 seconds."));
+      return GST_FLOW_ERROR;
+    }
+  }
+
+  if (!gst_buffer_get_video_meta (buffer)) {
+    gst_buffer_add_video_meta (buffer, GST_VIDEO_FRAME_FLAG_NONE,
+        src->video_format, src->width, src->height);
+  }
+
+  pts = gst_util_uint64_scale (src->frame_index,
+      GST_SECOND * src->fps_d, src->fps_n);
+  next_pts = gst_util_uint64_scale (src->frame_index + 1,
+      GST_SECOND * src->fps_d, src->fps_n);
+
+  GST_BUFFER_PTS (buffer) = pts;
+  GST_BUFFER_DURATION (buffer) = next_pts - pts;
+  GST_BUFFER_OFFSET (buffer) = src->frame_index;
+  GST_BUFFER_OFFSET_END (buffer) = src->frame_index + 1;
+  src->frame_index++;
+
+  *buf = buffer;
+  return GST_FLOW_OK;
 }

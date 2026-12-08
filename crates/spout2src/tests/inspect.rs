@@ -10,6 +10,7 @@
 #![cfg(windows)]
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -24,14 +25,32 @@ fn plugin_search_path() -> OsString {
     std::env::join_paths([deps_dir, profile_dir]).expect("join plugin search path")
 }
 
+fn isolated_paths() -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("vrc-spout2src-gst-{}", std::process::id()));
+    let system_plugins = root.join("no-system-plugins");
+    std::fs::create_dir_all(&system_plugins).expect("create isolated plugin directory");
+
+    let registry = root.join("registry.bin");
+    let _ = std::fs::remove_file(&registry);
+
+    (registry, system_plugins)
+}
+
 #[test]
 fn spout2src_is_registered_and_has_properties() {
     let search_path = plugin_search_path();
+    let (registry, system_plugins) = isolated_paths();
 
     // SAFETY: the test process has not initialized GStreamer and no other test
-    // in this binary reads or writes the environment.
+    // in this binary reads or writes the environment. A fresh registry and an
+    // empty system plugin path keep a stale registry from masking the plugin.
     unsafe {
-        std::env::set_var("GST_PLUGIN_PATH", search_path);
+        std::env::set_var("GST_PLUGIN_PATH", &search_path);
+        std::env::set_var("GST_PLUGIN_PATH_1_0", &search_path);
+        std::env::set_var("GST_REGISTRY", &registry);
+        std::env::set_var("GST_REGISTRY_1_0", &registry);
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH", &system_plugins);
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &system_plugins);
     }
 
     gst::init().expect("GStreamer initialization");
@@ -56,6 +75,14 @@ fn spout2src_is_registered_and_has_properties() {
     assert_eq!(element.property::<u32>("framerate"), 60);
     assert_eq!(element.property::<u64>("last-frame-time"), 0);
     assert_eq!(element.property::<i64>("adapter-luid"), 0);
+
+    let framerate_pspec = element
+        .find_property("framerate")
+        .expect("framerate property spec")
+        .downcast::<gst::glib::ParamSpecUInt>()
+        .expect("framerate is a uint property");
+    assert_eq!(framerate_pspec.minimum(), 30, "framerate minimum");
+    assert_eq!(framerate_pspec.maximum(), 60, "framerate maximum");
 
     for property in ["last-frame-time", "adapter-luid"] {
         let pspec = element

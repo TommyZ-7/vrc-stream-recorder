@@ -61,6 +61,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "spout2src inspect test failed with exit code $LASTEXITCODE"
           }
+      - name: Compile spout2src receive test
+        shell: pwsh
+        run: |
+          # The receive test is #[ignore]d without a real Spout sender and
+          # shared texture. Compile it here so the Windows-only test code
+          # cannot rot; hardware receive remains a manual acceptance check.
+          cargo test -p vrc-spout2src --test receive --no-run
+          if ($LASTEXITCODE -ne 0) {
+            throw "spout2src receive test did not compile: $LASTEXITCODE"
+          }
       - name: Build Spout2 test sender
         shell: pwsh
         run: |

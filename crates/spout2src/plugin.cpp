@@ -2,6 +2,9 @@
  *
  * GStreamer plugin entry point for spout2src.
  *
+ * The full LGPL-2.1 license text is in LICENSE.LGPL-2.1 in this directory.
+ * Release packaging (W12) must bundle that file with the plugin.
+ *
  * The plugin file name must stay `gstspout2.dll`: the GStreamer loader derives
  * the entry-point symbol from the base name and looks for
  * `gst_plugin_spout2_get_desc` here.

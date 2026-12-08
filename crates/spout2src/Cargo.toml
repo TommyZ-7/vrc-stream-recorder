@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 # The element is LGPL so it can be loaded by GStreamer applications that are
 # not GPL; the VRC Stream Recorder application itself remains GPL-3.0-or-later.
+# The full LGPL-2.1 text is in LICENSE.LGPL-2.1; W12 packaging must bundle it.
 license = "LGPL-2.1-or-later"
 repository.workspace = true
 build = "build.rs"
