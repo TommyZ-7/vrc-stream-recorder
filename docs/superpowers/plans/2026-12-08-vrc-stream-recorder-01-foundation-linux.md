@@ -2857,6 +2857,7 @@ Expected: FAIL if the test harness or `--test-source` wiring is incomplete.
   - `docs/acceptance.md`: table with requirement §15 items and Linux test method/status; Windows items marked "Plan 2".
 - `README.md`: features, quick start, limitations (SDR only, Linux 1.24 lacks Vulkan Video, no logs, no code signing).
 - Add a `scripts/check-linux.sh` that runs fmt/clippy/tests and `--check`.
+- Update `.github/workflows/ci.yml` to run `cargo test --workspace -- --test-threads=1`; the app's real-GStreamer `controller_split` tests have a pre-existing parallel flake. Keep `--locked` as a later hardening note.
 
 - [ ] **Step 4: Run the full Linux test suite**
 
@@ -2872,7 +2873,7 @@ Expected: all pass; `--check` lists no missing required elements (except optiona
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/app docs README.md scripts
+git add crates/app docs README.md scripts .github/workflows/ci.yml
 git commit -m "docs: add Linux setup, OSC, and acceptance documentation"
 ```
 
