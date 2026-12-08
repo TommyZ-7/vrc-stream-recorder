@@ -28,12 +28,15 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 - 映像: `pipewiresrc`, `videoconvert`, `videoscale`, `videorate`, `x264enc`,
   `h264parse`, `mp4mux`, `filesink`
 - 音声: `audioconvert`, `audioresample`, `audiomixer`, `volume`,
-  `audiodynamic`, `appsrc`, AAC エンコーダ (`aacenc` または `fdkaacenc`)
-- ハードウェア encode (任意): `vah264enc`, `qsvh264enc`, `nvh264enc`,
-  `vulkanh264enc`
+  `audiodynamic`, `audiotestsrc`, `aacparse`, `appsrc`, `appsink`,
+  AAC エンコーダ (`aacenc` または `fdkaacenc`)
+- ハードウェア encode (任意): `vah264enc`, `nvh264enc`, `vulkanh264enc`
 
 CPU フォールバックの `x264enc` は必須です。ハードウェア encoder がなくても
-録画できます。
+録画できます。QSV (`qsvh264enc`) は Windows 版の対象で、Linux 版では使いません。
+
+この一覧は概要です。実際に必要な要素の判定は `vrc-stream-recorder --check` の
+`Missing` が正となります。
 
 ## 2. Ubuntu 24.04 LTS
 

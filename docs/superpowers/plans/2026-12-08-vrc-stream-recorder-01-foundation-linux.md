@@ -2735,7 +2735,7 @@ git commit -m "feat: wire app shell, tray, IPC, and settings window"
 **Interfaces:**
 - Produces: `vrc_osc::OscEvent { Record(bool), Mic(bool), VrchatAudio(bool) }`, `OscError`, `EdgeTracker`, and `OscService`.
 - Produces: `OscService::start(cfg: OscConfig, tx: crossbeam_channel::Sender<OscEvent>) -> Result<OscService, OscError>`; `set_record(&self, on: bool)`; `chatbox(&self, message: &str)`; `shutdown()`; `OscService: Send + Sync`.
-- Produces: `EdgeTracker::new(grace: Duration)` and `observe(name: &str, value: bool, now: Instant) -> Option<bool>` with 2s initial grace and same-value suppression; defaults record=false, mic/vrchat=true.
+- Produces: `EdgeTracker::new(grace: Duration)` and `observe(name: &str, value: bool, now: Instant) -> Option<bool>` with a 2s initial grace measured from the first observed packet and same-value suppression; defaults record=false, mic/vrchat=true.
 - Produces: `Command::Osc(OscEvent)` in `vrc-app`; controller handles Record/Mic/VrchatAudio.
 - `OscConfig` (from core) is consumed by `OscService`; app receives on 9001 and sends to 9000.
 
@@ -2764,7 +2764,7 @@ fn edge_after_grace_triggers_once() {
 
 `controller_osc.rs`:
 - Start a fake OSC receiver on an ephemeral port and send `/avatar/parameters/VRCStreamCam_Record` true; assert start; send true again; assert one start; send false; assert stop; assert outgoing write-back messages.
-- Test initial true after startup does not start (within grace).
+- Test initial true within the grace window (measured from the first packet) does not start.
 - Test port conflict: bind the port first; `OscService::start` returns `OscError::Bind`.
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -2778,7 +2778,7 @@ Expected: FAIL.
 - Sender: `UdpSocket::bind("127.0.0.1:0")`, send to `127.0.0.1:<vrchat_input_port>` via `rosc::encoder::encode`; guard the sender with a mutex.
 - `EdgeTracker`:
   - Record initial false; Mic/VRChatAudio initial true.
-  - During 2s after start, update last values but return None; after grace, return Some(value) only on change.
+  - During the 2s grace window measured from the first observed packet, update last values but return None; after grace, return Some(value) only on change.
   - Same value -> None; configured parameter names are mapped to tracker keys before calling.
 - Write-back: `set_record(on)` sends the configured record parameter bool; the shell applies `SideEffect::OscRecord`. Do not send if OSC disabled.
 - Chatbox: send `/chatbox/input` with `[message, true, false]`; only when `cfg.chatbox`.

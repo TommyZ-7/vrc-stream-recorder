@@ -58,7 +58,8 @@ Arch Linux:
 sudo pacman -S --needed \
   base-devel rust pkgconf clang \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-  gst-plugins-ugly gst-plugin-pipewire pipewire libnotify \
+  gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+  wireplumber libnotify \
   libxkbcommon wayland libx11 libxcursor libxrandr libxi libxcb \
   mesa libglvnd ffmpeg
 ```
