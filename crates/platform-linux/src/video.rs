@@ -85,24 +85,22 @@ impl<R: CommandRunner> PipeWireVideoInput<R> {
 
         parse_video_nodes(&json).map_err(|err| unavailable(err.to_string()))
     }
+}
 
-    /// Attach a non-blocking probe that records when a buffer arrives.
-    fn attach_frame_probe(&self, src: &gst::Element) -> Result<(), StartError> {
-        let pad = src
-            .static_pad("src")
-            .ok_or_else(|| pipeline_error("pipewiresrc has no src pad"))?;
-
-        let last_frame = Arc::clone(&self.last_frame);
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
-            match last_frame.lock() {
-                Ok(mut slot) => *slot = Some(Instant::now()),
-                Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
-            }
-            gst::PadProbeReturn::Ok
-        })
-        .ok_or_else(|| pipeline_error("failed to attach the frame probe"))?;
-
-        Ok(())
+/// Resolve a DMABuf probe, retrying in system memory unless the source is HDR.
+///
+/// HDR is a property of the stream rather than of the memory transport, so an
+/// HDR result is authoritative and must not be retried. Every other failure
+/// (no DMABuf support, unparseable caps, and so on) falls back to the raw
+/// `video/x-raw` probe.
+fn finish_probe(
+    dmabuf: Result<VideoInputInfo, StartError>,
+    raw: impl FnOnce() -> Result<VideoInputInfo, StartError>,
+) -> Result<VideoInputInfo, StartError> {
+    match dmabuf {
+        Ok(info) => Ok(info),
+        Err(StartError::VideoHdrUnsupported) => Err(StartError::VideoHdrUnsupported),
+        Err(_) => raw(),
     }
 }
 
@@ -112,15 +110,17 @@ impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
         let node = select_vrc_node(&nodes).ok_or_else(missing_vrc_sender)?;
 
         // Prefer a DMABuf negotiation so the recording pipeline can stay on
-        // the GPU. If the node cannot deliver DMABuf, probe system memory and
-        // report the source as copy-based. Each probe tears its pipeline down
-        // before the next one starts.
-        if let Ok(caps) = probe_caps(node.id, true) {
-            return video_info_from_caps(&caps, Some(node.id), true);
-        }
+        // the GPU. If the node cannot deliver DMABuf, or the DMABuf caps
+        // cannot be interpreted, probe system memory and report the source as
+        // copy-based. HDR is authoritative and stops the fallback. Each probe
+        // tears its pipeline down before the next one starts.
+        let dmabuf = probe_caps(node.id, true)
+            .and_then(|caps| video_info_from_caps(&caps, Some(node.id), true));
 
-        let caps = probe_caps(node.id, false)?;
-        video_info_from_caps(&caps, Some(node.id), false)
+        finish_probe(dmabuf, || {
+            let caps = probe_caps(node.id, false)?;
+            video_info_from_caps(&caps, Some(node.id), false)
+        })
     }
 
     fn build_src(&self, info: &VideoInputInfo) -> Result<gst::Element, StartError> {
@@ -134,15 +134,12 @@ impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
             .build()
             .map_err(|err| pipeline_error(format!("failed to create pipewiresrc: {err}")))?;
 
-        self.attach_frame_probe(&src)?;
+        attach_frame_probe(&src, "pipewiresrc", &self.last_frame)?;
         Ok(src)
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
-        self.last_frame
-            .lock()
-            .map(|slot| *slot)
-            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+        last_frame_time(&self.last_frame)
     }
 }
 
@@ -160,31 +157,6 @@ impl TestVideoInput {
             last_frame: Arc::new(Mutex::new(None)),
         }
     }
-
-    fn record_frame(&self) {
-        match self.last_frame.lock() {
-            Ok(mut slot) => *slot = Some(Instant::now()),
-            Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
-        }
-    }
-
-    fn attach_frame_probe(&self, src: &gst::Element) -> Result<(), StartError> {
-        let pad = src
-            .static_pad("src")
-            .ok_or_else(|| pipeline_error("videotestsrc has no src pad"))?;
-
-        let last_frame = Arc::clone(&self.last_frame);
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
-            match last_frame.lock() {
-                Ok(mut slot) => *slot = Some(Instant::now()),
-                Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
-            }
-            gst::PadProbeReturn::Ok
-        })
-        .ok_or_else(|| pipeline_error("failed to attach the frame probe"))?;
-
-        Ok(())
-    }
 }
 
 #[cfg(feature = "test-source")]
@@ -197,7 +169,6 @@ impl Default for TestVideoInput {
 #[cfg(feature = "test-source")]
 impl VideoInput for TestVideoInput {
     fn probe(&self) -> Result<VideoInputInfo, StartError> {
-        self.record_frame();
         Ok(VideoInputInfo {
             width: 1920,
             height: 1080,
@@ -233,7 +204,7 @@ impl VideoInput for TestVideoInput {
         gst::Element::link_many([&src, &filter])
             .map_err(|err| pipeline_error(format!("failed to link test source: {err}")))?;
 
-        self.attach_frame_probe(&src)?;
+        attach_frame_probe(&src, "videotestsrc", &self.last_frame)?;
 
         let target = filter
             .static_pad("src")
@@ -247,10 +218,7 @@ impl VideoInput for TestVideoInput {
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
-        self.last_frame
-            .lock()
-            .map(|slot| *slot)
-            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+        last_frame_time(&self.last_frame)
     }
 }
 
@@ -323,6 +291,40 @@ pub fn select_vrc_node(nodes: &[VideoNode]) -> Option<&VideoNode> {
 
 fn node_contains(node: &VideoNode, needle: &str) -> bool {
     node.name.to_lowercase().contains(needle) || node.description.to_lowercase().contains(needle)
+}
+
+/// Attach a non-blocking probe that records when a buffer arrives.
+fn attach_frame_probe(
+    src: &gst::Element,
+    label: &str,
+    last_frame: &Arc<Mutex<Option<Instant>>>,
+) -> Result<(), StartError> {
+    let pad = src
+        .static_pad("src")
+        .ok_or_else(|| pipeline_error(format!("{label} has no src pad")))?;
+
+    let last_frame = Arc::clone(last_frame);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+        store_frame_time(&last_frame);
+        gst::PadProbeReturn::Ok
+    })
+    .ok_or_else(|| pipeline_error(format!("failed to attach a frame probe to {label}")))?;
+
+    Ok(())
+}
+
+fn store_frame_time(last_frame: &Mutex<Option<Instant>>) {
+    match last_frame.lock() {
+        Ok(mut slot) => *slot = Some(Instant::now()),
+        Err(poisoned) => *poisoned.into_inner() = Some(Instant::now()),
+    }
+}
+
+fn last_frame_time(last_frame: &Mutex<Option<Instant>>) -> Option<Instant> {
+    last_frame
+        .lock()
+        .map(|slot| *slot)
+        .unwrap_or_else(|poisoned| *poisoned.into_inner())
 }
 
 /// Run a short pipeline against `node_id` and return the negotiated caps.
@@ -413,12 +415,15 @@ fn video_info_from_caps(
     node_id: Option<u32>,
     zero_copy_hint: bool,
 ) -> Result<VideoInputInfo, StartError> {
-    let info = gst_video::VideoInfo::from_caps(caps)
-        .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
-
+    // HDR is authoritative: report it before trying to interpret the raw
+    // format, so an unsupported HDR format never triggers a system-memory
+    // retry in `finish_probe`.
     if caps_are_hdr(caps) {
         return Err(StartError::VideoHdrUnsupported);
     }
+
+    let info = gst_video::VideoInfo::from_caps(caps)
+        .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
 
     Ok(VideoInputInfo {
         width: info.width(),
@@ -582,6 +587,16 @@ mod tests {
             .build()
     }
 
+    fn sample_info(width: u32, height: u32, zero_copy: bool) -> VideoInputInfo {
+        VideoInputInfo {
+            width,
+            height,
+            format: "BGRA".to_owned(),
+            node_id: Some(42),
+            zero_copy,
+        }
+    }
+
     #[test]
     fn discovery_finds_vrc_sender_from_pw_dump() {
         let json = include_str!("../tests/fixtures/pw_dump_video.json");
@@ -720,6 +735,26 @@ mod tests {
     }
 
     #[test]
+    fn build_src_sets_pipewire_properties_without_a_live_node() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pipewiresrc").is_none() {
+            eprintln!("skipping: the pipewiresrc plugin is not installed");
+            return;
+        }
+
+        let input = PipeWireVideoInput::new(FakeRunner::ok("[]"));
+        let info = sample_info(1920, 1080, false);
+
+        let src = input.build_src(&info).unwrap();
+
+        assert_eq!(src.factory().unwrap().name().as_str(), "pipewiresrc");
+        assert_eq!(src.property::<String>("target-object"), "42");
+        assert!(src.property::<bool>("do-timestamp"));
+        assert!(!src.property::<bool>("always-copy"));
+        assert_eq!(input.last_new_frame(), None);
+    }
+
+    #[test]
     fn caps_info_reports_dimensions_and_format() {
         gst::init().unwrap();
 
@@ -823,6 +858,53 @@ mod tests {
     }
 
     #[test]
+    fn finish_probe_returns_dmabuf_info_without_falling_back() {
+        let expected = sample_info(1920, 1080, true);
+        let called = std::cell::Cell::new(false);
+
+        let result = finish_probe(Ok(expected.clone()), || {
+            called.set(true);
+            Ok(sample_info(1280, 720, false))
+        });
+
+        assert_eq!(result.unwrap(), expected);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn finish_probe_does_not_retry_hdr_errors() {
+        let called = std::cell::Cell::new(false);
+
+        let result = finish_probe(Err(StartError::VideoHdrUnsupported), || {
+            called.set(true);
+            Ok(sample_info(1280, 720, false))
+        });
+
+        assert_eq!(result.unwrap_err(), StartError::VideoHdrUnsupported);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn finish_probe_falls_back_to_raw_after_other_errors() {
+        let fallback = sample_info(1280, 720, false);
+        let expected = fallback.clone();
+        let called = std::cell::Cell::new(false);
+
+        let result = finish_probe(
+            Err(StartError::VideoUnavailable(
+                "DMABuf unavailable".to_owned(),
+            )),
+            || {
+                called.set(true);
+                Ok(fallback)
+            },
+        );
+
+        assert!(called.get());
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
     fn caps_are_hdr_detects_bt2020_and_pq() {
         gst::init().unwrap();
         let bt2020 = gst::Caps::builder("video/x-raw")
@@ -870,7 +952,7 @@ mod tests {
         use super::*;
 
         #[test]
-        fn probe_reports_1080p_bgra_and_records_a_frame_time() {
+        fn probe_reports_1080p_bgra_without_counting_a_frame() {
             let input = TestVideoInput::new();
             assert_eq!(input.last_new_frame(), None);
 
@@ -886,7 +968,7 @@ mod tests {
                     zero_copy: false,
                 }
             );
-            assert!(input.last_new_frame().is_some());
+            assert_eq!(input.last_new_frame(), None);
         }
 
         #[test]
