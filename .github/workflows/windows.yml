@@ -29,6 +29,38 @@ jobs:
       # Plan 1's app_shell test imports the Linux-only LinuxPaths. Windows
       # tests arrive with task W11, so W1 compiles the workspace only.
       - run: cargo check --workspace
+      - name: Build spout2src GStreamer plugin
+        run: cargo build -p vrc-spout2src
+      - name: Inspect spout2src plugin
+        shell: pwsh
+        run: |
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $plugin = Join-Path $pluginDir 'gstspout2.dll'
+          if (-not (Test-Path $plugin)) {
+            throw "gstspout2.dll not found at $plugin"
+          }
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $output = & gst-inspect-1.0.exe spout2src 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            throw "gst-inspect-1.0 spout2src failed with exit code $LASTEXITCODE`n$output"
+          }
+          $text = $output -join "`n"
+          if ($text -notmatch 'D3D11Memory') {
+            throw "gst-inspect-1.0 output does not mention D3D11Memory`n$text"
+          }
+          foreach ($property in 'sender-name', 'framerate', 'last-frame-time', 'adapter-luid') {
+            if ($text -notmatch ([regex]::Escape($property))) {
+              throw "gst-inspect-1.0 output does not list property $property`n$text"
+            }
+          }
+          Write-Host "spout2src inspected with D3D11 caps and expected properties."
+      - name: Test spout2src registration
+        shell: pwsh
+        run: |
+          cargo test -p vrc-spout2src --test inspect -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "spout2src inspect test failed with exit code $LASTEXITCODE"
+          }
       - name: Build Spout2 test sender
         shell: pwsh
         run: |

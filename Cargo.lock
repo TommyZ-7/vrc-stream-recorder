@@ -4051,6 +4051,10 @@ dependencies = [
 [[package]]
 name = "vrc-spout2src"
 version = "0.1.0"
+dependencies = [
+ "cc",
+ "gstreamer",
+]
 
 [[package]]
 name = "vrc-test-support"

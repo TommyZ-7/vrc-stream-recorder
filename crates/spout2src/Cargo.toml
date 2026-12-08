@@ -2,8 +2,21 @@
 name = "vrc-spout2src"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+rust-version.workspace = true
+# The element is LGPL so it can be loaded by GStreamer applications that are
+# not GPL; the VRC Stream Recorder application itself remains GPL-3.0-or-later.
+license = "LGPL-2.1-or-later"
+repository.workspace = true
 build = "build.rs"
 
 [lib]
+# The GStreamer plugin loader derives the entry-point symbol from the file
+# name (`gstspout2.dll` -> `gst_plugin_spout2_get_desc`).
+name = "gstspout2"
 crate-type = ["cdylib", "rlib"]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+gstreamer.workspace = true
