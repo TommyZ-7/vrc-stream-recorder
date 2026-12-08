@@ -18,7 +18,9 @@ vrc-platform = { path = "../platform" }
 [target.'cfg(target_os = "linux")'.dependencies]
 directories.workspace = true
 gstreamer.workspace = true
+gstreamer-app.workspace = true
 gstreamer-video.workspace = true
+pipewire = "0.10"
 
 [dev-dependencies]
 tempfile.workspace = true

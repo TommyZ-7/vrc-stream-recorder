@@ -1,0 +1,14 @@
+[
+  {
+    "id": 77,
+    "type": "PipeWire:Interface:Node",
+    "info": {
+      "props": {
+        "media.class": "Stream/Output/Audio",
+        "node.name": "VRChat",
+        "application.name": "VRChat",
+        "application.process.binary": "VRChat.exe"
+      }
+    }
+  }
+]
