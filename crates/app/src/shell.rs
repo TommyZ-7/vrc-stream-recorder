@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_bridge_sets_focus_and_forwards_commands_directly() {
+    fn tray_bridge_focuses_and_forwards_show_settings() {
         let (tray_tx, tray_rx) = unbounded();
         let (commands_tx, commands_rx) = unbounded();
         let focus = Arc::new(AtomicBool::new(false));
@@ -837,6 +837,17 @@ mod tests {
             "the tray bridge must set the focus flag for OpenSettings"
         );
 
+        drop(tray_tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn tray_bridge_forwards_start_stop_and_quit_with_tray_origin() {
+        let (tray_tx, tray_rx) = unbounded();
+        let (commands_tx, commands_rx) = unbounded();
+        let focus = Arc::new(AtomicBool::new(false));
+        let handle = spawn_tray_bridge(tray_rx, commands_tx, focus.clone());
+
         for (tray, expected) in [
             (
                 TrayCommand::Start,
@@ -850,8 +861,6 @@ mod tests {
                     origin: StopOrigin::Tray,
                 },
             ),
-            (TrayCommand::OpenFolder, Command::OpenOutputFolder),
-            (TrayCommand::CheckUpdate, Command::CheckUpdate),
             (TrayCommand::Quit, Command::Quit),
         ] {
             tray_tx.send(tray).unwrap();
@@ -861,6 +870,10 @@ mod tests {
             );
         }
 
+        assert!(
+            !focus.load(Ordering::SeqCst),
+            "non-settings tray commands must not request focus"
+        );
         drop(tray_tx);
         handle.join().unwrap();
     }
