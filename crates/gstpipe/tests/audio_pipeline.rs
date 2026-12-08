@@ -54,4 +54,13 @@ fn one_track_mix_is_aac_lc_48k_stereo_192k() {
     assert_eq!(a["profile"], "LC");
     assert_eq!(a["sample_rate"], "48000");
     assert_eq!(a["channels"], 2);
+    let bit_rate: u64 = a["bit_rate"]
+        .as_str()
+        .expect("bit_rate must be a string")
+        .parse()
+        .expect("bit_rate must be an integer");
+    assert!(
+        (180_000..=200_000).contains(&bit_rate),
+        "unexpected AAC bit rate: {bit_rate}"
+    );
 }

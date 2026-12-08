@@ -868,6 +868,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gstreamer",
+ "serde_json",
  "tempfile",
  "vrc-core",
  "vrc-test-support",
