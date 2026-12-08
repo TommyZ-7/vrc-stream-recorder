@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![cfg(target_os = "linux")]
+
+//! Linux implementations of the [`vrc_platform`] traits.
+//!
+//! On non-Linux targets the crate-level `cfg` above removes every item, so the
+//! crate still builds as an empty library there.
+
+pub mod autostart;
+pub mod paths;
+
+pub use autostart::LinuxAutostart;
+pub use paths::LinuxPaths;

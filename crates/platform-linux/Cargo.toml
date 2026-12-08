@@ -1,0 +1,16 @@
+[package]
+name = "vrc-platform-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vrc-platform = { path = "../platform" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+directories.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
