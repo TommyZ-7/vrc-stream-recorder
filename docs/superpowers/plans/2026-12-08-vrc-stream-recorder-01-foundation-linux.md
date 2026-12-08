@@ -2399,6 +2399,8 @@ Expected: FAIL.
 - Add `pipewire = "0.10"` and `pipewire-sys`? The `pipewire` crate re-exports sys. Use `pipewire = "0.10"`.
 - `PipeWireAppCapture` must be `Send` and drop cleanly; it owns the main loop thread. Use a channel to stop; `Drop` sends quit and joins.
 
+> **Controller correction (2026-12-09, validated locally with PipeWire 1.6.9 and pipewire 0.10.1):** create the virtual sink with `core.create_object::<pw::node::Node>("adapter", &properties!{ "factory.name" => "support.null-audio-sink", ... })`, not with the SPA factory name directly, and take the server node id from the proxy's `bound` callback. Links are `link-factory` objects using **global port ids** (`link.output.port` / `link.input.port`), matched by `audio.channel`; connect the capture stream with `stream.connect(Direction::Input, Some(sink_id), ...)` and `stream.capture.sink=true`. `appsrc` may still be in NULL/READY when the first PipeWire callbacks arrive; wait briefly for PAUSED or tolerate startup `Flushing` instead of failing. See `task-21-notes.md` in the SDD workspace for the validated sequence and appsrc details.
+
 - [ ] **Step 4: Run unit tests**
 
 Run: `cargo test -p vrc-platform-linux vrchat_audio::tests`
