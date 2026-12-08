@@ -8,6 +8,7 @@
 //! those integrations and tests can assert on exactly what was requested.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use vrc_core::config::{Config, Language};
 use vrc_core::encoder::Platform;
@@ -30,6 +31,12 @@ use crate::commands::{Command, StopOrigin};
 
 /// Bytes in one GiB.
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Stop recording when no new video frame arrived for this long.
+const INPUT_LOSS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum spacing between free-space probes while recording.
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Everything the controller needs from the outside world.
 pub struct ControllerDeps {
@@ -84,11 +91,13 @@ pub struct Controller {
     engine: Box<dyn RecordingEngine>,
     _notifier: Box<dyn Notifier>,
     _osc: Box<dyn OscSink>,
-    _clock: Box<dyn Clock>,
+    clock: Box<dyn Clock>,
     disk: Box<dyn DiskSpace>,
     state: State,
     last_error: Option<ErrorState>,
     resolved: Option<ResolvedPath>,
+    last_frame_at: Option<Instant>,
+    last_disk_check: Option<Instant>,
 }
 
 impl Controller {
@@ -103,11 +112,13 @@ impl Controller {
             engine: deps.engine,
             _notifier: deps.notifier,
             _osc: deps.osc,
-            _clock: deps.clock,
+            clock: deps.clock,
             disk: deps.disk,
             state: State::Idle,
             last_error: None,
             resolved: None,
+            last_frame_at: None,
+            last_disk_check: None,
         }
     }
 
@@ -148,6 +159,9 @@ impl Controller {
                 self.last_error = None;
                 self.resolved = Some(session.resolved.clone());
                 self.state = State::Recording(session);
+                let now = self.clock.now();
+                self.last_frame_at = Some(now);
+                self.last_disk_check = Some(now);
 
                 let mut effects = vec![SideEffect::OscRecord(true)];
                 if self.config.osc.chatbox {
@@ -253,6 +267,8 @@ impl Controller {
         };
         self.last_error = Some(error.clone());
         self.state = State::Error(error);
+        self.last_frame_at = None;
+        self.last_disk_check = None;
 
         vec![
             SideEffect::Notify(Notification::StartFailed(detail)),
@@ -262,6 +278,9 @@ impl Controller {
     }
 
     fn stop(&mut self, origin: StopOrigin) -> Vec<SideEffect> {
+        self.last_frame_at = None;
+        self.last_disk_check = None;
+
         if !self.state.is_recording() {
             return match &self.state {
                 State::Starting(_) => vec![SideEffect::Notify(Notification::Other(
@@ -333,7 +352,63 @@ impl Controller {
             }
         }
 
+        let now = self.clock.now();
+
+        if let Some(frame) = self.video.last_new_frame() {
+            if self.last_frame_at.is_none_or(|last| frame > last) {
+                self.last_frame_at = Some(frame);
+            }
+        }
+
+        let since_last_frame = self
+            .last_frame_at
+            .and_then(|last| now.checked_duration_since(last))
+            .unwrap_or_default();
+        if since_last_frame >= INPUT_LOSS_TIMEOUT {
+            return self.auto_stop(StopReason::InputLost, Notification::InputLost);
+        }
+
+        let since_disk_check = self
+            .last_disk_check
+            .and_then(|last| now.checked_duration_since(last))
+            .unwrap_or(DISK_CHECK_INTERVAL);
+        if since_disk_check >= DISK_CHECK_INTERVAL {
+            return self.check_disk(now);
+        }
+
         Vec::new()
+    }
+
+    /// Stop an active recording automatically and notify the user.
+    fn auto_stop(&mut self, reason: StopReason, notification: Notification) -> Vec<SideEffect> {
+        let mut effects = vec![SideEffect::Notify(notification)];
+        effects.extend(self.stop(StopOrigin::Auto(reason)));
+        effects
+    }
+
+    /// Probe free space in the active session's output directory.
+    fn check_disk(&mut self, now: Instant) -> Vec<SideEffect> {
+        self.last_disk_check = Some(now);
+
+        let State::Recording(session) = &self.state else {
+            return Vec::new();
+        };
+        let output_dir = session.plan.output_dir.clone();
+
+        match self.disk.available(&output_dir) {
+            Ok(available) => {
+                let threshold = u64::from(self.config.system.disk_threshold_gb) * GIB;
+                if available < threshold {
+                    let available_gb = available as f64 / GIB as f64;
+                    self.auto_stop(StopReason::DiskLow, Notification::DiskLow { available_gb })
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(err) => vec![SideEffect::Notify(Notification::Other(format!(
+                "failed to check free disk space: {err}"
+            )))],
+        }
     }
 
     fn save_config(&mut self, config: Config) -> Vec<SideEffect> {

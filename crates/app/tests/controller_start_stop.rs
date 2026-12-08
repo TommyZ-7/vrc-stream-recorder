@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
 use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
@@ -110,6 +110,7 @@ struct TestHarness {
     video: FakeVideoInput,
     engine: FakeEngine,
     disk: FakeDisk,
+    clock: FakeClock,
     output_dir: PathBuf,
     config_file: PathBuf,
     _temp: tempfile::TempDir,
@@ -151,7 +152,7 @@ impl TestHarness {
             engine: Box::new(engine.clone()),
             notifier: Box::new(notifier),
             osc: Box::new(osc),
-            clock: Box::new(clock),
+            clock: Box::new(clock.clone()),
             disk: Box::new(disk.clone()),
         };
 
@@ -160,6 +161,7 @@ impl TestHarness {
             video,
             engine,
             disk,
+            clock,
             output_dir,
             config_file,
             _temp: temp,
@@ -329,6 +331,62 @@ fn japanese_config_localizes_controller_notifications() {
     assert!(effects.contains(&SideEffect::Notify(Notification::Other(
         "録画はすでに開始中または実行中です".into()
     ))));
+}
+
+#[test]
+fn input_loss_after_five_seconds_stops_and_writes_osc_false() {
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.video.set_last_frame(h.clock.now());
+    h.clock.advance(Duration::from_millis(4_900));
+    h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+
+    h.clock.advance(Duration::from_millis(200));
+    let effects = h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert!(effects.contains(&SideEffect::Notify(Notification::InputLost)));
+    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::InputLost));
+    assert!(!effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))));
+}
+
+#[test]
+fn input_recovery_within_five_seconds_does_not_stop() {
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.video.set_last_frame(h.clock.now());
+    h.clock.advance(Duration::from_millis(4_000));
+    h.controller.handle(Command::Tick);
+
+    h.video.set_last_frame(h.clock.now());
+    h.clock.advance(Duration::from_millis(4_000));
+    h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+}
+
+#[test]
+fn disk_below_threshold_stops_and_notifies() {
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.disk.set_gb(0.5);
+    h.clock.advance(Duration::from_secs(2));
+    let effects = h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, SideEffect::Notify(Notification::DiskLow { .. })))
+    );
+    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::DiskLow));
 }
 
 #[test]

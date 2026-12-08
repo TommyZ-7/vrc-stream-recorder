@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use vrc_core::error::StartError;
@@ -26,6 +26,7 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 #[derive(Debug, Clone, Default)]
 pub struct FakeVideoInput {
     missing: Arc<AtomicBool>,
+    last_frame: Arc<Mutex<Option<Instant>>>,
 }
 
 impl FakeVideoInput {
@@ -37,6 +38,11 @@ impl FakeVideoInput {
     /// Mark the source as unavailable (or available again).
     pub fn set_missing(&self, missing: bool) {
         self.missing.store(missing, Ordering::SeqCst);
+    }
+
+    /// Pretend a new frame arrived at `at`.
+    pub fn set_last_frame(&self, at: Instant) {
+        *self.last_frame.lock().unwrap() = Some(at);
     }
 }
 
@@ -67,7 +73,7 @@ impl VideoInput for FakeVideoInput {
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
-        None
+        *self.last_frame.lock().unwrap()
     }
 }
 
@@ -212,22 +218,34 @@ impl OscSink for FakeOsc {
     }
 }
 
-/// [`Clock`] frozen at one instant.
-#[derive(Debug, Clone, Copy)]
+/// [`Clock`] whose instant tests can move forward.
+#[derive(Debug, Clone)]
 pub struct FakeClock {
-    now: Instant,
+    now: Arc<Mutex<Instant>>,
 }
 
 impl FakeClock {
-    /// Create a clock that always returns `now`.
+    /// Create a clock frozen at `now`.
     pub fn new(now: Instant) -> Self {
-        Self { now }
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    /// The current instant.
+    pub fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+
+    /// Move the clock forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        *self.now.lock().unwrap() += by;
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> Instant {
-        self.now
+        FakeClock::now(self)
     }
 }
 
