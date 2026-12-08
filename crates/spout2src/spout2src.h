@@ -40,7 +40,9 @@ struct _GstSpout2Src
   /* Runtime state, valid between start and stop. */
   GstD3D11Device *device;
   spoutDX *receiver;
-  GstBuffer *last_buffer;
+  /* Private receive target. It is cleared to black on creation and always
+   * holds either the latest copied sender frame or the previous valid frame. */
+  ID3D11Texture2D *last_texture;
   GstVideoInfo info;
   GstVideoFormat video_format;
   guint width;

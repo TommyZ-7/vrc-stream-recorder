@@ -34,14 +34,39 @@ SPOUTSDK/SpoutGL/SpoutUtils.h
 SPOUTSDK/SpoutGL/SpoutUtils.cpp
 ```
 
-All copied files are byte-for-byte upstream. The only local additions are this
-README, the `CMakeLists.txt` wrapper, and the license copy.
+All copied headers and sources are upstream except for the local patches listed
+below. The only local additions are this README, the `CMakeLists.txt` wrapper,
+and the license copy.
 
 `SpoutDX.cpp` implements its own DX11 sender and receiver; it does not depend on
 the OpenGL `SpoutSender`/`SpoutReceiver`/`Spout`/`SpoutGL` classes. Those files,
 the examples, binaries, Visual Studio projects, PDFs, and the rest of the
 196 MB upstream repository are intentionally not vendored. `SpoutLibrary` is
 also not needed.
+
+## Local patches
+
+Two resource-lifetime patches are applied to the pinned upstream source. They
+do not change the public SpoutDX API or the sender/receiver protocol.
+
+1. `SPOUTSDK/SpoutDirectX/SpoutDX/SpoutDX.cpp`
+   (`spoutDX::GetSenderAdapter`):
+   - Releases the temporary `pSharedTexture` opened while probing each adapter.
+   - Releases the temporary `pContext` returned by `GetImmediateContext`.
+   - Releases the context cached by `spoutdx.CreateDX11device()` for each
+     throw-away probe device via `spoutdx.CloseDirectX11()`.
+   This fixes a per-start leak of an 8 MB+ shared texture and a D3D11 device
+   context when recording starts repeatedly.
+
+2. `SPOUTSDK/SpoutGL/SpoutDirectX.cpp`:
+   - `CreateDX11device()` receives the new context in a local variable and only
+     stores it when no class device is live. A temporary probe device therefore
+     never clobbers a live class device's context, and a leftover temporary
+     context is released before it is replaced.
+   - `CloseDirectX11()` releases a cached context even when no class device is
+     retained, which is the state left after a temporary probe device.
+
+When bumping the pin, re-apply these patches and update this section.
 
 ## Building
 
@@ -66,5 +91,5 @@ The `spout2` target links the Windows system libraries used by this subset:
 ## Updating
 
 When bumping the pin, copy the same files from the new upstream tag, update the
-tag/commit/date above, and re-run the Windows sender build. Do not fetch the
-SDK during a build.
+tag/commit/date above, re-apply the local patches described above, and re-run
+the Windows sender build. Do not fetch the SDK during a build.

@@ -7,9 +7,11 @@
  *
  *   - start() finds the sender, creates a GstD3D11Device on the sender's
  *     adapter, and makes SpoutDX use that exact D3D11 device.
- *   - create() ticks at the requested frame rate, receives the newest sender
- *     texture into a GstD3D11Memory buffer, and repeats the previous buffer
- *     when the sender has no new frame.
+ *   - create() ticks at the requested frame rate and receives the newest
+ *     sender texture into an owned D3D11 texture. Every output buffer is a
+ *     fresh GstD3D11Memory texture copied from that receive texture, so an
+ *     idle sender, a disappeared sender, or a skipped keyed-mutex copy repeats
+ *     a defined previous frame instead of uninitialised pool memory.
  *   - last-frame-time advances when a usable Spout frame counter advances.
  *     With the default uncounted Spout configuration it advances on each
  *     successful receive tick instead, because Spout cannot distinguish an
@@ -59,7 +61,7 @@ static GstStaticPadTemplate gst_spout2_src_template =
     GST_PAD_SRC,
     GST_PAD_ALWAYS,
     GST_STATIC_CAPS ("video/x-raw(memory:D3D11Memory), "
-        "format = (string) { BGRA, RGBA, BGRx }, "
+        "format = (string) { BGRA, RGBA }, "
         "width = (int) [ 720, 3840 ], "
         "height = (int) [ 720, 2160 ], "
         "framerate = (fraction) [ 30/1, 60/1 ]"));
@@ -97,8 +99,11 @@ gst_spout2_src_video_format_from_dxgi (DWORD dxgi_format)
       return GST_VIDEO_FORMAT_BGRA;
     case DXGI_FORMAT_R8G8B8A8_UNORM:
       return GST_VIDEO_FORMAT_RGBA;
+      /* DXGI_FORMAT_B8G8R8X8_UNORM is deliberately unsupported: GStreamer's
+       * BGRx maps to DXGI_FORMAT_B8G8R8A8_UNORM, so a real BGRx sender (88)
+       * cannot be copied into a GstD3D11Memory BGRx texture. */
     case DXGI_FORMAT_B8G8R8X8_UNORM:
-      return GST_VIDEO_FORMAT_BGRx;
+      return GST_VIDEO_FORMAT_UNKNOWN;
       /* SpoutDX maps the legacy D3D9 formats 21/22 to
        * DXGI_FORMAT_B8G8R8A8_UNORM when it opens the shared texture, so both
        * must be advertised as BGRA or CopyResource fails on a format mismatch. */
@@ -121,7 +126,10 @@ gst_spout2_src_clear_runtime (GstSpout2Src * src)
   }
   GST_OBJECT_UNLOCK (src);
 
-  gst_clear_buffer (&src->last_buffer);
+  if (src->last_texture) {
+    src->last_texture->Release ();
+    src->last_texture = NULL;
+  }
 
   if (src->receiver) {
     /* ReleaseReceiver handles the keyed-mutex/shared-texture cleanup. */
@@ -212,7 +220,7 @@ gst_spout2_src_init (GstSpout2Src * src)
   src->adapter_luid = 0;
   src->device = NULL;
   src->receiver = NULL;
-  src->last_buffer = NULL;
+  src->last_texture = NULL;
   src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
   src->width = 0;
   src->height = 0;
@@ -455,9 +463,8 @@ gst_spout2_src_decide_allocation (GstBaseSrc * basesrc, GstQuery * query)
     return FALSE;
   }
 
-  /* The element keeps a reference to the most recent frame so that it can
-   * repeat it while the sender is idle. A one-buffer pool would deadlock on
-   * the next acquire. */
+  /* Keep at least two buffers: this is a live source and downstream may hold
+   * one while the next frame is produced. */
   if (min < 2)
     min = 2;
   if (max != 0 && max < min)
@@ -590,7 +597,8 @@ gst_spout2_src_start (GstBaseSrc * basesrc)
     GST_ELEMENT_ERROR (src, STREAM, FORMAT,
         ("Spout sender '%s' uses unsupported Direct3D format %u",
             src->sender_name, (guint) dw_format),
-        ("Only 8-bit BGRA, RGBA, and BGRx sender textures are supported."));
+        ("Only 8-bit BGRA and RGBA sender textures are supported; BGRx "
+            "(DXGI format 88) cannot be copied into GStreamer's BGRx texture."));
     goto error;
   }
 
@@ -860,6 +868,70 @@ gst_spout2_src_sender_format_matches (GstSpout2Src * src)
   return TRUE;
 }
 
+static gboolean
+gst_spout2_src_ensure_last_texture (GstSpout2Src * src)
+{
+  GstD3D11Format device_format;
+  D3D11_TEXTURE2D_DESC desc;
+  D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+  ID3D11Texture2D *texture = NULL;
+  ID3D11RenderTargetView *rtv = NULL;
+  ID3D11Device *device;
+  ID3D11DeviceContext *context;
+  const FLOAT black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  HRESULT hr;
+
+  if (src->last_texture != NULL)
+    return TRUE;
+
+  if (!gst_d3d11_device_get_format (src->device, src->video_format,
+          &device_format) ||
+      device_format.dxgi_format == DXGI_FORMAT_UNKNOWN ||
+      (device_format.format_support[0] &
+          D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0) {
+    GST_ERROR_OBJECT (src, "No render-target D3D11 format for %s",
+        gst_video_format_to_string (src->video_format));
+    return FALSE;
+  }
+
+  memset (&desc, 0, sizeof (desc));
+  desc.Width = src->width;
+  desc.Height = src->height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = device_format.dxgi_format;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+  device = gst_d3d11_device_get_device_handle (src->device);
+  hr = device->CreateTexture2D (&desc, NULL, &texture);
+  if (FAILED (hr) || texture == NULL) {
+    GST_ERROR_OBJECT (src, "Failed to create the receive texture: 0x%x",
+        (guint) hr);
+    return FALSE;
+  }
+
+  memset (&rtv_desc, 0, sizeof (rtv_desc));
+  rtv_desc.Format = desc.Format;
+  rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  rtv_desc.Texture2D.MipSlice = 0;
+  hr = device->CreateRenderTargetView (texture, &rtv_desc, &rtv);
+  if (FAILED (hr) || rtv == NULL) {
+    GST_ERROR_OBJECT (src, "Failed to create the receive RTV: 0x%x",
+        (guint) hr);
+    texture->Release ();
+    return FALSE;
+  }
+
+  context = gst_d3d11_device_get_device_context_handle (src->device);
+  context->ClearRenderTargetView (rtv, black);
+  rtv->Release ();
+
+  src->last_texture = texture;
+  return TRUE;
+}
+
 static GstFlowReturn
 gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
     GstBuffer ** buf)
@@ -868,16 +940,11 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
   GstBufferPool *pool;
   GstBuffer *buffer = NULL;
   GstMemory *mem;
-  GstMemory *last_mem;
   ID3D11Texture2D *dst = NULL;
-  ID3D11Texture2D *last = NULL;
   ID3D11DeviceContext *context;
   GstFlowReturn ret;
   gboolean connected;
   gboolean new_frame;
-  gboolean have_output;
-  guint attempts = 0;
-  guint max_attempts;
   GstClockTime pts;
   GstClockTime next_pts;
 
@@ -893,159 +960,113 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
     return GST_FLOW_ERROR;
   }
 
-  max_attempts = MAX (src->fps_n, 1u) * 5;
+  if (!gst_spout2_src_wait_for_tick (src))
+    return GST_FLOW_FLUSHING;
 
-  while (TRUE) {
-    if (!gst_spout2_src_wait_for_tick (src))
-      return GST_FLOW_FLUSHING;
+  pool = gst_base_src_get_buffer_pool (basesrc);
+  if (pool == NULL) {
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("No buffer pool was negotiated"), (NULL));
+    return GST_FLOW_ERROR;
+  }
 
-    pool = gst_base_src_get_buffer_pool (basesrc);
-    if (pool == NULL) {
-      GST_ELEMENT_ERROR (src, LIBRARY, INIT,
-          ("No buffer pool was negotiated"), (NULL));
-      return GST_FLOW_ERROR;
-    }
+  buffer = NULL;
+  ret = gst_buffer_pool_acquire_buffer (pool, &buffer, NULL);
+  gst_object_unref (pool);
+  if (ret != GST_FLOW_OK)
+    return ret;
 
-    buffer = NULL;
-    ret = gst_buffer_pool_acquire_buffer (pool, &buffer, NULL);
-    gst_object_unref (pool);
-    if (ret != GST_FLOW_OK)
-      return ret;
+  mem = gst_buffer_peek_memory (buffer, 0);
+  if (mem == NULL || !gst_is_d3d11_memory (mem)) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("The negotiated buffer is not a GstD3D11Memory buffer"), (NULL));
+    gst_buffer_unref (buffer);
+    return GST_FLOW_ERROR;
+  }
 
-    mem = gst_buffer_peek_memory (buffer, 0);
-    if (mem == NULL || !gst_is_d3d11_memory (mem)) {
-      GST_ELEMENT_ERROR (src, STREAM, FORMAT,
-          ("The negotiated buffer is not a GstD3D11Memory buffer"), (NULL));
-      gst_buffer_unref (buffer);
-      return GST_FLOW_ERROR;
-    }
+  dst = (ID3D11Texture2D *)
+      gst_d3d11_memory_get_resource_handle (GST_D3D11_MEMORY_CAST (mem));
+  if (dst == NULL) {
+    GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+        ("GstD3D11Memory has no texture handle"), (NULL));
+    gst_buffer_unref (buffer);
+    return GST_FLOW_ERROR;
+  }
 
-    dst = (ID3D11Texture2D *)
-        gst_d3d11_memory_get_resource_handle (GST_D3D11_MEMORY_CAST (mem));
-    if (dst == NULL) {
-      GST_ELEMENT_ERROR (src, STREAM, FORMAT,
-          ("GstD3D11Memory has no texture handle"), (NULL));
-      gst_buffer_unref (buffer);
-      return GST_FLOW_ERROR;
-    }
+  /* ID3D11DeviceContext is not thread-safe. GStreamer D3D11 elements share
+   * the device lock; hold it while SpoutDX copies into our texture. */
+  gst_d3d11_device_lock (src->device);
 
-    /* ID3D11DeviceContext is not thread-safe. GStreamer D3D11 elements share
-     * the device lock; hold it while SpoutDX copies into our texture. */
-    gst_d3d11_device_lock (src->device);
+  if (!gst_spout2_src_ensure_last_texture (src)) {
+    gst_d3d11_device_unlock (src->device);
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("Failed to create the Spout2 receive texture"), (NULL));
+    gst_buffer_unref (buffer);
+    return GST_FLOW_ERROR;
+  }
 
-    if (src->last_buffer == NULL) {
-      /* SpoutDX does not report a keyed-mutex timeout separately from a
-       * successful receive. Clear the first destination so that even a rare
-       * skipped copy cannot publish uninitialised GPU memory. */
-      ID3D11RenderTargetView *rtv =
-          gst_d3d11_memory_get_render_target_view (GST_D3D11_MEMORY_CAST
-          (mem), 0);
-      if (rtv != NULL) {
-        const FLOAT black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-
-        context = gst_d3d11_device_get_device_context_handle (src->device);
-        context->ClearRenderTargetView (rtv, black);
-      }
-    }
-
-    new_frame = FALSE;
-    have_output = FALSE;
-    connected = src->receiver->ReceiveTexture (&dst);
-    if (connected) {
-      if (src->receiver->IsUpdated ()) {
-        /* The sender connected or its shared texture changed. Consume the
-         * update flag and retry once so ReceiveTexture can copy a frame. */
-        src->frame_count_available = FALSE;
-        src->last_sender_frame = -1;
-        if (!gst_spout2_src_sender_format_matches (src)) {
-          gst_d3d11_device_unlock (src->device);
-          GST_ELEMENT_ERROR (src, STREAM, FORMAT,
-              ("The Spout sender format changed while streaming"),
-              ("Restart the pipeline to use the new sender size or format."));
-          gst_buffer_unref (buffer);
-          return GST_FLOW_ERROR;
-        }
-        connected = src->receiver->ReceiveTexture (&dst);
-      }
-
-      if (connected) {
-        gboolean counted = src->receiver->IsFrameCountEnabled ();
-        gint64 sender_frame = (gint64) src->receiver->GetSenderFrame ();
-
-        new_frame = src->receiver->IsFrameNew ();
-
-        /* Residual: SpoutDX does not expose keyed-mutex AcquireSync timeouts.
-         * When frame counting is usable, a non-advancing sender frame proves
-         * that no new texture was copied. Without frame counting, a skipped
-         * copy can only be treated as a receive tick; uncounted senders are
-         * re-copied every tick, so it does not become a lasting repeat frame.
-         * The first destination was cleared above for the same reason. */
-        if (new_frame && counted && sender_frame > 0) {
-          if (src->frame_count_available &&
-              sender_frame == src->last_sender_frame) {
-            /* The keyed-mutex copy can fail without changing IsFrameNew().
-             * A usable Spout frame counter proves no new frame was copied. */
-            new_frame = FALSE;
-          } else {
-            src->frame_count_available = TRUE;
-            src->last_sender_frame = sender_frame;
-          }
-        } else if (new_frame) {
-          /* No usable frame counter: a successful receive is the best
-           * available heartbeat. This is the default Spout configuration. */
-          src->frame_count_available = FALSE;
-        }
-      }
-    } else {
+  new_frame = FALSE;
+  connected = src->receiver->ReceiveTexture (&src->last_texture);
+  if (connected) {
+    if (src->receiver->IsUpdated ()) {
+      /* The sender connected or its shared texture changed. Consume the
+       * update flag and retry once so ReceiveTexture can copy a frame. */
       src->frame_count_available = FALSE;
       src->last_sender_frame = -1;
-    }
-
-    if (new_frame) {
-      /* ReceiveTexture() has copied the sender texture into this buffer.
-       * Keep a reference so idle ticks can repeat it. */
-      gst_buffer_replace (&src->last_buffer, buffer);
-      have_output = TRUE;
-
-      GST_OBJECT_LOCK (src);
-      src->last_frame_time = (guint64) g_get_monotonic_time ();
-      GST_OBJECT_UNLOCK (src);
-    } else if (src->last_buffer != NULL) {
-      /* No new sender frame (or the sender disappeared): repeat the last
-       * frame into a fresh buffer. last-frame-time is deliberately not
-       * updated here. */
-      last = NULL;
-      last_mem = gst_buffer_peek_memory (src->last_buffer, 0);
-      if (last_mem != NULL && gst_is_d3d11_memory (last_mem)) {
-        last = (ID3D11Texture2D *)
-            gst_d3d11_memory_get_resource_handle (GST_D3D11_MEMORY_CAST
-            (last_mem));
+      if (!gst_spout2_src_sender_format_matches (src)) {
+        gst_d3d11_device_unlock (src->device);
+        GST_ELEMENT_ERROR (src, STREAM, FORMAT,
+            ("The Spout sender format changed while streaming"),
+            ("Restart the pipeline to use the new sender size or format."));
+        gst_buffer_unref (buffer);
+        return GST_FLOW_ERROR;
       }
-      if (last != NULL) {
-        context = gst_d3d11_device_get_device_context_handle (src->device);
-        context->CopyResource (dst, last);
-        have_output = TRUE;
+      connected = src->receiver->ReceiveTexture (&src->last_texture);
+    }
+
+    if (connected) {
+      gboolean counted = src->receiver->IsFrameCountEnabled ();
+      gint64 sender_frame = (gint64) src->receiver->GetSenderFrame ();
+
+      new_frame = src->receiver->IsFrameNew ();
+
+      /* SpoutDX does not expose keyed-mutex AcquireSync timeouts. The private
+       * receive texture is cleared to black and only ever overwritten by a
+       * successful SpoutDX copy, so a skipped copy makes the output repeat the
+       * previous valid texture rather than uninitialised pool memory. When a
+       * usable frame counter exists, a non-advancing counter also prevents the
+       * heartbeat from being updated by a skipped copy. */
+      if (new_frame && counted && sender_frame > 0) {
+        if (src->frame_count_available &&
+            sender_frame == src->last_sender_frame) {
+          new_frame = FALSE;
+        } else {
+          src->frame_count_available = TRUE;
+          src->last_sender_frame = sender_frame;
+        }
+      } else if (new_frame) {
+        /* No usable frame counter: a successful receive is the best available
+         * heartbeat. This is the default Spout configuration. */
+        src->frame_count_available = FALSE;
       }
     }
-
-    gst_d3d11_device_unlock (src->device);
-
-    if (have_output)
-      break;
-
-    /* The sender exists but has not produced a frame yet. Wait for another
-     * tick instead of returning an uninitialised buffer. */
-    gst_buffer_unref (buffer);
-    buffer = NULL;
-
-    if (++attempts >= max_attempts) {
-      GST_ELEMENT_ERROR (src, RESOURCE, READ,
-          ("No video frame received from Spout sender '%s'",
-              src->sender_name),
-          ("The sender exists but did not provide a frame within 5 seconds."));
-      return GST_FLOW_ERROR;
-    }
+  } else {
+    src->frame_count_available = FALSE;
+    src->last_sender_frame = -1;
   }
+
+  if (new_frame) {
+    GST_OBJECT_LOCK (src);
+    src->last_frame_time = (guint64) g_get_monotonic_time ();
+    GST_OBJECT_UNLOCK (src);
+  }
+
+  /* Always copy the private receive texture. On a skipped keyed-mutex copy it
+   * contains the previous valid frame (or the initial black clear). */
+  context = gst_d3d11_device_get_device_context_handle (src->device);
+  context->CopyResource (dst, src->last_texture);
+
+  gst_d3d11_device_unlock (src->device);
 
   if (!gst_buffer_get_video_meta (buffer)) {
     gst_buffer_add_video_meta (buffer, GST_VIDEO_FRAME_FLAG_NONE,

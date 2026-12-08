@@ -220,6 +220,13 @@ void spoutDirectX::CloseDirectX11()
 	// Quit if already released
 	if (!m_pd3dDevice) {
 		SpoutLogNotice("spoutDirectX::CloseDirectX11() - device already released");
+		// Release a context left behind by CreateDX11device() when a caller
+		// used it for a temporary device probe and released that device itself.
+		// With no class device this context cannot be in active use.
+		if (m_pImmediateContext) {
+			m_pImmediateContext->Release();
+			m_pImmediateContext = nullptr;
+		}
 		return;
 	}
 
@@ -287,8 +294,17 @@ bool spoutDirectX::SetDX11Device(ID3D11Device* pDevice)
 ID3D11Device* spoutDirectX::CreateDX11device()
 {
 	ID3D11Device* pd3dDevice = nullptr;
+	ID3D11DeviceContext* pImmediateContext = nullptr;
 	HRESULT hr = S_OK;
 	UINT createDeviceFlags = 0;
+
+	// Release a context left by a previous temporary CreateDX11device() call.
+	// When m_pd3dDevice is set, this context belongs to the live class device
+	// and must not be released here.
+	if (m_pImmediateContext && !m_pd3dDevice) {
+		m_pImmediateContext->Release();
+		m_pImmediateContext = nullptr;
+	}
 
 	// Adapter pointer null by default
 	// or specified by SetAdapter or SetAdapterPointer
@@ -355,7 +371,7 @@ ID3D11Device* spoutDirectX::CreateDX11device()
 									D3D11_SDK_VERSION,
 									&pd3dDevice,
 									&m_featureLevel,
-									&m_pImmediateContext );
+									&pImmediateContext );
 
 	} // endif adapter set
 	else {
@@ -381,7 +397,7 @@ ID3D11Device* spoutDirectX::CreateDX11device()
 									D3D11_SDK_VERSION, 
 									&pd3dDevice,
 									&m_featureLevel,
-									&m_pImmediateContext);
+									&pImmediateContext);
 
 			// Break as soon as something passes
 			if(SUCCEEDED(hr))
@@ -392,13 +408,29 @@ ID3D11Device* spoutDirectX::CreateDX11device()
 	
 	// Quit if nothing worked
 	if (FAILED(hr)) {
+		if (pImmediateContext)
+			pImmediateContext->Release();
 		SpoutLogFatal("spoutDirectX::CreateDX11device NULL device");
 		return NULL;
 	}
 
 	// All OK - return the device pointer to the caller
-	// m_pImmediateContext has also been created
-	SpoutLogNotice("    Device (0x%.7X) - Context (0x%.7X)", PtrToUint(pd3dDevice), PtrToUint(m_pImmediateContext));
+	SpoutLogNotice("    Device (0x%.7X) - Context (0x%.7X)", PtrToUint(pd3dDevice), PtrToUint(pImmediateContext));
+
+	// Only retain the context for a class device. When a class device is
+	// already live, this call was a temporary probe; keep the live context and
+	// release the newly created one after the caller obtains its own reference.
+	if (m_pd3dDevice) {
+		if (pImmediateContext) {
+			pImmediateContext->Release();
+			pImmediateContext = nullptr;
+		}
+	} else {
+		if (m_pImmediateContext) {
+			m_pImmediateContext->Release();
+		}
+		m_pImmediateContext = pImmediateContext;
+	}
 
 	return pd3dDevice;
 

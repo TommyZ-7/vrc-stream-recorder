@@ -203,7 +203,7 @@ git commit -m "test: add Spout2 test sender"
   - `framerate` (guint, default 60)
   - `last-frame-time` (guint64, read-only; 0 = no frame yet)
   - `adapter-luid` (gint64, read-only)
-- Produces: caps `video/x-raw(memory:D3D11Memory),format={BGRA,RGBA,BGRx},width=[720,3840],height=[720,2160],framerate=[30/1,60/1]`.
+- Produces: caps `video/x-raw(memory:D3D11Memory),format={BGRA,RGBA},width=[720,3840],height=[720,2160],framerate=[30/1,60/1]`.
 - Produces: `gstspout2.dll` installable to `lib/gstreamer-1.0`.
 
 - [ ] **Step 1: Write the failing inspect test**
@@ -299,7 +299,7 @@ git commit -m "feat: receive Spout2 D3D11 textures with CFR"
 - Test: `crates/platform-windows/src/spout.rs`
 
 **Interfaces:**
-- Produces: `SpoutSenderInfo { name, width, height, format: SpoutFormat, adapter_luid: i64 }`, `SpoutFormat { Bgra, Rgba, Bgrx, Rgb10A2, Other(String) }`.
+- Produces: `SpoutSenderInfo { name, width, height, format: SpoutFormat, adapter_luid: i64 }`, `SpoutFormat { Bgra, Rgba, Rgb10A2, Other(String) }` (BGRx was removed after the W4 final review; DXGI 88 cannot be copied into GStreamer's BGRx/DXGI 87 texture).
 - Produces: `probe_spout_sender(name: &str) -> Result<SpoutSenderInfo, StartError>`.
 - Produces: `WindowsVideoInput` implementing `VideoInput`; `probe` validates 720..=2160, SDR format, adapter; `build_src` creates `spout2src`; `last_new_frame()` reads the element's `last-frame-time` (monotonic microseconds) or a shared probe timestamp and returns `Option<Instant>`.
 
@@ -327,8 +327,8 @@ fn valid_sender_passes() {
 
 - [ ] **Step 2: Implement**
 
-- `probe_spout_sender`: read the Spout shared-memory sender list (via SpoutDX or a small C++ helper exposed through `spout2src`); return width/height/format/adapter LUID.
-- `validate_sender`: width/height 720..=2160; format must be 8-bit BGRA/RGBA/BGRx; 10-bit/float -> `VideoHdrUnsupported`.
+- `probe_spout_sender`: build a short-lived `spout2src` + `fakesink` pipeline, set it to PAUSED, read `adapter-luid` and the concrete src caps; no separate pre-start C++ helper is needed.
+- `validate_sender`: width/height 720..=2160; format must be 8-bit BGRA/RGBA; BGRx (DXGI 88) and 10-bit/float -> `VideoHdrUnsupported`.
 - `WindowsVideoInput::probe`: missing sender -> `VideoUnavailable("VRCSender1")`; adapter LUID 0 -> `VideoUnavailable("adapter")`.
 - `build_src`: `gst::ElementFactory::make("spout2src").property("sender-name", "VRCSender1").property("framerate", plan.fps.as_u32())`.
 

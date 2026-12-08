@@ -218,12 +218,13 @@ trait Clock { fn now(&self) -> Instant; }              // テスト用
   - `SpoutDX::ReceiveTexture` でキードミューテックスを取得し、Spout 内部の受信テクスチャへ GPU コピーする。さらに GStreamer のバッファプールから取得した `GstD3D11Memory` のテクスチャへ `CopyResource` する。CPU 読み戻しは行わない。
   - バッファには `GstVideoMeta`（幅・高さ・フォーマット）と PTS / duration を設定する。
 - 出力 caps:
-  - `video/x-raw(memory:D3D11Memory),format={BGRA,RGBA,BGRx},width=[720..3840],height=[720..2160],framerate=[30/1,60/1]`
+  - `video/x-raw(memory:D3D11Memory),format={BGRA,RGBA},width=[720..3840],height=[720..2160],framerate=[30/1,60/1]`
   - 送信側のネイティブフォーマットをそのまま広告し、`d3d11convert` でエンコーダ入力（NV12 など）へ変換する。
+  - BGRx は非対応。GStreamer の BGRx は DXGI 87 に対応する一方、実送信の BGRx は DXGI 88 で、`CopyResource` が成立しないため開始失敗にする。
   - RGB10A2 / 16-bit float など 10-bit 以上のフォーマットは、HDR シグナルとして SDR 非対応の開始失敗にする（VRChat の通常出力は 8-bit BGRA）。
 - CFR:
   - 要素は `framerate` プロパティ（30/60）で固定周期にフレームを出す。新しい送信フレームがない周期は、最後の受信テクスチャを新しいバッファへコピーして出力する（フレーム複製）。
-  - 出力フレーム数ではなく、**新規送信フレームの時刻**を `last-frame-time` プロパティで公開する。controller のウォッチドッグはこれを見る。
+  - 出力フレーム数ではなく、フレームの生存時刻を `last-frame-time` プロパティで公開する。Spout のフレームカウントが有効で送信側カウンタが進む場合は「新規送信フレームの時刻」、既定のフレームカウント無効時は「最後に受信処理が成功した時刻」であり、送信者が消えると更新が止まる。controller のウォッチドッグはこれを見る。
 - 解像度変更:
   - 送信側の解像度が変わると `spout2src` が caps を再ネゴシエーションする。controller は src pad の CAPS イベントで変更を検知する。
   - 検知用の pad probe は、CAPS 変更後のバッファを `GST_PAD_PROBE_DROP` で止め、controller が現行ファイルを EOS で確定するまで下流へ流さない。これにより、固定 caps の下流でネゴシエーションエラーが起きるのを防ぐ。分割後は新しい解像度でパイプラインを作り直す。

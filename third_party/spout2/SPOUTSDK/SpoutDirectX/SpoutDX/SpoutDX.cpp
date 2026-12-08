@@ -1289,19 +1289,47 @@ int spoutDX::GetSenderAdapter(const char* sendername, char* adaptername, int max
 						// Return the adapter name
 						if(adaptername)
 							spoutdx.GetAdapterName(i, adaptername, maxchars);
-						pDummyDevice->GetImmediateContext(&pContext);
-						if (pContext) pContext->Flush();
-						pDummyDevice->Release();
-						pAdapter->Release();
-						break;
+					}
+
+					// Release the probe resources even when the share handle did
+					// not open. The caller only needs the adapter index.
+					if (pSharedTexture) {
+						pSharedTexture->Release();
+						pSharedTexture = nullptr;
 					}
 					pDummyDevice->GetImmediateContext(&pContext);
-					if (pContext) pContext->Flush();
+					if (pContext) {
+						pContext->Flush();
+						pContext->Release();
+						pContext = nullptr;
+					}
 					pDummyDevice->Release();
+					pDummyDevice = nullptr;
+					// Release the immediate context cached by CreateDX11device()
+					// for this throw-away device.
+					if (!spoutdx.GetDX11Device())
+						spoutdx.CloseDirectX11();
 				}
 				pAdapter->Release();
+				pAdapter = nullptr;
+				if (senderadapter >= 0)
+					break;
 			}
 		}
+	}
+
+	// Defensive cleanup for any probe resource left by an unusual path.
+	if (pSharedTexture) {
+		pSharedTexture->Release();
+		pSharedTexture = nullptr;
+	}
+	if (pContext) {
+		pContext->Release();
+		pContext = nullptr;
+	}
+	if (pDummyDevice) {
+		pDummyDevice->Release();
+		pDummyDevice = nullptr;
 	}
 
 	// Set the SpoutDirectX class adapter pointer back to what it was

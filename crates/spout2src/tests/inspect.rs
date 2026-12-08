@@ -106,9 +106,13 @@ fn spout2src_is_registered_and_has_properties() {
         caps.contains("memory:D3D11Memory"),
         "caps are not D3D11 caps: {caps}"
     );
-    for format in ["BGRA", "RGBA", "BGRx"] {
+    for format in ["BGRA", "RGBA"] {
         assert!(caps.contains(format), "caps are missing {format}: {caps}");
     }
+    assert!(
+        !caps.contains("BGRx"),
+        "BGRx must not be advertised (DXGI 88 mismatch): {caps}"
+    );
     for dimension in ["720", "3840", "2160"] {
         assert!(
             caps.contains(dimension),
