@@ -3834,12 +3834,19 @@ name = "vrc-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "crossbeam-channel",
+ "gstreamer",
+ "log",
  "sys-locale",
  "tempfile",
  "vrc-core",
+ "vrc-diagnostics",
  "vrc-gstpipe",
+ "vrc-ipc",
  "vrc-platform",
+ "vrc-platform-linux",
  "vrc-test-support",
+ "vrc-ui",
 ]
 
 [[package]]

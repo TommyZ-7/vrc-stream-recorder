@@ -7,8 +7,12 @@
 
 pub mod commands;
 pub mod controller;
+#[cfg(target_os = "linux")]
+pub mod platform_linux;
+pub mod shell;
 pub mod snapshot;
 
 pub use commands::{Command, StartOrigin, StopOrigin};
 pub use controller::{Controller, ControllerDeps, SideEffect};
+pub use shell::{AppArgs, AppArgsError, Shell, ShellEvent, spawn_controller};
 pub use snapshot::AppSnapshot;

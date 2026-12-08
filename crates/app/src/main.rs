@@ -1,5 +1,140 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Application entry point. The full shell is added in Task 24.
+//! Application entry point.
 
-fn main() {}
+use std::process::ExitCode;
+
+use vrc_app::shell::{AppArgs, AppArgsError};
+
+fn main() -> ExitCode {
+    let args = match AppArgs::parse_from(std::env::args_os()) {
+        Ok(args) => args,
+        Err(AppArgsError::Help) => {
+            println!("{}", AppArgs::usage());
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            eprintln!("{}", AppArgs::usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    run_app(args)
+}
+
+#[cfg(target_os = "linux")]
+fn run_app(args: AppArgs) -> ExitCode {
+    use std::sync::{Arc, Mutex, RwLock};
+
+    use crossbeam_channel::unbounded;
+    use vrc_app::commands::Command;
+    use vrc_app::controller::Controller;
+    use vrc_app::platform_linux;
+    use vrc_app::shell::{Shell, ShellEvent, spawn_controller, tray_model};
+    use vrc_core::config::Config;
+    use vrc_core::state::AppSnapshot;
+    use vrc_diagnostics::{Diagnostics, init_logging};
+    use vrc_ipc::{IpcListener, IpcMessage, send_message};
+    use vrc_platform::AppPaths;
+    use vrc_platform::tray::TrayCommand;
+    use vrc_platform_linux::{LinuxNotifier, LinuxPaths, LinuxTray};
+
+    if let Err(err) = vrc_gstpipe::init() {
+        eprintln!("GStreamer initialization failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let diagnostics = Arc::new(Diagnostics::new(2000));
+    if let Err(err) = init_logging(diagnostics.clone(), args.debug) {
+        eprintln!("failed to install the diagnostics logger: {err}");
+    }
+
+    if args.check {
+        return platform_linux::check_command();
+    }
+
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+
+    let paths = LinuxPaths::from_env();
+    let (config, config_error) = Config::load_or_default(&paths.config_file());
+    if let Some(err) = config_error {
+        log::warn!("failed to load config, using defaults: {err}");
+    }
+
+    let socket_path = paths.runtime_dir().join("vrc-stream-recorder.sock");
+    let ipc = match IpcListener::bind(&socket_path) {
+        Ok(listener) => Some(listener),
+        Err(vrc_ipc::IpcError::AlreadyRunning) => {
+            let _ = send_message(&socket_path, IpcMessage::ShowSettings);
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            log::warn!("single-instance listener unavailable: {err}");
+            None
+        }
+    };
+
+    let deps = match platform_linux::build_platform(paths.clone(), config.clone(), args.test_source)
+    {
+        Ok(deps) => deps,
+        Err(err) => {
+            eprintln!("failed to initialize the recording platform: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let controller = Controller::new(deps);
+    let (commands_tx, commands_rx) = unbounded::<Command>();
+    let (events_tx, events_rx) = unbounded::<ShellEvent>();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let controller_thread = spawn_controller(controller, commands_rx, events_tx, snapshot.clone());
+
+    let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
+    // Keep the tray channel connected even when no SNI watcher is available.
+    let _tray_tx_keepalive = tray_tx.clone();
+
+    let mut shell = Shell::new(
+        config,
+        Box::new(paths.clone()),
+        ipc,
+        commands_tx,
+        snapshot.clone(),
+        tray_rx,
+        events_rx,
+    )
+    .with_controller_thread(controller_thread)
+    .with_diagnostics(diagnostics)
+    .with_launched_by_autostart(args.autostart);
+
+    let i18n = shell.i18n_handle();
+    shell = shell.with_notifier(Box::new(LinuxNotifier::new(i18n.clone())));
+
+    let initial_model = {
+        let snapshot = snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let i18n = i18n.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tray_model(&snapshot, &i18n)
+    };
+
+    match LinuxTray::new(Arc::new(Mutex::new(initial_model)), tray_tx) {
+        Ok(tray) => shell = shell.with_tray(Box::new(tray)),
+        Err(err) => log::warn!("system tray unavailable: {err}"),
+    }
+
+    let autostart = platform_linux::autostart(paths);
+    shell =
+        shell.with_autostart(move |enabled| autostart.set(enabled).map_err(|err| err.to_string()));
+
+    shell.run()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_app(_args: AppArgs) -> ExitCode {
+    eprintln!("VRC Stream Recorder is not supported on this platform yet");
+    ExitCode::FAILURE
+}

@@ -6,12 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "vrc-stream-recorder"
+path = "src/main.rs"
+
+[features]
+default = []
+test-source = ["vrc-platform-linux/test-source", "dep:gstreamer"]
+
 [dependencies]
 vrc-core = { path = "../core" }
 vrc-platform = { path = "../platform" }
 vrc-gstpipe = { path = "../gstpipe" }
+vrc-ui = { path = "../ui" }
+vrc-ipc = { path = "../ipc" }
+vrc-diagnostics = { path = "../diagnostics" }
 chrono.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
 sys-locale.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = { workspace = true, optional = true }
+vrc-platform-linux = { path = "../platform-linux" }
 
 [dev-dependencies]
 tempfile.workspace = true
