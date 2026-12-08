@@ -871,6 +871,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vrc-core",
+ "vrc-platform",
  "vrc-test-support",
 ]
 

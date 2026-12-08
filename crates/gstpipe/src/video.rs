@@ -7,7 +7,6 @@
 //! [`gst::Bin`] that exposes a ghost `src` pad. The caller links that pad to
 //! the muxer.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,6 +16,8 @@ use vrc_core::config::{ColorRange, EncoderId};
 use vrc_core::encoder::{EncoderSpec, Platform};
 use vrc_core::error::StartError;
 use vrc_core::plan::RecordingPlan;
+
+use crate::encoder::apply_encoder_properties;
 
 /// Built video branch and its most recent source-buffer timestamp.
 pub struct VideoChain {
@@ -109,7 +110,7 @@ pub fn build_video_chain(
     elements.push(raw_caps_filter);
 
     let encoder_element = make_element(encoder.factory)?;
-    apply_encoder_properties(&encoder_element, plan, encoder)?;
+    apply_encoder_properties(&encoder_element, encoder, plan)?;
     elements.push(encoder_element);
 
     elements.push(make_element("h264parse")?);
@@ -191,79 +192,6 @@ fn h264_caps() -> gst::Caps {
         .field("stream-format", "avc")
         .field("alignment", "au")
         .build()
-}
-
-/// Apply the encoder properties from `plan`.
-///
-/// Properties that the element does not expose are skipped: hardware encoders
-/// differ in which rate-control knobs they provide.
-fn apply_encoder_properties(
-    element: &gst::Element,
-    plan: &RecordingPlan,
-    encoder: &EncoderSpec,
-) -> Result<(), StartError> {
-    let factory = encoder.factory;
-
-    set_property_if_present(
-        element,
-        factory,
-        encoder.bitrate_property,
-        plan.bitrate_kbps,
-    )?;
-
-    let keyframe_interval = plan.fps.as_u32() * 2;
-    if let Some(property) = encoder.keyframe_property.or(encoder.gop_property) {
-        set_property_if_present(element, factory, property, keyframe_interval)?;
-    }
-
-    if encoder.id == EncoderId::X264 {
-        set_property_from_str_if_present(element, factory, "speed-preset", "veryfast")?;
-        set_property_if_present(element, factory, "bframes", 0u32)?;
-        set_property_if_present(element, factory, "rc-lookahead", 0i32)?;
-    }
-
-    if encoder.id == EncoderId::Va {
-        set_property_from_str_if_present(element, factory, "rate-control", "vbr")?;
-    }
-
-    Ok(())
-}
-
-/// Set `property` when the element exposes it.
-///
-/// gstreamer-rs property setters panic instead of returning errors, so the
-/// panic is caught and reported as [`StartError::EncoderInitFailed`].
-fn set_property_if_present<V: Into<gst::glib::Value>>(
-    element: &gst::Element,
-    factory: &str,
-    property: &str,
-    value: V,
-) -> Result<(), StartError> {
-    if element.find_property(property).is_none() {
-        return Ok(());
-    }
-
-    catch_unwind(AssertUnwindSafe(|| element.set_property(property, value)))
-        .map_err(|_| StartError::EncoderInitFailed(format!("failed to set `{factory}.{property}`")))
-}
-
-/// Set a string/enum `property` when the element exposes it.
-fn set_property_from_str_if_present(
-    element: &gst::Element,
-    factory: &str,
-    property: &str,
-    value: &str,
-) -> Result<(), StartError> {
-    if element.find_property(property).is_none() {
-        return Ok(());
-    }
-
-    catch_unwind(AssertUnwindSafe(|| {
-        element.set_property_from_str(property, value)
-    }))
-    .map_err(|_| {
-        StartError::EncoderInitFailed(format!("failed to set `{factory}.{property}` to `{value}`"))
-    })
 }
 
 /// Create an element or report a pipeline error.

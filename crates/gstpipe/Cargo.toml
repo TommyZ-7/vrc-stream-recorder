@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 vrc-core = { path = "../core" }
+vrc-platform = { path = "../platform" }
 gstreamer.workspace = true
 
 [dev-dependencies]
