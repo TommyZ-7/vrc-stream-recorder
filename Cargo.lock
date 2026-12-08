@@ -863,6 +863,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrc-gstpipe"
+version = "0.1.0"
+dependencies = [
+ "gstreamer",
+ "vrc-core",
+]
+
+[[package]]
 name = "vrc-ipc"
 version = "0.1.0"
 dependencies = [
