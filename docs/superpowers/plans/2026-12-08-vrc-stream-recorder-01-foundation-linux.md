@@ -1971,20 +1971,23 @@ Expected: FAIL.
 - On a successful start (after `engine.start`), set both to `Some(self.clock.now())` and clear them on any stop/failed start.
 - `tick` already returns early unless `State::Recording` and already auto-stops on `EngineEvent::Error`. Keep that order.
 - On each tick, read `now = clock.now()`. If `video.last_new_frame()` is `Some(frame)` and newer than `last_frame_at`, update it. If `now.checked_duration_since(last_frame_at).unwrap_or_default() >= Duration::from_secs(5)`, auto-stop with `StopReason::InputLost` and `Notification::InputLost`.
-- Every 2 seconds (`now - last_disk_check >= Duration::from_secs(2)`), call `disk.available(&session.plan.output_dir)`; update `last_disk_check`. If available bytes `< threshold_gb * GiB`, auto-stop with `StopReason::DiskLow` and `Notification::DiskLow { available_gb }`. If the probe itself fails, notify `Notification::Other` with the diagnostic and keep recording instead of guessing the free space.
+- Every 2 seconds (`now - last_disk_check >= Duration::from_secs(2)`), call `disk.available(&session.plan.output_dir)`; update `last_disk_check`. If available bytes `< threshold_gb * GiB`, auto-stop with `StopReason::DiskLow` and `Notification::DiskLow { available_gb }`. If the probe itself fails, notify `Notification::Other` with a localized `notify.disk_check_failed` message carrying `{detail}`, and keep recording instead of guessing the free space. Use the same localized helper for the preflight disk-probe failure.
+- Add `notify.disk_check_failed` to both locale files with a `{detail}` placeholder, and add a unit test for the Japanese resolution (Auto + `ja_JP.UTF-8`).
 - Auto-stop helper: prepend the auto-stop `Notify` to `self.stop(StopOrigin::Auto(reason))`; the normal stop path supplies `OscRecord(false)`, `SnapshotChanged`, no chatbox for `Auto`, and converts a stop failure into the normal finalize `Error`. Do not set `last_error` for a successful auto-stop.
 - Extend `FakeVideoInput` with a shared `last_frame: Arc<Mutex<Option<Instant>>>` and `set_last_frame(Instant)`. Change `FakeClock` to `Arc<Mutex<Instant>>` with inherent `now()` and `advance(Duration)`. Store a `FakeClock` handle in `TestHarness` and pass a clone into `ControllerDeps`.
+- Extend `FakeDisk` with a shared failure flag and `set_failure(bool)`/`with_failure()`; when set, `available` returns a `PlatformError::Io`. Add a test that a disk-probe failure keeps recording, emits one localized `Notification::Other`, and does not call `engine.stop`.
+- Add a second `Tick` after the input-loss auto-stop in the existing test: assert `Idle`, `stop_calls == 1`, and `last_error.is_none()`.
 - Keep the tests in `crates/app/tests/controller_start_stop.rs`; avoid duplicating the private harness into a second integration test file.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`
-Expected: PASS (14 tests).
+Expected: PASS (15 tests).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/app/src/controller.rs crates/app/tests/controller_start_stop.rs crates/test-support/src/fake.rs
+git add crates/app/src/controller.rs crates/app/tests/controller_start_stop.rs crates/test-support/src/fake.rs crates/core/locales
 git commit -m "feat: auto-stop on input loss and low disk space"
 ```
 
