@@ -16,10 +16,14 @@ vrc-core = { path = "../core" }
 vrc-platform = { path = "../platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel.workspace = true
 directories.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
+# `async-io` keeps ksni off Tokio; `blocking` provides the thread-based API.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+notify-rust = "4"
 pipewire = "0.10"
 
 [dev-dependencies]

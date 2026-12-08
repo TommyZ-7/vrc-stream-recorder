@@ -10,6 +10,8 @@
 "tray.stop" = "録画を停止"
 "tray.settings" = "設定..."
 "tray.open_folder" = "録画フォルダーを開く"
+"tray.check_update" = "アップデートを確認..."
+"tray.update_available" = "アップデートがあります"
 "tray.quit" = "終了"
 
 "notify.start_failed" = "録画を開始できませんでした"

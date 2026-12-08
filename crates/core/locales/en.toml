@@ -10,6 +10,8 @@
 "tray.stop" = "Stop Recording"
 "tray.settings" = "Settings..."
 "tray.open_folder" = "Open Recordings Folder"
+"tray.check_update" = "Check for Updates..."
+"tray.update_available" = "Update Available"
 "tray.quit" = "Quit"
 
 "notify.start_failed" = "Recording could not start"

@@ -9,12 +9,14 @@
 use std::path::{Path, PathBuf};
 
 pub mod audio;
+pub mod tray;
 pub mod video;
 
 pub use audio::{
     AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, Clock, DiskSpace, Notification,
     Notifier, OscSink, RealDiskSpace, SystemClock,
 };
+pub use tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel, TrayState, icon_argb};
 pub use video::{CommandRunner, VideoInput, VideoInputInfo, VideoNode};
 
 /// Standard application directories plus the platform's "open folder" action.
