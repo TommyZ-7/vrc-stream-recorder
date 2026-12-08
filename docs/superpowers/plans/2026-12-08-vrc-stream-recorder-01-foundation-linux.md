@@ -2418,18 +2418,23 @@ git commit -m "feat: capture VRChat app audio through a PipeWire virtual sink"
 ### Task 22: Linux tray and notifications
 
 **Files:**
+- Create: `crates/platform/src/tray.rs`
+- Modify: `crates/platform/src/lib.rs`
 - Create: `crates/platform-linux/src/tray.rs`
 - Create: `crates/platform-linux/src/notify.rs`
 - Modify: `crates/platform-linux/src/lib.rs`
-- Test: `crates/platform-linux/src/tray.rs` (model tests)
+- Modify: `crates/platform-linux/Cargo.toml`
+- Modify: `crates/core/locales/ja.toml`, `crates/core/locales/en.toml`
+- Test: `crates/platform/src/tray.rs` (model tests)
+- Test: `crates/platform-linux/src/notify.rs` (text formatting tests)
 
 **Interfaces:**
-- Produces: `TrayModel { state_label: String, recording_time: Option<String>, can_start: bool, can_stop: bool, update_label: Option<String> }`.
-- Produces: `LinuxTray::new(model: Arc<Mutex<TrayModel>>, tx: Sender<TrayCommand>) -> Result<LinuxTray, PlatformError>`; `TrayCommand { Start, Stop, OpenSettings, OpenFolder, CheckUpdate, Quit }`.
-- Produces: `LinuxNotifier` implementing `Notifier` using `notify-rust`.
-- Produces: `TrayBackend` trait in `vrc-platform`; `LinuxTray` implements it.
+- Produces in `vrc-platform::tray`: `TrayState { Idle, Recording, Error }`, `TrayLabels`, `TrayModel`, `TrayCommand { Start, Stop, OpenSettings, OpenFolder, CheckUpdate, Quit }`, and `TrayBackend::set_model(&self, model: TrayModel)`.
+- Produces: `LinuxTray::new(model: Arc<Mutex<TrayModel>>, tx: crossbeam_channel::Sender<TrayCommand>) -> Result<LinuxTray, PlatformError>`; `LinuxTray` implements `TrayBackend`.
+- Produces: `LinuxNotifier::new(i18n: Arc<RwLock<I18n>>)` implementing `Notifier` using `notify-rust`.
+- `vrc-platform-linux` re-exports the shared tray types for convenience.
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the failing model tests**
 
 ```rust
 #[test]
@@ -2437,9 +2442,22 @@ fn menu_enables_start_when_idle_and_stop_when_recording() {
     let idle = TrayModel::idle("待機中");
     assert!(idle.can_start);
     assert!(!idle.can_stop);
+    assert_eq!(idle.state, TrayState::Idle);
     let rec = TrayModel::recording("録画中", "00:01:23");
     assert!(!rec.can_start);
     assert!(rec.can_stop);
+    assert_eq!(rec.state, TrayState::Recording);
+    assert_eq!(rec.recording_time.as_deref(), Some("00:01:23"));
+}
+
+#[test]
+fn error_and_update_states_are_representable() {
+    let err = TrayModel::error("エラー");
+    assert_eq!(err.state, TrayState::Error);
+    assert!(err.can_start);
+    assert!(!err.can_stop);
+    let updated = TrayModel::idle("待機中").with_update_label("更新あり");
+    assert_eq!(updated.update_label.as_deref(), Some("更新あり"));
 }
 
 #[test]
@@ -2450,33 +2468,42 @@ fn notification_summary_is_localized_and_short() {
 }
 ```
 
+Move the pure `TrayModel` tests to `crates/platform/src/tray.rs`; add the notification text test to `crates/platform-linux/src/notify.rs`. `TrayModel` gains a `TrayLabels` field with English defaults; menu labels come from `labels` and must follow the UI language.
+
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p vrc-platform-linux tray::tests`
+Run: `cargo test -p vrc-platform tray::tests` and `cargo test -p vrc-platform-linux notify::tests`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-- `TrayModel` pure struct; `idle`, `recording`, `error` constructors.
+- `TrayModel` pure struct in `vrc-platform::tray`; `idle`, `recording`, `error` constructors set `state`/flags and use `TrayLabels::default()`; `with_labels` and `with_update_label` cover localization/update. The extra `state` and `labels` fields are required for the three icon states and a localized menu.
+- Add missing locale keys in both languages: `tray.check_update` and `tray.update_available` (keep the files tidy/sorted with the existing tray keys).
 - `LinuxTray` uses `ksni`:
-  - `impl ksni::Tray for LinuxTrayHandle` with `icon_name`, `title`, `tooltip`, `menu`, `activate`.
-  - Menu items: `StandardItem` for start/stop/settings/open folder/check update/quit; `enabled` from model; `activate` sends `TrayCommand`.
-  - Use `ksni = { version = "0.3", features = ["blocking"] }` and the `ksni::blocking` API to avoid a Tokio runtime. Spawn the service on a dedicated thread; keep the `Handle`; call `handle.update` on model changes.
-  - Icon: use `icon_pixmap` with ARGB32 data generated from embedded PNG? `ksni` supports `icon_name` (theme) or `icon_pixmap`. Use `icon_name = "vrc-stream-recorder"` and install icons in the package; for dev, use a generated pixmap. Plan: embed 32x32 ARGB icons in `assets/` and return `icon_pixmap`.
-- `LinuxNotifier`: `notify_rust::Notification::new().appname("VRC Stream Recorder").summary(i18n.t(...)).body(...).show()`. Need the i18n instance; pass `Arc<RwLock<I18n>>` or `Language`; simplest: `LinuxNotifier { i18n: Arc<RwLock<I18n>> }`.
-- `Notification` types in `vrc-platform` with `summary_key()` / `body_key()`; i18n formatting for disk low uses `tf`.
-- Test `Notification::summary_key` only; actual DBus not tested.
-- `TrayBackend` trait: `fn set_model(&self, model: TrayModel)`.
+  - `impl ksni::Tray for LinuxTrayHandle` with `icon_name`, `title`, tooltip, menu, and `activate`.
+  - Menu items: `StandardItem` for start/stop/settings/open folder/check update/quit; labels from `TrayModel.labels`, `enabled` from the model, `activate` sends `TrayCommand` over `crossbeam_channel` (non-blocking). Add separators where useful.
+  - `ksni = { version = "0.3", default-features = false, features = ["blocking"] }` plus `crossbeam-channel.workspace = true`; spawn the service with `ksni::blocking::TrayMethods::spawn()`. Do not pull Tokio.
+  - `LinuxTray` stores the shared model and `ksni::blocking::Handle<LinuxTrayHandle>`; `TrayBackend::set_model` replaces the model and calls `handle.update(|_| {})` so the tray redraws. Drop calls `handle.shutdown().wait()`.
+  - Icon: generate 16x16 and 32x32 ARGB32 pixmaps from `TrayState` (gray idle, red recording, amber error); no image-decoding dependency. Keep `icon_name = "vrc-stream-recorder"` for packaged theme icons.
+- `LinuxNotifier` in `crates/platform-linux/src/notify.rs`:
+  - `new(i18n: Arc<RwLock<I18n>>)`.
+  - Extract `notification_text(i18n, &Notification) -> (summary, body)` and test it. Use `t(summary_key())`; for `DiskLow { available_gb }` use `tf("notify.disk_low", &[("gb", ...)])` because the string contains `{gb}`. Body is the detail string for `StartFailed`/`FinalizeFailed`/`Other`, empty for `InputLost`/`DiskLow`.
+  - `notify-rust::Notification::new().appname("VRC Stream Recorder").summary(...).body(...).show()`; ignore a missing notification daemon/D-Bus error. Never panic; no log file.
+- Test `Notification::summary_key` and `notification_text` only; actual DBus/SNI is a manual check.
+- `TrayBackend` trait in `vrc-platform::tray`: `fn set_model(&self, model: TrayModel)`. `LinuxTray` implements it.
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p vrc-platform-linux tray::tests`
-Expected: PASS.
+Run: `cargo test -p vrc-platform tray::tests` and `cargo test -p vrc-platform-linux notify::tests`
+Expected: PASS. Then run `cargo test -p vrc-platform-linux` and `cargo fmt --check`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/platform-linux/src/tray.rs crates/platform-linux/src/notify.rs crates/platform-linux/src/lib.rs crates/platform/src
+git add crates/platform/src/tray.rs crates/platform/src/lib.rs \
+  crates/platform-linux/src/tray.rs crates/platform-linux/src/notify.rs \
+  crates/platform-linux/src/lib.rs crates/platform-linux/Cargo.toml \
+  crates/core/locales/ja.toml crates/core/locales/en.toml Cargo.lock
 git commit -m "feat: add ksni tray and desktop notifications"
 ```
 
