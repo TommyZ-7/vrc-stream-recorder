@@ -11,6 +11,7 @@
 //!
 //! [`stop`]: RecordingEngine::stop
 
+use std::any::Any;
 use std::path::{Path, PathBuf};
 
 use gst::prelude::*;
@@ -109,6 +110,8 @@ struct ActivePipeline {
     bus: gst::Bus,
     output_path: PathBuf,
     session: RecordingSession,
+    /// Audio producer handles kept alive until the recording is finalized.
+    _handles: Vec<Box<dyn Any + Send>>,
 }
 
 impl Drop for ActivePipeline {
@@ -153,10 +156,12 @@ impl RecordingEngine for GstEngine {
                 .unwrap_or_else(|| StartError::EncoderUnavailable("no encoder candidate".into())));
         };
 
+        let resolved = resolved_path(&req, encoder);
+        let handles = req.audio.handles;
         let session = RecordingSession {
             path: output_path.clone(),
             started_at: req.plan.started_at,
-            resolved: resolved_path(&req, encoder),
+            resolved,
             plan: req.plan,
             split_index: 0,
         };
@@ -166,6 +171,7 @@ impl RecordingEngine for GstEngine {
             bus,
             output_path,
             session: session.clone(),
+            _handles: handles,
         });
 
         Ok(session)
@@ -441,4 +447,68 @@ fn source_name(message: &gst::Message) -> String {
 
 fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
     StartError::PipelineError(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use vrc_core::config::Config;
+
+    use super::*;
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn idle_session() -> RecordingSession {
+        let plan =
+            RecordingPlan::from_config(&Config::default(), chrono::Local::now(), Path::new("/tmp"));
+        RecordingSession {
+            path: PathBuf::from("/tmp/out.mp4"),
+            started_at: plan.started_at,
+            resolved: ResolvedPath {
+                video: "videotestsrc".into(),
+                convert: "videoconvert".into(),
+                encoder: "x264enc".into(),
+                zero_copy: false,
+                cpu_fallback: true,
+            },
+            plan,
+            split_index: 0,
+        }
+    }
+
+    #[test]
+    fn active_pipeline_owns_audio_handles_until_dropped() {
+        crate::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().unwrap();
+        let session = idle_session();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handle: Box<dyn Any + Send> = Box::new(DropProbe(Arc::clone(&dropped)));
+
+        let active = ActivePipeline {
+            pipeline,
+            bus,
+            output_path: session.path.clone(),
+            session,
+            _handles: vec![handle],
+        };
+
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "audio producer handle must stay alive while recording"
+        );
+        drop(active);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "audio producer handle must drop with the active pipeline"
+        );
+    }
 }
