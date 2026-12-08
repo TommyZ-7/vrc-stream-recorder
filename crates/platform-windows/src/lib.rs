@@ -10,7 +10,9 @@
 
 pub mod spout;
 
-pub use spout::{SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender};
+pub use spout::{
+    SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender, validate_sender,
+};
 
 /// Platform bundle for Windows.
 ///

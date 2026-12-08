@@ -61,6 +61,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "spout2src inspect test failed with exit code $LASTEXITCODE"
           }
+      - name: Test Windows platform pure units
+        shell: pwsh
+        run: |
+          # Expose the freshly built spout2src plugin to the element-factory
+          # test. These units do not need a real Spout sender.
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $env:GST_PLUGIN_PATH_1_0 = $pluginDir
+          cargo test -p vrc-platform-windows --lib
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-platform-windows unit tests failed with exit code $LASTEXITCODE"
+          }
       - name: Compile spout2src receive test
         shell: pwsh
         run: |

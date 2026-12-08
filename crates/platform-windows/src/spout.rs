@@ -74,7 +74,12 @@ pub struct SpoutSenderInfo {
     pub height: u32,
     /// Pixel format of the sender texture.
     pub format: SpoutFormat,
-    /// LUID of the Direct3D 11 adapter selected by the receiver, or 0.
+    /// LUID reported by `spout2src`.
+    ///
+    /// W4 may fall back to GStreamer's default adapter when the sender's
+    /// adapter is unknown and then publish the fallback device's LUID. A
+    /// nonzero value therefore does not prove the sender and encoder share an
+    /// adapter; W6/W11 and real acceptance still need to verify that.
     pub adapter_luid: i64,
 }
 
@@ -168,6 +173,10 @@ impl VideoInput for WindowsVideoInput {
 ///
 /// The probe runs the same element that the recording pipeline uses, so the
 /// reported format, size, and adapter come from the real SpoutDX handshake.
+///
+/// The returned sender is **not validated**. Call [`validate_sender`] before
+/// starting a recording; [`WindowsVideoInput::probe`] does this for the normal
+/// start path, and the W11 `--check` diagnostic should reuse the same policy.
 pub fn probe_spout_sender(name: &str) -> Result<SpoutSenderInfo, StartError> {
     ensure_gst()?;
 
@@ -270,8 +279,17 @@ fn read_sender_info(name: &str, src: &gst::Element) -> Result<SpoutSenderInfo, S
     })
 }
 
-/// Reject senders the recording pipeline cannot handle.
-fn validate_sender(info: &SpoutSenderInfo) -> Result<(), StartError> {
+/// Validate a probed sender against the shared recording-preflight policy.
+///
+/// This is the policy used by [`WindowsVideoInput::probe`] and the one the
+/// W11 `--check` diagnostic should use. [`probe_spout_sender`] itself returns
+/// raw, unvalidated sender information.
+///
+/// The adapter check only rejects LUID 0. W4 can fall back to GStreamer's
+/// default adapter and publish that fallback LUID, so a nonzero LUID does not
+/// prove the sender and encoder share an adapter. W6/W11 and real acceptance
+/// still have to verify adapter matching; this function cannot.
+pub fn validate_sender(info: &SpoutSenderInfo) -> Result<(), StartError> {
     if info.adapter_luid == 0 {
         return Err(StartError::VideoUnavailable("adapter".to_owned()));
     }
@@ -367,8 +385,9 @@ fn is_hdr_dxgi_format(format: u32) -> bool {
         format,
         // 128-bit, 96-bit, 64-bit float/uint/sint formats.
         2..=4 | 6..=8 | 10..=13 | 15..=18
-        // 10-bit and 11-bit HDR formats.
-            | 24..=26 | 89 | 90
+        // 10-bit and 11-bit HDR formats. 23 is the typeless 10-bit format;
+        // 90 is B8G8R8A8_TYPELESS (8-bit) and must not be classified as HDR.
+            | 23..=26 | 89
         // 16-bit float/unorm/uint/snorm formats.
             | 34..=38 | 54..=58
     )
@@ -547,6 +566,28 @@ mod tests {
     }
 
     #[test]
+    fn typeless_10bit_format_error_is_hdr_unsupported() {
+        let error = probe_error("Spout sender 'VRCSender1' uses unsupported Direct3D format 23");
+
+        assert_eq!(
+            map_probe_error(VRC_SENDER_NAME, &error),
+            StartError::VideoHdrUnsupported
+        );
+    }
+
+    #[test]
+    fn typeless_8bit_format_error_is_unsupported() {
+        let error = probe_error("Spout sender 'VRCSender1' uses unsupported Direct3D format 90");
+
+        assert_eq!(
+            map_probe_error(VRC_SENDER_NAME, &error),
+            StartError::VideoUnavailable(format!(
+                "{VRC_SENDER_NAME}: unsupported sender format (DXGI 90)"
+            ))
+        );
+    }
+
+    #[test]
     fn bgrx_format_error_is_unsupported() {
         let error = probe_error("Spout sender 'VRCSender1' uses unsupported Direct3D format 88");
 
@@ -569,6 +610,77 @@ mod tests {
                 height: 360
             }
         );
+    }
+
+    #[test]
+    fn spout_format_maps_supported_and_unsupported_formats() {
+        gst::init().unwrap();
+
+        assert_eq!(
+            spout_format(gst_video::VideoFormat::Bgra),
+            SpoutFormat::Bgra
+        );
+        assert_eq!(
+            spout_format(gst_video::VideoFormat::Rgba),
+            SpoutFormat::Rgba
+        );
+        assert_eq!(
+            spout_format(gst_video::VideoFormat::Rgb10a2Le),
+            SpoutFormat::Rgb10A2
+        );
+        assert_eq!(
+            spout_format(gst_video::VideoFormat::Bgrx),
+            SpoutFormat::Other("BGRx".to_owned())
+        );
+        assert_eq!(
+            spout_format(gst_video::VideoFormat::I420),
+            SpoutFormat::Other("I420".to_owned())
+        );
+    }
+
+    #[test]
+    fn caps_require_d3d11_memory() {
+        gst::init().unwrap();
+
+        let d3d11 = gst::Caps::builder("video/x-raw")
+            .features(["memory:D3D11Memory"])
+            .field("format", "BGRA")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .build();
+        let system_memory = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRA")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .build();
+
+        assert!(caps_are_d3d11(&d3d11));
+        assert!(!caps_are_d3d11(&system_memory));
+    }
+
+    #[test]
+    fn build_src_sets_sender_name_without_framerate() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("spout2src").is_none() {
+            eprintln!("skipping: the spout2src plugin is not installed");
+            return;
+        }
+
+        let input = WindowsVideoInput::new();
+        let info = VideoInputInfo {
+            width: 1920,
+            height: 1080,
+            format: "BGRA".to_owned(),
+            node_id: None,
+            zero_copy: true,
+        };
+
+        let src = input.build_src(&info).unwrap();
+
+        assert_eq!(src.factory().unwrap().name().as_str(), "spout2src");
+        assert_eq!(src.property::<String>("sender-name"), VRC_SENDER_NAME);
+        assert_eq!(src.property::<u32>("framerate"), 60);
+        assert_eq!(input.last_new_frame(), None);
     }
 
     #[test]
