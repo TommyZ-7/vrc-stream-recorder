@@ -15,6 +15,7 @@
 "notify.start_failed" = "Recording could not start"
 "notify.input_lost" = "Video input was lost. Recording stopped."
 "notify.disk_low" = "Free space is low ({gb} GB). Recording stopped."
+"notify.disk_check_failed" = "Free space could not be checked: {detail}"
 "notify.finalize_failed" = "Recording finalization failed"
 "notify.other_error" = "An error occurred"
 "notify.already_recording" = "A recording is already starting or running"

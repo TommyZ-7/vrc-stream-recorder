@@ -15,6 +15,7 @@
 "notify.start_failed" = "録画を開始できませんでした"
 "notify.input_lost" = "映像入力が失われました。録画を停止しました。"
 "notify.disk_low" = "空き容量が不足しています（{gb} GB）。録画を停止しました。"
+"notify.disk_check_failed" = "空き容量を確認できませんでした（{detail}）"
 "notify.finalize_failed" = "録画の終了処理に失敗しました"
 "notify.other_error" = "エラーが発生しました"
 "notify.already_recording" = "録画はすでに開始中または実行中です"

@@ -352,6 +352,11 @@ fn input_loss_after_five_seconds_stops_and_writes_osc_false() {
     assert_eq!(h.engine.stop_calls(), 1);
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::InputLost));
     assert!(!effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))));
+
+    h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert!(h.controller.snapshot().last_error.is_none());
 }
 
 #[test]
@@ -387,6 +392,33 @@ fn disk_below_threshold_stops_and_notifies() {
     );
     assert!(effects.contains(&SideEffect::OscRecord(false)));
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::DiskLow));
+}
+
+#[test]
+fn disk_probe_failure_keeps_recording_and_notifies_in_japanese() {
+    let mut h = TestHarness::with_language(Language::Ja);
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.disk.set_failure(true);
+    h.clock.advance(Duration::from_secs(2));
+    let effects = h.controller.handle(Command::Tick);
+
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.stop_calls(), 0);
+    let messages: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            SideEffect::Notify(Notification::Other(message)) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].contains("空き容量を確認できませんでした"),
+        "expected localized disk-check failure, got {:?}",
+        messages[0]
+    );
 }
 
 #[test]

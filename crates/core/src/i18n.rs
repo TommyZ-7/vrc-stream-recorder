@@ -212,6 +212,7 @@ mod tests {
             "notify.start_failed",
             "notify.input_lost",
             "notify.disk_low",
+            "notify.disk_check_failed",
             "notify.finalize_failed",
             "notify.other_error",
             "notify.already_recording",

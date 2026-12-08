@@ -25,7 +25,7 @@ use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
 };
-use vrc_platform::{AppPaths, VideoInput};
+use vrc_platform::{AppPaths, PlatformError, VideoInput};
 
 use crate::commands::{Command, StopOrigin};
 
@@ -203,7 +203,7 @@ impl Controller {
         let available = self
             .disk
             .available(&output_dir)
-            .map_err(|err| StartError::Other(format!("failed to check free disk space: {err}")))?;
+            .map_err(|err| StartError::Other(self.disk_check_failed(&err)))?;
         let required_gb = self.config.system.disk_threshold_gb.saturating_add(1);
         let required = u64::from(required_gb) * GIB;
         if available < required {
@@ -405,9 +405,9 @@ impl Controller {
                     Vec::new()
                 }
             }
-            Err(err) => vec![SideEffect::Notify(Notification::Other(format!(
-                "failed to check free disk space: {err}"
-            )))],
+            Err(err) => vec![SideEffect::Notify(Notification::Other(
+                self.disk_check_failed(&err),
+            ))],
         }
     }
 
@@ -467,6 +467,16 @@ impl Controller {
         let os_locale = sys_locale::get_locale();
         localized_text(self.config.system.language, os_locale.as_deref(), key)
     }
+
+    fn localized_tf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        let os_locale = sys_locale::get_locale();
+        localized_tf_text(self.config.system.language, os_locale.as_deref(), key, args)
+    }
+
+    /// Localized diagnostic for a failed free-space probe.
+    fn disk_check_failed(&self, err: &PlatformError) -> String {
+        self.localized_tf("notify.disk_check_failed", &[("detail", &err.to_string())])
+    }
 }
 
 /// Translate `key` using the configured language, resolving `Auto` against
@@ -474,6 +484,18 @@ impl Controller {
 fn localized_text(language: Language, os_locale: Option<&str>, key: &str) -> String {
     let language = Language::resolve(language, os_locale);
     I18n::new(language).t(key).to_string()
+}
+
+/// Translate `key`, filling `{name}` placeholders with `args`, and resolve
+/// `Auto` against the OS locale.
+fn localized_tf_text(
+    language: Language,
+    os_locale: Option<&str>,
+    key: &str,
+    args: &[(&str, &str)],
+) -> String {
+    let language = Language::resolve(language, os_locale);
+    I18n::new(language).tf(key, args)
 }
 
 /// Reason recorded in the state while stopping.
@@ -509,6 +531,19 @@ mod tests {
         assert_eq!(
             localized_text(Language::Auto, Some("ja_JP.UTF-8"), "chatbox.start"),
             "録画を開始しました"
+        );
+    }
+
+    #[test]
+    fn auto_language_localizes_disk_check_failure() {
+        assert!(
+            localized_tf_text(
+                Language::Auto,
+                Some("ja_JP.UTF-8"),
+                "notify.disk_check_failed",
+                &[("detail", "x")],
+            )
+            .contains("空き容量を確認できませんでした")
         );
     }
 }

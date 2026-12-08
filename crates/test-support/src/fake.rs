@@ -253,6 +253,7 @@ impl Clock for FakeClock {
 #[derive(Debug, Clone)]
 pub struct FakeDisk {
     available_bytes: Arc<AtomicU64>,
+    failing: Arc<AtomicBool>,
 }
 
 impl FakeDisk {
@@ -260,7 +261,15 @@ impl FakeDisk {
     pub fn with_gb(gb: f64) -> Self {
         Self {
             available_bytes: Arc::new(AtomicU64::new(gb_to_bytes(gb))),
+            failing: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Create a disk whose free-space probes always fail.
+    pub fn with_failure() -> Self {
+        let disk = Self::with_gb(10.0);
+        disk.set_failure(true);
+        disk
     }
 
     /// Change the reported free space to `gb` GiB.
@@ -268,10 +277,21 @@ impl FakeDisk {
         self.available_bytes
             .store(gb_to_bytes(gb), Ordering::SeqCst);
     }
+
+    /// Make [`DiskSpace::available`] fail (or succeed again).
+    pub fn set_failure(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
 }
 
 impl DiskSpace for FakeDisk {
     fn available(&self, _path: &Path) -> Result<u64, PlatformError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(PlatformError::Io(std::io::Error::other(
+                "fake disk probe failure",
+            )));
+        }
+
         Ok(self.available_bytes.load(Ordering::SeqCst))
     }
 }
