@@ -866,8 +866,11 @@ dependencies = [
 name = "vrc-gstpipe"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gstreamer",
+ "tempfile",
  "vrc-core",
+ "vrc-test-support",
 ]
 
 [[package]]
@@ -900,6 +903,14 @@ dependencies = [
  "tempfile",
  "vrc-core",
  "vrc-platform",
+]
+
+[[package]]
+name = "vrc-test-support"
+version = "0.1.0"
+dependencies = [
+ "gstreamer",
+ "serde_json",
 ]
 
 [[package]]

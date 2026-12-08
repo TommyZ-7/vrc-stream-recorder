@@ -7,5 +7,6 @@
 //! before a recording starts.
 
 pub mod check;
+pub mod video;
 
 pub use check::{CheckReport, aac_factory, check, init, optional_elements, required_elements};
