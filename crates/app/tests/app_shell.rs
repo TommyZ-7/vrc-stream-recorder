@@ -7,7 +7,8 @@
 //! so the default test run never needs a display server or a session bus.
 
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeDelta};
@@ -15,16 +16,18 @@ use vrc_app::commands::{Command, StartOrigin, StopOrigin};
 use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
 use vrc_app::shell::{
     AppArgs, AppArgsError, Shell, ShellEvent, format_elapsed, map_tray_command,
-    should_forward_show, spawn_controller, tray_model,
+    should_forward_show, spawn_controller, spawn_controller_with_remote, tray_model,
 };
-use vrc_core::config::{Config, Language};
+use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::i18n::I18n;
 use vrc_core::plan::RecordingPlan;
 use vrc_core::state::{
-    AppSnapshot, ErrorKind, ErrorState, RecordingSession, ResolvedPath, State, StopReason,
+    AppSnapshot, ErrorKind, ErrorState, RecordingSession, ResolvedPath, StartStep, State,
+    StopReason,
 };
 use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_platform::audio::Notification;
 use vrc_platform::tray::{TrayCommand, TrayState};
 use vrc_platform_linux::LinuxPaths;
 use vrc_test_support::fake::{
@@ -255,6 +258,199 @@ fn controller_thread_publishes_effects_then_snapshot_and_stops_after_quit() {
     );
 }
 
+#[test]
+fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
+    vrc_gstpipe::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let video = FakeVideoInput::new();
+    video.set_missing(true);
+    let controller = startable_controller(Box::new(TinyEngine), Box::new(video), dir.path());
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let handle =
+        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+
+    command_tx
+        .send(Command::Start {
+            origin: StartOrigin::Tray,
+        })
+        .unwrap();
+
+    let remote = remote_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        remote
+            .iter()
+            .any(|effect| matches!(effect, SideEffect::Notify(Notification::StartFailed(_))))
+    );
+    assert!(remote.contains(&SideEffect::OscRecord(false)));
+
+    let mut saw_local_effects = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match event_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ShellEvent::Effects(effects)) => {
+                assert!(
+                    !effects.iter().any(|effect| matches!(
+                        effect,
+                        SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_)
+                    )),
+                    "remote effects must not reach the shell channel: {effects:?}"
+                );
+                saw_local_effects = true;
+            }
+            Ok(ShellEvent::Snapshot(snapshot)) => {
+                if matches!(snapshot.state, State::Error(_)) {
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(
+        saw_local_effects,
+        "the shell must still receive local effects"
+    );
+
+    let _ = command_tx.send(Command::Quit);
+    handle.join().unwrap();
+}
+
+#[test]
+fn blocking_start_publishes_starting_before_completion() {
+    vrc_gstpipe::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (release_tx, release_rx) = mpsc::channel();
+    let engine = BlockingEngine {
+        release: Arc::new(Mutex::new(release_rx)),
+    };
+    let controller = startable_controller(
+        Box::new(engine),
+        Box::new(FakeVideoInput::new()),
+        dir.path(),
+    );
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (remote_tx, _remote_rx) = crossbeam_channel::unbounded();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let handle =
+        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+
+    command_tx
+        .send(Command::Start {
+            origin: StartOrigin::Tray,
+        })
+        .unwrap();
+
+    match event_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(ShellEvent::Snapshot(snapshot)) => assert_eq!(
+            snapshot.state,
+            State::Starting(StartStep::CheckVideo),
+            "the worker must publish Starting before a blocking start"
+        ),
+        other => panic!("expected a provisional Starting snapshot, got {other:?}"),
+    }
+
+    release_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the blocking start never reached Recording"
+        );
+        match event_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ShellEvent::Snapshot(snapshot)) => {
+                if matches!(snapshot.state, State::Recording(_)) {
+                    break;
+                }
+            }
+            Ok(ShellEvent::Effects(_)) | Err(_) => {}
+        }
+    }
+
+    let _ = command_tx.send(Command::Quit);
+    handle.join().unwrap();
+}
+
+#[test]
+fn controller_panic_notifies_osc_and_quits_without_hanging() {
+    vrc_gstpipe::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let controller = startable_controller(
+        Box::new(PanicEngine),
+        Box::new(FakeVideoInput::new()),
+        dir.path(),
+    );
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let handle =
+        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+
+    command_tx
+        .send(Command::Start {
+            origin: StartOrigin::Tray,
+        })
+        .unwrap();
+
+    let remote = remote_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(remote.contains(&SideEffect::Notify(Notification::Other(
+        "controller worker panicked".to_owned()
+    ))));
+    assert!(remote.contains(&SideEffect::OscRecord(false)));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_quit = false;
+    while Instant::now() < deadline {
+        match event_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ShellEvent::Effects(effects)) if effects.contains(&SideEffect::Quit) => {
+                saw_quit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_quit, "a controller panic must quit the shell");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "the controller worker hung after a panic"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().unwrap();
+}
+
+fn startable_controller(
+    engine: Box<dyn RecordingEngine>,
+    video: Box<dyn vrc_platform::VideoInput>,
+    root: &Path,
+) -> Controller {
+    let mut config = Config::default();
+    config.output.dir = root.join("out").display().to_string();
+    config.output.encoder = EncoderId::X264;
+    config.system.disk_threshold_gb = 1;
+    config.osc.chatbox = false;
+
+    Controller::new(ControllerDeps {
+        config,
+        paths: Box::new(FakePaths::new(root.to_path_buf())),
+        video,
+        vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
+        mic_audio: Box::new(FakeAudioInput::new("mic")),
+        engine,
+        notifier: Box::new(FakeNotifier::default()),
+        osc: Box::new(FakeOsc::default()),
+        clock: Box::new(FakeClock::new(Instant::now())),
+        disk: Box::new(FakeDisk::with_gb(10.0)),
+    })
+}
+
 fn test_controller() -> Controller {
     Controller::new(ControllerDeps {
         config: Config::default(),
@@ -318,5 +514,82 @@ impl RecordingEngine for TinyEngine {
 
     fn is_recording(&self) -> bool {
         false
+    }
+}
+
+/// Engine whose start blocks until the test releases it.
+struct BlockingEngine {
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl RecordingEngine for BlockingEngine {
+    fn start(&mut self, req: StartRequest) -> Result<RecordingSession, StartError> {
+        self.release
+            .lock()
+            .unwrap()
+            .recv()
+            .map_err(|_| StartError::Other("release channel closed".into()))?;
+        Ok(fake_session(&req))
+    }
+
+    fn stop(&mut self, _reason: StopReason) -> Result<FinalizeResult, FinalizeError> {
+        Ok(FinalizeResult {
+            path: Path::new("/tmp/fake-stop.mp4").to_path_buf(),
+            bytes: 1,
+        })
+    }
+
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+        panic!("the blocking engine test must not split")
+    }
+
+    fn poll_events(&mut self) -> Vec<EngineEvent> {
+        Vec::new()
+    }
+
+    fn is_recording(&self) -> bool {
+        true
+    }
+}
+
+/// Engine that panics on start to exercise worker recovery.
+struct PanicEngine;
+
+impl RecordingEngine for PanicEngine {
+    fn start(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+        panic!("fake engine panic")
+    }
+
+    fn stop(&mut self, _reason: StopReason) -> Result<FinalizeResult, FinalizeError> {
+        panic!("fake engine panic while stopping")
+    }
+
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+        panic!("fake engine panic while splitting")
+    }
+
+    fn poll_events(&mut self) -> Vec<EngineEvent> {
+        Vec::new()
+    }
+
+    fn is_recording(&self) -> bool {
+        false
+    }
+}
+
+fn fake_session(req: &StartRequest) -> RecordingSession {
+    let path = req.plan.output_dir.join("fake.mp4");
+    RecordingSession {
+        path,
+        started_at: Local::now(),
+        plan: req.plan.clone(),
+        resolved: ResolvedPath {
+            video: "fake".into(),
+            convert: "fake".into(),
+            encoder: "x264enc".into(),
+            zero_copy: false,
+            cpu_fallback: false,
+        },
+        split_index: 0,
     }
 }

@@ -2,7 +2,7 @@
 
 //! Resolution-change split tests against the real GStreamer engine.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
@@ -169,6 +169,93 @@ impl RealHarness {
     }
 }
 
+fn assert_playable(path: &Path) -> serde_json::Value {
+    let json = ffprobe_json(path);
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|duration| duration.parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("ffprobe reported no duration for {}", path.display()));
+    assert!(
+        duration > 0.0,
+        "the finalized split file has zero duration: {}",
+        path.display()
+    );
+
+    let streams = json["streams"]
+        .as_array()
+        .unwrap_or_else(|| panic!("ffprobe output has no streams: {json}"));
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")
+        .unwrap_or_else(|| panic!("no video stream in {}: {json}", path.display()));
+    assert_eq!(video["codec_name"], "h264", "{}", path.display());
+    assert!(
+        video["width"].as_u64().unwrap_or_default() > 0
+            && video["height"].as_u64().unwrap_or_default() > 0,
+        "invalid video dimensions in {}: {json}",
+        path.display()
+    );
+
+    let audio = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "audio")
+        .unwrap_or_else(|| panic!("no audio stream in {}: {json}", path.display()));
+    assert_eq!(audio["codec_name"], "aac", "{}", path.display());
+
+    assert!(
+        ffprobe_packet_count(path, "v:0") > 0,
+        "no video packets in {}",
+        path.display()
+    );
+    assert!(
+        ffprobe_packet_count(path, "a:0") > 0,
+        "no audio packets in {}",
+        path.display()
+    );
+
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "null", "-"])
+        .status()
+        .unwrap_or_else(|err| panic!("failed to run ffmpeg on {}: {err}", path.display()));
+    assert!(
+        status.success(),
+        "the finalized split file is not decodable: {}",
+        path.display()
+    );
+
+    json
+}
+
+fn ffprobe_packet_count(path: &Path, selector: &str) -> u64 {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            selector,
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap_or_else(|err| panic!("failed to run ffprobe on {}: {err}", path.display()));
+    assert!(
+        output.status.success(),
+        "ffprobe packet count failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+}
+
 #[test]
 fn resolution_change_splits_files_and_keeps_recording_state() {
     let mut h = RealHarness::new();
@@ -196,10 +283,10 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     });
     let files = h.output_files();
     assert_eq!(files.len(), 2);
-    assert!(ffprobe_json(&files[0])["streams"][0]["codec_name"] == "h264");
-    assert!(ffprobe_json(&files[1])["streams"][0]["codec_name"] == "h264");
-    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
-    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1280);
+    let first = assert_playable(&files[0]);
+    let second = assert_playable(&files[1]);
+    assert_eq!(first["streams"][0]["width"], 1920);
+    assert_eq!(second["streams"][0]["width"], 1280);
 }
 
 #[test]
@@ -232,8 +319,10 @@ fn blocked_change_before_first_tick_is_reported() {
     });
     let files = h.output_files();
     assert_eq!(files.len(), 2);
-    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
-    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1920);
+    let first = assert_playable(&files[0]);
+    let second = assert_playable(&files[1]);
+    assert_eq!(first["streams"][0]["width"], 1920);
+    assert_eq!(second["streams"][0]["width"], 1920);
 }
 
 #[test]
@@ -266,8 +355,10 @@ fn clustered_changes_use_the_latest_resolution() {
     });
     let files = h.output_files();
     assert_eq!(files.len(), 2);
-    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
-    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 960);
+    let first = assert_playable(&files[0]);
+    let second = assert_playable(&files[1]);
+    assert_eq!(first["streams"][0]["width"], 1920);
+    assert_eq!(second["streams"][0]["width"], 960);
 }
 
 #[test]
@@ -302,6 +393,6 @@ fn two_resolution_changes_produce_three_playable_files() {
     let files = h.output_files();
     assert_eq!(files.len(), 3);
     for path in &files {
-        assert_eq!(ffprobe_json(path)["streams"][0]["codec_name"], "h264");
+        assert_playable(path);
     }
 }

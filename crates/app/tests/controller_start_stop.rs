@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
@@ -9,12 +9,26 @@ use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
 use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::state::{ErrorKind, RecordingSession, ResolvedPath, State, StopReason};
+use vrc_diagnostics::{Diagnostics, init_logging};
 use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::Notification;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
 };
+
+/// Shared diagnostics buffer installed once per test binary.
+static DIAGNOSTICS: OnceLock<Arc<Diagnostics>> = OnceLock::new();
+
+fn test_diagnostics() -> Arc<Diagnostics> {
+    DIAGNOSTICS
+        .get_or_init(|| {
+            let diagnostics = Arc::new(Diagnostics::new(10_000));
+            let _ = init_logging(diagnostics.clone(), false);
+            diagnostics
+        })
+        .clone()
+}
 
 #[derive(Debug, Default)]
 struct FakeEngineState {
@@ -348,13 +362,52 @@ fn japanese_config_writes_japanese_chatbox_text() {
 }
 
 #[test]
+fn start_stop_and_engine_warning_produce_diagnostics() {
+    let diagnostics = test_diagnostics();
+    let mut h = TestHarness::new();
+
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("start did not reach Recording");
+    };
+    let output = session.path.display().to_string();
+    assert!(
+        diagnostics.snapshot().contains(&output),
+        "the start diagnostic must name the output file"
+    );
+
+    h.engine
+        .queue_event(EngineEvent::Warning("test warning from fake engine".into()));
+    h.controller.handle(Command::Tick);
+    assert!(
+        diagnostics
+            .snapshot()
+            .contains("test warning from fake engine"),
+        "engine warnings must be logged instead of discarded"
+    );
+
+    h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    assert!(
+        diagnostics.snapshot().contains("recording stopped"),
+        "the stop diagnostic must be recorded"
+    );
+}
+
+#[test]
 fn save_config_persists_to_the_config_file() {
     let mut h = TestHarness::new();
     let mut config = Config::default();
     config.system.language = Language::Ja;
 
     let effects = h.controller.handle(Command::SaveConfig(config.clone()));
-    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert_eq!(
+        effects,
+        vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged]
+    );
     assert_eq!(h.controller.snapshot().language, Language::Ja);
 
     let loaded = Config::load(&h.config_file).unwrap();
@@ -473,11 +526,18 @@ fn invalid_config_is_rejected_and_the_old_config_remains() {
     invalid.osc.listen_port = invalid.osc.vrchat_input_port;
     let effects = h.controller.handle(Command::SaveConfig(invalid));
     assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
+    assert!(
+        !effects.contains(&SideEffect::ConfigSaved),
+        "a rejected save must not acknowledge the file write"
+    );
     assert_eq!(h.controller.snapshot().language, Language::Auto);
 
     let mut valid = Config::default();
     valid.system.language = Language::Ja;
     let effects = h.controller.handle(Command::SaveConfig(valid));
-    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert_eq!(
+        effects,
+        vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged]
+    );
     assert_eq!(h.controller.snapshot().language, Language::Ja);
 }

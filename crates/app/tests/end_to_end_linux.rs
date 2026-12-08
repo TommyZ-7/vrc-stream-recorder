@@ -187,7 +187,23 @@ fn test_source_records_six_seconds_and_reports_state() {
         .and_then(|duration| duration.parse::<f64>().ok())
         .unwrap_or_else(|| panic!("ffprobe did not report a duration: {json}"));
     assert!(
-        duration >= 5.0,
+        duration >= 5.5,
         "the finalized recording is too short: {duration}s"
+    );
+    assert!(
+        duration <= 8.0,
+        "the finalized recording is unexpectedly long: {duration}s"
+    );
+
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&files[0])
+        .args(["-f", "null", "-"])
+        .status()
+        .expect("failed to run ffmpeg to decode the finalized file");
+    assert!(
+        status.success(),
+        "the finalized file is not decodable: {}",
+        files[0].display()
     );
 }
