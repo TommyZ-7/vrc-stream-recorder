@@ -29,3 +29,39 @@ jobs:
       # Plan 1's app_shell test imports the Linux-only LinuxPaths. Windows
       # tests arrive with task W11, so W1 compiles the workspace only.
       - run: cargo check --workspace
+      - name: Build Spout2 test sender
+        shell: pwsh
+        run: |
+          cmake -S tools/spout2-test-sender -B build-spout2-sender -G "Visual Studio 17 2022" -A x64
+          cmake --build build-spout2-sender --config Release
+      # WARP may not support the shared textures Spout requires, so the runtime
+      # checks are compile/runtime evidence only. Real Spout shared-texture
+      # acceptance is manual on the user's AMD Windows 11 machine.
+      - name: Check Spout2 test sender
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'build-spout2-sender\Release\spout2-test-sender.exe'
+          if (-not (Test-Path $exe)) {
+            throw "spout2-test-sender.exe not found at $exe"
+          }
+          & $exe --check
+          if ($LASTEXITCODE -ne 0) {
+            throw "spout2-test-sender --check failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Spout2 --check passed on this runner."
+      - name: Run Spout2 test sender for 2 seconds
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'build-spout2-sender\Release\spout2-test-sender.exe'
+          if (-not (Test-Path $exe)) {
+            throw "spout2-test-sender.exe not found at $exe"
+          }
+          & $exe --sender VRCSender1 --seconds 2
+          if ($LASTEXITCODE -ne 0) {
+            throw "spout2-test-sender run failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Spout2 sender ran for 2 seconds on this runner."
+          Write-Host "Real shared-texture acceptance remains manual on the AMD Windows 11 machine."
