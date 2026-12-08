@@ -2517,16 +2517,17 @@ git commit -m "feat: add ksni tray and desktop notifications"
 - Create: `crates/ui/src/app.rs`
 - Create: `crates/ui/src/model.rs`
 - Create: `crates/ui/src/theme.rs`
-- Create: `crates/ui/assets/fonts/NotoSansJP-Regular.otf`
+- Create: `crates/ui/assets/fonts/NotoSansJP-VF.ttf`
+- Create: `crates/ui/assets/fonts/OFL.txt`
 - Test: `crates/ui/src/model.rs`
 
 **Interfaces:**
 - Produces: `SettingsModel { draft: Config, errors: Vec<ConfigFieldError>, recording: bool, state_label: String, resolved_path: Option<ResolvedPath>, diagnostics: String, update: Option<String> }`.
 - Produces: `SettingsModel::is_pipeline_field_enabled(&self, field: Field) -> bool`; `Field` enum: `OutputDir`, `FilenameTemplate`, `Fps`, `ResolutionCap`, `ColorRange`, `Bitrate`, `Encoder`, `AudioEnabled`, `AudioSources`, `Volumes`, `TrackLayout`, `OscEnabled`, `OscPorts`, `OscParams`, `Chatbox`, `DiskThreshold`, `Autostart`, `AutoUpdate`, `Language`.
-- Produces: `SettingsApp::new(cc: &eframe::CreationContext, deps: UiDeps) -> SettingsApp`; `impl eframe::App`.
+- Produces: `SettingsApp::new(cc: &eframe::CreationContext, deps: UiDeps) -> SettingsApp` (default-config compatibility); `SettingsApp::new_with_config(cc, deps, config)` is the shell entry point; `impl eframe::App`.
 - Produces: `UiAction { Start, Stop, SaveConfig(Config), CheckUpdate, ApplyUpdate, OpenFolder, Close }`.
-- Produces: `UiDeps { snapshot: Arc<RwLock<AppSnapshot>>, actions: crossbeam_channel::Sender<UiAction>, i18n: Arc<RwLock<I18n>>, focus_requested: Arc<AtomicBool>, context: Arc<Mutex<Option<egui::Context>>> }`.
-- Produces: `run_settings(deps: UiDeps) -> Result<(), eframe::Error>`.
+- Produces: `UiDeps { snapshot: Arc<RwLock<AppSnapshot>>, actions: crossbeam_channel::Sender<UiAction>, i18n: Arc<RwLock<I18n>>, focus_requested: Arc<AtomicBool>, context: Arc<Mutex<Option<egui::Context>>>, diagnostics: Arc<vrc_diagnostics::Diagnostics> }`.
+- Produces: `run_settings(deps: UiDeps) -> Result<(), eframe::Error>` (default-config compatibility) and `run_settings_with_config(deps, config)` (shell entry point).
 
 > **Controller corrections (2026-12-09):** use `eframe = "0.32"` (0.32.3 is the latest version compatible with the Rust 1.85 workspace MSRV; 0.38 needs a newer compiler). The plan's Noto download URL is dead; use the Google Fonts variable TTF URL in the updated download block below. Native eframe needs X11/Wayland/OpenGL development packages in CI (`libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxkbcommon-x11-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`). `UiDeps` carries a focus flag and the egui context so Task 24 can focus an already-open window. See `task-23-notes.md` for the exact egui 0.32 font API.
 
@@ -2570,13 +2571,14 @@ Expected: FAIL.
 
 - `SettingsModel` holds draft config, last saved config, errors, recording flag, snapshot fields.
 - UI labels are localized through `I18n`: add a `settings.*` block to both locale files for tabs, buttons, field labels, auto/manual choices, diagnostics, and language choices. Do not hardcode Japanese; use `i18n.t`/`tf` for every visible label.
-- `crates/ui` dependencies: `eframe = "0.32"`, `vrc-core` (for `Config`, `AppSnapshot`, `ResolvedPath`, and `I18n`), `crossbeam-channel`, `sys-locale`, and `chrono` if needed. Do **not** depend on `vrc-app`; Task 24 adds `vrc-app -> vrc-ui`, so the reverse would be a cycle. Import `AppSnapshot` from `vrc_core::state`. Use `eframe::egui`; do not add a separate `egui` dependency. Resolve `Auto` language with `Language::resolve(..., sys_locale::get_locale().as_deref())`.
-- `SettingsApp::new` installs the included Noto Sans JP font in both proportional and monospace families, as shown in `task-23-notes.md`.
+- `crates/ui` dependencies: `eframe = "0.32"`, `vrc-core` (for `Config`, `AppSnapshot`, `ResolvedPath`, and `I18n`), `vrc-diagnostics`, `log`, `crossbeam-channel`, `sys-locale`, and `chrono` if needed. Do **not** depend on `vrc-app`; Task 24 adds `vrc-app -> vrc-ui`, so the reverse would be a cycle. Import `AppSnapshot` from `vrc_core::state`. Use `eframe::egui`; do not add a separate `egui` dependency. Resolve `Auto` language with `Language::resolve(..., sys_locale::get_locale().as_deref())`.
+- `SettingsApp::new` installs the included Noto Sans JP font in both proportional and monospace families, as shown in `task-23-notes.md`. The shell must call `new_with_config` / `run_settings_with_config` with the loaded `Config`; the bare variants are default-config-only compatibility shims.
+- `UiDeps.diagnostics` is the same `Arc<vrc_diagnostics::Diagnostics>` installed by `init_logging`; the diagnostics tab renders the ring-buffer text and copies the same string.
 - `SettingsApp` stores the egui context in `UiDeps.context` and checks `UiDeps.focus_requested`, calling `ViewportCommand::Focus` when set.
 - `validate` calls `draft.validate()` and stores errors.
 - `can_save` = no errors && draft != last_saved.
 - `save` sends `UiAction::SaveConfig(draft.clone())` and updates last_saved.
-- `is_pipeline_field_enabled`: false for `Fps`, `ResolutionCap`, `ColorRange`, `Bitrate`, `Encoder`, `AudioSources`, `Volumes`, `TrackLayout` while recording; true for `Osc`, `DiskThreshold`, `Autostart`, `AutoUpdate`, `Language`, `Chatbox`.
+- `is_pipeline_field_enabled`: false for `Fps`, `ResolutionCap`, `ColorRange`, `Bitrate`, `Encoder`, `AudioSources`, `Volumes`, `TrackLayout` while recording; true for `OutputDir`, `FilenameTemplate`, `AudioEnabled`, `Osc`, `DiskThreshold`, `Autostart`, `AutoUpdate`, `Language`, `Chatbox`.
 - UI:
   - `eframe::App::update` builds a central panel with a header (state badge, elapsed, start/stop), tabs (出力 / 音声 / OSC / システム / 診断), and a footer (保存 / 閉じる).
   - 出力タブ: 保存先、ファイル名テンプレート、fps、解像度上限、色レンジ、ビットレート自動/手動+Mbps、エンコーダ自動/手動。
@@ -2627,10 +2629,13 @@ git commit -m "feat: add egui settings window with Japanese/English UI"
 - Test: `crates/app/tests/app_shell.rs`
 
 **Interfaces:**
-- Produces: `Shell::new(config, paths, ipc, controller_tx, snapshot, tray_rx) -> Shell`; `Shell::run() -> ExitCode`.
+- Produces: `Shell::new(config, paths, ipc, controller_tx, snapshot, tray_rx, effects_rx) -> Shell`; `Shell::run() -> ExitCode`.
 - Produces: `AppArgs { autostart: bool, check: bool, test_source: bool, debug: bool }` parsed by `clap` or manual `std::env::args`.
-- Produces: `spawn_controller(controller: Controller, rx: Receiver<Command>, snapshot: Arc<RwLock<AppSnapshot>>) -> JoinHandle<()>`.
-- Produces: `platform_linux::build_platform(paths, config) -> ControllerDeps` (uses `LinuxVideoInput`, `LinuxMicInput`, `LinuxVrchatInput`, `LinuxNotifier`, `SystemClock`, `LinuxDiskSpace`).
+- Produces: `spawn_controller(controller: Controller, commands: Receiver<Command>, effects: Sender<ShellEvent>, snapshot: Arc<RwLock<AppSnapshot>>) -> JoinHandle<()>`.
+- Produces: `ShellEvent { Effects(Vec<SideEffect>), Snapshot(AppSnapshot) }`.
+- Produces: `platform_linux::build_platform(paths, config) -> ControllerDeps` (uses `PipeWireVideoInput<SystemCommandRunner>`, `LinuxMicInput`, `LinuxVrchatInput`, `GstEngine`, `SystemClock`, `RealDiskSpace`).
+
+> **Controller corrections (2026-12-09):** the controller runs on a worker thread and must send both its `SideEffect`s and updated `AppSnapshot` through the `ShellEvent` channel; the plan's bare `spawn_controller` could not deliver effects. Use `vrc_ui::run_settings_with_config(deps, config)` (never the default-config `run_settings`) and give `UiDeps` the shared `Arc<vrc_diagnostics::Diagnostics>`. `vrc-ui` carries the egui context/focus hook; `LinuxTray::new` failure is non-fatal. See `task-24-notes.md` for the UI-action bridge and queueing behavior while the window blocks the main thread.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2668,25 +2673,27 @@ Expected: FAIL.
   1. Parse args.
   2. Gate platform modules: `#[cfg(target_os = "linux")] mod platform_linux;` and `#[cfg(windows)] mod platform_windows;`. Plan 1 only builds `platform_linux`; Plan 2 adds the Windows module.
   4. `gstpipe::init()`.
-  5. `Diagnostics::new(2000)`, `init_logging`.
+  5. `Diagnostics::new(2000)`, `init_logging(diag.clone(), debug)`.
   6. `paths = LinuxPaths::from_env()`.
   7. `Config::load_or_default(paths.config_file())`; log errors.
   8. `i18n = I18n::new(Language::resolve(config.system.language, sys_locale::get_locale().as_deref()))`.
-  9. Single instance: `IpcListener::bind(paths.runtime_dir().join("vrc-stream-recorder.sock"))`; if `AlreadyRunning`, `send_message(ShowSettings)` and exit; else spawn a listener thread that sends `Command::ShowSettings` to controller and wakes the shell.
-  10. If `--check`: run `gstpipe::check`, print report, exit.
-  11. Build platform deps and controller; spawn controller thread.
+  9. Single instance: `IpcListener::bind(paths.runtime_dir().join("vrc-stream-recorder.sock"))`; if `AlreadyRunning`, `send_message(ShowSettings)` and exit; else spawn a listener thread that sets the focus flag and sends `Command::ShowSettings` to the controller.
+  10. If `--check`: run `gstpipe::check(Platform::Linux)`, print report, exit.
+  11. Build platform deps, notifier, tray, and controller; spawn the controller thread with both command and `ShellEvent` channels.
   12. Build shell; if first run and not autostart, open settings; otherwise wait for commands.
 - `Shell::run` main thread:
-  - Loop on `crossbeam_channel::select!` for `Command::ShowSettings`, `Command::Quit`, and an `open_settings` channel from tray/IPC.
-  - Apply every `SideEffect`: `Notify` -> notifier, `OscRecord` -> OSC service, `Chatbox` -> OSC chatbox, `ShowSettings` -> open/focus, `OpenFolder` -> `paths.open_folder`, `Quit` -> exit loop.
-  - On ShowSettings: if not already open, call `vrc_ui::run_settings(deps)`; when it returns, continue. If already open, send a focus request to the egui context via an `Arc<Mutex<Option<egui::Context>>>` stored in `UiDeps`; the UI checks a `focus_requested` flag and calls `ViewportCommand::Focus`.
-  - Map `UiAction` to `Command`: `Start` -> `Command::Start { origin: StartOrigin::Ui }`, `Stop` -> `Command::Stop { origin: StopOrigin::Ui }`, `SaveConfig` -> `Command::SaveConfig`, `CheckUpdate` -> `Command::CheckUpdate` (Plan 3 stub returns no update), `ApplyUpdate` -> `Command::ApplyUpdate` (no-op in Plan 1), `OpenFolder` -> `Command::OpenOutputFolder`, `Close` -> close the UI loop.
-  - On Quit: send `Command::Quit` to controller, wait for controller thread up to 30s, exit.
-  - Periodic `Command::Tick` every 250ms to the controller: use a separate timer thread or `std::thread::sleep` with `recv_timeout` in the loop. Simpler: spawn a tick thread that sends `Command::Tick` every 250ms; controller handles.
-  - Tray thread sends `TrayCommand`; map to controller commands and ShowSettings.
-- `--autostart` passes `autostart=true` to `Shell`; never open settings.
-- `--test-source` makes `build_platform` use `TestVideoInput` / `TestAudioInput`; gate behind feature.
-- `--debug` sets diagnostics debug and `GST_DEBUG=2`? Preserve user's `GST_DEBUG`; log.
+  - Loop on `crossbeam_channel::select!` for `ShellEvent` and `TrayCommand`.
+  - `ShellEvent::Effects` applies `Notify` -> shell notifier, `OscRecord`/`Chatbox` -> no-op until Task 25, `ShowSettings` -> `run_settings_with_config`, `OpenFolder` -> `paths.open_folder`, `Quit` -> exit loop; `SnapshotChanged` can be ignored because `Snapshot` follows.
+  - `ShellEvent::Snapshot` updates the tray model (`TrayBackend::set_model`) in the shell/worker thread; build labels with `tray_labels(&i18n)` and state/elapsed from the snapshot.
+  - While the settings window is open, `run_settings_with_config` blocks the shell; UI actions are handled by a small bridge thread that maps `UiAction` to controller `Command`s, so Start/Stop/Save work without the shell. Queued `ShellEvent`s are applied after the window closes; focus requests use `UiDeps.focus_requested`.
+  - `TrayCommand` maps to `Command` with `Tray` origin; `OpenSettings` also sets the focus flag. `LinuxTray::new` failure is non-fatal.
+  - Periodic `Command::Tick` every 250ms from a dedicated thread.
+- `--check` prints the report and exits; no tray/window.
+- `--test-source` uses the `test-source` feature (TestVideoInput and a test audio input); gate it.
+- `--debug` sets diagnostics debug and preserves `GST_DEBUG`; log no file.
+- `LinuxAutostart`: apply `config.system.autostart` at startup; after the settings window closes, reload the config and re-apply autostart so UI changes take effect.
+- Build `UiDeps` with snapshot, crossbeam action sender, shared I18n, focus flag, context slot, and the same `Arc<Diagnostics>` installed by `init_logging`.
+- `build_platform` uses `PipeWireVideoInput::new(SystemCommandRunner)`, `LinuxMicInput`, `LinuxVrchatInput::new`, `GstEngine::new`, `SystemClock`, `RealDiskSpace`; the controller's notifier/OSC dependencies may be no-ops because the shell applies effects. The shell owns the real `LinuxNotifier` and (Task 25) OSC service.
 - `--check` prints:
 ```
 GStreamer: 1.28.8
@@ -2706,7 +2713,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/app crates/ui Cargo.toml
+git add crates/app Cargo.toml Cargo.lock .github/workflows/ci.yml
 git commit -m "feat: wire app shell, tray, IPC, and settings window"
 ```
 
