@@ -1,0 +1,16 @@
+[package]
+name = "vrc-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+vrc-core = { path = "../core" }
+vrc-gstpipe = { path = "../gstpipe" }
+vrc-platform = { path = "../platform" }
+gstreamer.workspace = true
+sysinfo = "0.33"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Media_Audio", "Win32_Graphics_Dxgi"] }
