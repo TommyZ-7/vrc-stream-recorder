@@ -35,7 +35,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_core::config::Config;
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
-    use vrc_ipc::{IpcListener, IpcMessage, send_message};
+    use vrc_ipc::IpcListener;
     use vrc_platform::AppPaths;
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_linux::{LinuxNotifier, LinuxPaths, LinuxTray};
@@ -69,7 +69,8 @@ fn run_app(args: AppArgs) -> ExitCode {
     let ipc = match IpcListener::bind(&socket_path) {
         Ok(listener) => Some(listener),
         Err(vrc_ipc::IpcError::AlreadyRunning) => {
-            let _ = send_message(&socket_path, IpcMessage::ShowSettings);
+            // `IpcListener::bind` already sent `ShowSettings` to the running
+            // instance while probing the socket; do not send a second one.
             return ExitCode::SUCCESS;
         }
         Err(err) => {
@@ -94,8 +95,6 @@ fn run_app(args: AppArgs) -> ExitCode {
     let controller_thread = spawn_controller(controller, commands_rx, events_tx, snapshot.clone());
 
     let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
-    // Keep the tray channel connected even when no SNI watcher is available.
-    let _tray_tx_keepalive = tray_tx.clone();
 
     let mut shell = Shell::new(
         config,

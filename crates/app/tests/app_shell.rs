@@ -14,8 +14,8 @@ use chrono::{Local, TimeDelta};
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
 use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
 use vrc_app::shell::{
-    AppArgs, AppArgsError, Shell, ShellEvent, format_elapsed, map_tray_command, spawn_controller,
-    tray_model,
+    AppArgs, AppArgsError, Shell, ShellEvent, format_elapsed, map_tray_command,
+    should_forward_show, spawn_controller, tray_model,
 };
 use vrc_core::config::{Config, Language};
 use vrc_core::error::{FinalizeError, StartError};
@@ -105,6 +105,23 @@ fn an_existing_config_does_not_open_settings() {
 
     let shell = Shell::for_test(dir.path(), false);
     assert!(!shell.should_open_settings_on_start());
+}
+
+#[test]
+fn ipc_show_settings_is_coalesced_within_five_hundred_milliseconds() {
+    let now = Instant::now();
+
+    assert!(should_forward_show(None, now));
+    assert!(!should_forward_show(Some(now), now));
+    assert!(!should_forward_show(
+        Some(now),
+        now + Duration::from_millis(499)
+    ));
+    assert!(should_forward_show(
+        Some(now),
+        now + Duration::from_millis(500)
+    ));
+    assert!(should_forward_show(Some(now), now + Duration::from_secs(1)));
 }
 
 #[test]

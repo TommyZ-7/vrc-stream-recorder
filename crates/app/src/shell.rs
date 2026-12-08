@@ -41,6 +41,9 @@ const TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time shutdown waits for the controller worker to finish.
 const CONTROLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Duplicate IPC show requests inside this window are coalesced.
+const IPC_SHOW_COALESCE: Duration = Duration::from_millis(500);
+
 /// Startup flags accepted by the application binary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AppArgs {
@@ -219,6 +222,16 @@ pub fn format_elapsed(total_seconds: i64) -> String {
     )
 }
 
+/// Whether an IPC show request should be forwarded to the controller.
+///
+/// A second instance's `IpcListener::bind` probe already sends one
+/// `ShowSettings`; the explicit fallback and rapid duplicate launches must not
+/// enqueue another command within [`IPC_SHOW_COALESCE`]. The first request is
+/// always forwarded.
+pub fn should_forward_show(last_forwarded: Option<Instant>, now: Instant) -> bool {
+    last_forwarded.is_none_or(|last| now.saturating_duration_since(last) >= IPC_SHOW_COALESCE)
+}
+
 /// Localized menu labels for the active platform tray.
 #[cfg(target_os = "linux")]
 fn localized_tray_labels(i18n: &I18n) -> TrayLabels {
@@ -248,9 +261,7 @@ pub struct Shell {
     commands: Sender<Command>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     tray: Option<Box<dyn TrayBackend>>,
-    tray_rx: Receiver<TrayCommand>,
-    /// Keeps [`Shell::tray_rx`] connected when the tray is unavailable.
-    _tray_keepalive: Option<Sender<TrayCommand>>,
+    tray_rx: Option<Receiver<TrayCommand>>,
     effects_rx: Receiver<ShellEvent>,
     notifier: Option<Box<dyn Notifier>>,
     autostart: Option<AutostartFn>,
@@ -259,6 +270,7 @@ pub struct Shell {
     diagnostics: Arc<Diagnostics>,
     ui_actions: Sender<UiAction>,
     ui_actions_rx: Option<Receiver<UiAction>>,
+    tray_bridge: Option<JoinHandle<()>>,
     controller_thread: Option<JoinHandle<()>>,
     first_run: bool,
     launched_by_autostart: bool,
@@ -288,8 +300,7 @@ impl Shell {
             commands,
             snapshot,
             tray: None,
-            tray_rx,
-            _tray_keepalive: None,
+            tray_rx: Some(tray_rx),
             effects_rx,
             notifier: None,
             autostart: None,
@@ -298,6 +309,7 @@ impl Shell {
             diagnostics: Arc::new(Diagnostics::new(0)),
             ui_actions,
             ui_actions_rx: Some(ui_actions_rx),
+            tray_bridge: None,
             controller_thread: None,
             first_run,
             launched_by_autostart: false,
@@ -316,7 +328,7 @@ impl Shell {
         let (config, _) = Config::load_or_default(&file);
 
         let (commands, _commands_rx) = unbounded::<Command>();
-        let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
+        let (_tray_tx, tray_rx) = unbounded::<TrayCommand>();
         let (_events_tx, effects_rx) = unbounded::<ShellEvent>();
         let (ui_actions, ui_actions_rx) = unbounded::<UiAction>();
 
@@ -327,8 +339,7 @@ impl Shell {
             commands,
             snapshot: Arc::new(RwLock::new(AppSnapshot::default())),
             tray: None,
-            tray_rx,
-            _tray_keepalive: Some(tray_tx),
+            tray_rx: Some(tray_rx),
             effects_rx,
             notifier: None,
             autostart: None,
@@ -337,6 +348,7 @@ impl Shell {
             diagnostics: Arc::new(Diagnostics::new(0)),
             ui_actions,
             ui_actions_rx: Some(ui_actions_rx),
+            tray_bridge: None,
             controller_thread: None,
             first_run,
             launched_by_autostart: autostart,
@@ -422,6 +434,13 @@ impl Shell {
         if let Some(actions) = self.ui_actions_rx.take() {
             let _ = spawn_ui_action_bridge(actions, self.commands.clone());
         }
+        if let Some(tray_rx) = self.tray_rx.take() {
+            self.tray_bridge = Some(spawn_tray_bridge(
+                tray_rx,
+                self.commands.clone(),
+                self.focus_requested.clone(),
+            ));
+        }
         let _ = spawn_tick(self.commands.clone());
         if let Some(ipc) = self.ipc.take() {
             let _ = spawn_ipc_listener(ipc, self.commands.clone(), self.focus_requested.clone());
@@ -430,21 +449,12 @@ impl Shell {
 
     fn event_loop(&mut self) {
         while !self.quit {
-            let effects_rx = self.effects_rx.clone();
-            let tray_rx = self.tray_rx.clone();
-
-            crossbeam_channel::select! {
-                recv(effects_rx) -> message => match message {
-                    Ok(event) => self.handle_shell_event(event),
-                    Err(_) => {
-                        log::warn!("controller channel closed; stopping the shell");
-                        self.quit = true;
-                    }
-                },
-                recv(tray_rx) -> message => match message {
-                    Ok(command) => self.handle_tray_command(command),
-                    Err(_) => self.disable_tray(),
-                },
+            match self.effects_rx.recv() {
+                Ok(event) => self.handle_shell_event(event),
+                Err(_) => {
+                    log::warn!("controller channel closed; stopping the shell");
+                    self.quit = true;
+                }
             }
         }
     }
@@ -517,32 +527,6 @@ impl Shell {
         }
     }
 
-    fn handle_tray_command(&mut self, command: TrayCommand) {
-        if command == TrayCommand::OpenSettings {
-            self.focus_requested.store(true, Ordering::SeqCst);
-        }
-        self.send_command(map_tray_command(command));
-    }
-
-    fn send_command(&self, command: Command) {
-        if let Err(err) = self.commands.send(command) {
-            log::warn!("controller command channel closed: {err}");
-        }
-    }
-
-    fn disable_tray(&mut self) {
-        if self.tray.is_some() {
-            log::warn!("tray command channel closed; continuing without the tray");
-        }
-        self.tray = None;
-
-        // Replace the disconnected channel with an idle one whose sender stays
-        // alive, so `select!` blocks instead of spinning on a closed receiver.
-        let (tx, rx) = unbounded();
-        self.tray_rx = rx;
-        self._tray_keepalive = Some(tx);
-    }
-
     fn notify(&self, notification: &Notification) {
         match &self.notifier {
             Some(notifier) => notifier.notify(notification),
@@ -605,7 +589,6 @@ impl Shell {
     /// window has already closed, so it must not reopen it.
     fn drain_queued_after_window(&mut self) {
         let events: Vec<ShellEvent> = self.effects_rx.try_iter().collect();
-        let tray_commands: Vec<TrayCommand> = self.tray_rx.try_iter().collect();
 
         for event in events {
             match event {
@@ -620,16 +603,6 @@ impl Shell {
                     }
                 }
                 ShellEvent::Snapshot(snapshot) => self.apply_snapshot(snapshot),
-            }
-        }
-
-        for command in tray_commands {
-            if command == TrayCommand::OpenSettings {
-                continue;
-            }
-            self.handle_tray_command(command);
-            if self.quit {
-                return;
             }
         }
     }
@@ -652,7 +625,14 @@ impl Shell {
                 log::warn!("controller thread panicked during shutdown");
             }
         }
+
+        // Stop the SNI service first so the tray bridge's receiver disconnects.
         self.tray = None;
+        if let Some(handle) = self.tray_bridge.take() {
+            if handle.join().is_err() {
+                log::warn!("tray bridge thread panicked during shutdown");
+            }
+        }
     }
 }
 
@@ -688,6 +668,29 @@ fn spawn_ui_action_bridge(
     })
 }
 
+/// Bridge tray actions to controller commands.
+///
+/// This thread owns `tray_rx`, so tray Start/Stop/Quit and focus requests keep
+/// working while eframe blocks the shell main thread. Focus is set directly
+/// because the UI polls it independently of the blocked shell loop.
+fn spawn_tray_bridge(
+    tray_rx: Receiver<TrayCommand>,
+    commands: Sender<Command>,
+    focus_requested: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        for command in tray_rx {
+            if command == TrayCommand::OpenSettings {
+                focus_requested.store(true, Ordering::SeqCst);
+            }
+
+            if commands.send(map_tray_command(command)).is_err() {
+                break;
+            }
+        }
+    })
+}
+
 /// Send `Command::Tick` to the controller at a fixed interval.
 fn spawn_tick(commands: Sender<Command>) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -707,9 +710,16 @@ fn spawn_ipc_listener(
     focus_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let mut last_forwarded = None;
+
         loop {
             match ipc.recv_blocking(Duration::from_millis(250)) {
                 Ok(Some(IpcMessage::ShowSettings)) => {
+                    let now = Instant::now();
+                    if !should_forward_show(last_forwarded, now) {
+                        continue;
+                    }
+                    last_forwarded = Some(now);
                     focus_requested.store(true, Ordering::SeqCst);
                     if commands.send(Command::ShowSettings).is_err() {
                         break;
@@ -808,5 +818,50 @@ mod tests {
                 Command::SaveConfig(Config::default()),
             ]
         );
+    }
+
+    #[test]
+    fn tray_bridge_sets_focus_and_forwards_commands_directly() {
+        let (tray_tx, tray_rx) = unbounded();
+        let (commands_tx, commands_rx) = unbounded();
+        let focus = Arc::new(AtomicBool::new(false));
+        let handle = spawn_tray_bridge(tray_rx, commands_tx, focus.clone());
+
+        tray_tx.send(TrayCommand::OpenSettings).unwrap();
+        assert_eq!(
+            commands_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Command::ShowSettings
+        );
+        assert!(
+            focus.load(Ordering::SeqCst),
+            "the tray bridge must set the focus flag for OpenSettings"
+        );
+
+        for (tray, expected) in [
+            (
+                TrayCommand::Start,
+                Command::Start {
+                    origin: StartOrigin::Tray,
+                },
+            ),
+            (
+                TrayCommand::Stop,
+                Command::Stop {
+                    origin: StopOrigin::Tray,
+                },
+            ),
+            (TrayCommand::OpenFolder, Command::OpenOutputFolder),
+            (TrayCommand::CheckUpdate, Command::CheckUpdate),
+            (TrayCommand::Quit, Command::Quit),
+        ] {
+            tray_tx.send(tray).unwrap();
+            assert_eq!(
+                commands_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                expected
+            );
+        }
+
+        drop(tray_tx);
+        handle.join().unwrap();
     }
 }
