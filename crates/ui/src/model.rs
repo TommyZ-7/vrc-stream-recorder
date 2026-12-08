@@ -98,6 +98,8 @@ pub struct SettingsModel {
     pub draft: Config,
     pub errors: Vec<ConfigFieldError>,
     pub recording: bool,
+    /// Pipeline-setting fields stay locked during Starting/Stopping too.
+    pub pipeline_locked: bool,
     pub state_label: String,
     pub resolved_path: Option<ResolvedPath>,
     /// Combined snapshot summary and recent diagnostics ring-buffer lines.
@@ -126,6 +128,7 @@ impl SettingsModel {
             draft: config.clone(),
             errors,
             recording,
+            pipeline_locked: recording,
             state_label,
             resolved_path: None,
             diagnostics: String::new(),
@@ -171,6 +174,7 @@ impl SettingsModel {
     /// starting/stopping/error states.
     pub fn set_recording(&mut self, recording: bool) {
         self.recording = recording;
+        self.pipeline_locked = recording;
         self.state_label = if recording {
             "settings.state.recording"
         } else {
@@ -194,6 +198,10 @@ impl SettingsModel {
     /// Apply the latest application snapshot.
     pub fn set_snapshot(&mut self, snapshot: &AppSnapshot) {
         self.recording = snapshot.state.is_recording();
+        self.pipeline_locked = matches!(
+            &snapshot.state,
+            State::Starting(_) | State::Recording(_) | State::Stopping(_)
+        );
         self.state_label = match snapshot.state {
             State::Idle => "settings.state.idle",
             State::Starting(_) => "settings.state.starting",
@@ -214,7 +222,7 @@ impl SettingsModel {
 
     /// Whether `field` may be edited in the current recording state.
     pub fn is_pipeline_field_enabled(&self, field: Field) -> bool {
-        !self.recording || !field.is_pipeline_field()
+        !self.pipeline_locked || !field.is_pipeline_field()
     }
 
     fn rebuild_diagnostics(&mut self) {
@@ -477,6 +485,9 @@ mod tests {
         m.set_snapshot(&start);
         assert!(!m.recording);
         assert_eq!(m.state_label, "settings.state.starting");
+        assert!(!m.is_pipeline_field_enabled(Field::Fps));
+        assert!(!m.is_pipeline_field_enabled(Field::Encoder));
+        assert!(m.is_pipeline_field_enabled(Field::Language));
 
         let stop = AppSnapshot {
             state: State::Stopping(vrc_core::state::StopReason::User),
@@ -485,6 +496,12 @@ mod tests {
         m.set_snapshot(&stop);
         assert!(!m.recording);
         assert_eq!(m.state_label, "settings.state.stopping");
+        assert!(!m.is_pipeline_field_enabled(Field::Fps));
+        assert!(!m.is_pipeline_field_enabled(Field::Encoder));
+
+        m.set_snapshot(&AppSnapshot::default());
+        assert!(m.is_pipeline_field_enabled(Field::Fps));
+        assert!(m.is_pipeline_field_enabled(Field::Encoder));
     }
 
     #[test]

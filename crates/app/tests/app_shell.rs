@@ -7,6 +7,7 @@
 //! so the default test run never needs a display server or a session bus.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -269,8 +270,14 @@ fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
     let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
-    let handle =
-        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+    let handle = spawn_controller_with_remote(
+        controller,
+        command_rx,
+        event_tx,
+        snapshot,
+        remote_tx,
+        vrc_ui::new_context_handle(),
+    );
 
     command_tx
         .send(Command::Start {
@@ -334,8 +341,14 @@ fn blocking_start_publishes_starting_before_completion() {
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (remote_tx, _remote_rx) = crossbeam_channel::unbounded();
     let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
-    let handle =
-        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+    let handle = spawn_controller_with_remote(
+        controller,
+        command_rx,
+        event_tx,
+        snapshot,
+        remote_tx,
+        vrc_ui::new_context_handle(),
+    );
 
     command_tx
         .send(Command::Start {
@@ -387,8 +400,17 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
     let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
-    let handle =
-        spawn_controller_with_remote(controller, command_rx, event_tx, snapshot, remote_tx);
+    let closed = Arc::new(AtomicBool::new(false));
+    let ui_context = vrc_ui::new_context_handle();
+    let egui_context = eframe::egui::Context::default();
+    let repaint = closed.clone();
+    egui_context.set_request_repaint_callback(move |_| {
+        repaint.store(true, Ordering::SeqCst);
+    });
+    *ui_context.lock().unwrap() = Some(egui_context);
+    let handle = spawn_controller_with_remote(
+        controller, command_rx, event_tx, snapshot, remote_tx, ui_context,
+    );
 
     command_tx
         .send(Command::Start {
@@ -401,6 +423,10 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
         "controller worker panicked".to_owned()
     ))));
     assert!(remote.contains(&SideEffect::OscRecord(false)));
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "a controller panic must request the settings window to close"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_quit = false;

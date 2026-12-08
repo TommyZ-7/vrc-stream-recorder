@@ -167,8 +167,16 @@ impl Controller {
             Command::Start { .. } if matches!(&self.state, State::Idle | State::Error(_)) => {
                 State::Starting(StartStep::CheckVideo)
             }
+            Command::Osc(OscEvent::Record(true))
+                if matches!(&self.state, State::Idle | State::Error(_)) =>
+            {
+                State::Starting(StartStep::CheckVideo)
+            }
             Command::Stop { origin } if self.state.is_recording() => {
                 State::Stopping(stop_reason(*origin))
+            }
+            Command::Osc(OscEvent::Record(false)) if self.state.is_recording() => {
+                State::Stopping(StopReason::Osc)
             }
             _ => return None,
         };

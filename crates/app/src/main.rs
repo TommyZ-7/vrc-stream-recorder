@@ -129,12 +129,14 @@ fn run_app(args: AppArgs) -> ExitCode {
         .remote_effects_sender()
         .expect("a freshly built shell always owns the remote effects sender");
     let controller = Controller::new(deps);
+    let ui_context = shell.ui_context_handle();
     let controller_thread = spawn_controller_with_remote(
         controller,
         commands_rx,
         events_tx,
         snapshot.clone(),
         remote_tx,
+        ui_context,
     );
 
     shell = shell

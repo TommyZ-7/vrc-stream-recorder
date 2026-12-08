@@ -117,7 +117,8 @@ Arch のシステム GStreamer は 1.28 系です。提供予定のパッケー�
 ```bash
 sudo pacman -S --needed \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-  gst-plugins-ugly gst-plugin-pipewire pipewire libnotify
+  gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+  wireplumber libnotify
 
 # 配布パッケージを使う場合
 sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst

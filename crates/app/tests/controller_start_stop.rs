@@ -8,9 +8,10 @@ use vrc_app::commands::{Command, StartOrigin, StopOrigin};
 use vrc_app::controller::{Controller, ControllerDeps, SideEffect};
 use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
-use vrc_core::state::{ErrorKind, RecordingSession, ResolvedPath, State, StopReason};
+use vrc_core::state::{ErrorKind, RecordingSession, ResolvedPath, StartStep, State, StopReason};
 use vrc_diagnostics::{Diagnostics, init_logging};
 use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_osc::OscEvent;
 use vrc_platform::AppPaths;
 use vrc_platform::audio::Notification;
 use vrc_test_support::fake::{
@@ -195,6 +196,31 @@ impl TestHarness {
             })
             .unwrap_or(false)
     }
+}
+
+#[test]
+fn osc_record_edges_publish_provisional_states() {
+    let mut h = TestHarness::new();
+
+    let start = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::Record(true)))
+        .expect("an OSC record edge from Idle must publish Starting");
+    assert_eq!(start.state, State::Starting(StartStep::CheckVideo));
+
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    let stop = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::Record(false)))
+        .expect("an OSC stop edge while recording must publish Stopping");
+    assert_eq!(stop.state, State::Stopping(StopReason::Osc));
+
+    assert!(
+        h.controller.provisional_snapshot(&Command::Tick).is_none(),
+        "ticks must not fake a provisional state"
+    );
 }
 
 #[test]

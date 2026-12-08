@@ -48,8 +48,14 @@ const CONTROLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// window closes.
 const CONFIG_SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Quiet interval after a save acknowledgement used to coalesce rapid saves.
+const CONFIG_SAVE_QUIET: Duration = Duration::from_millis(100);
+
 /// Duplicate IPC show requests inside this window are coalesced.
 const IPC_SHOW_COALESCE: Duration = Duration::from_millis(500);
+
+/// Maximum time shutdown waits for the remote effects dispatcher.
+const REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Startup flags accepted by the application binary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -189,6 +195,7 @@ pub fn spawn_controller_with_remote(
     events: Sender<ShellEvent>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     remote_tx: Sender<Vec<SideEffect>>,
+    ui_context: SharedUiContext,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(command) = commands.recv() {
@@ -206,6 +213,10 @@ pub fn spawn_controller_with_remote(
                     // Try to finalize an active recording before reporting the
                     // failure. A second panic must not keep the shell alive.
                     let _ = catch_unwind(AssertUnwindSafe(|| controller.handle(Command::Quit)));
+                    // The shell main thread is blocked inside eframe while the
+                    // settings window is open, so close it from this worker
+                    // before the queued Quit can be processed.
+                    vrc_ui::request_close(&ui_context);
                     let _ = remote_tx.send(vec![
                         SideEffect::Notify(Notification::Other(
                             "controller worker panicked".to_owned(),
@@ -278,9 +289,39 @@ pub fn spawn_remote_dispatcher(
     notifier: Option<Arc<dyn Notifier>>,
     osc: SharedOsc,
 ) -> JoinHandle<()> {
+    spawn_remote_dispatcher_with_stop(effects, notifier, osc, Arc::new(AtomicBool::new(false)))
+}
+
+/// Apply remote effects on a dedicated thread with a shutdown flag.
+///
+/// The receiver is polled with a short timeout so shutdown can stop the thread
+/// even when a controller worker still holds a sender clone.
+pub fn spawn_remote_dispatcher_with_stop(
+    effects: Receiver<Vec<SideEffect>>,
+    notifier: Option<Arc<dyn Notifier>>,
+    osc: SharedOsc,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
-        for effects in effects {
-            apply_remote_effects(effects, notifier.as_deref(), &osc);
+        loop {
+            match effects.recv_timeout(Duration::from_millis(50)) {
+                Ok(effects) => {
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        apply_remote_effects(effects, notifier.as_deref(), &osc);
+                    }));
+                    if result.is_err() {
+                        log::error!(
+                            "remote effects dispatcher caught a panic; continuing with later effects"
+                        );
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
         }
     })
 }
@@ -448,6 +489,7 @@ pub struct Shell {
     remote_tx: Option<Sender<Vec<SideEffect>>>,
     remote_rx: Option<Receiver<Vec<SideEffect>>>,
     remote_thread: Option<JoinHandle<()>>,
+    remote_stop: Arc<AtomicBool>,
     notifier: Option<Arc<dyn Notifier>>,
     autostart: Option<AutostartFn>,
     i18n: Arc<RwLock<I18n>>,
@@ -498,6 +540,7 @@ impl Shell {
             remote_tx: Some(remote_tx),
             remote_rx: Some(remote_rx),
             remote_thread: None,
+            remote_stop: Arc::new(AtomicBool::new(false)),
             notifier: None,
             autostart: None,
             i18n: Arc::new(RwLock::new(I18n::new(language))),
@@ -524,6 +567,12 @@ impl Shell {
     /// This is the test surface: it does not bind the IPC socket, start the
     /// tray, open a window, or build GStreamer elements.
     pub fn for_test(root: &Path, autostart: bool) -> Shell {
+        Self::for_test_with_events(root, autostart).0
+    }
+
+    /// Build a test shell plus the shell-event sender, for Save+Close and
+    /// queued-effect tests.
+    pub fn for_test_with_events(root: &Path, autostart: bool) -> (Shell, Sender<ShellEvent>) {
         let paths: Box<dyn AppPaths> = Box::new(TestPaths::new(root));
         let file = config_path(paths.as_ref());
         let first_run = !file.exists();
@@ -532,11 +581,11 @@ impl Shell {
 
         let (commands, _commands_rx) = unbounded::<Command>();
         let (_tray_tx, tray_rx) = unbounded::<TrayCommand>();
-        let (_events_tx, effects_rx) = unbounded::<ShellEvent>();
+        let (events_tx, effects_rx) = unbounded::<ShellEvent>();
         let (ui_actions, ui_actions_rx) = unbounded::<UiAction>();
         let (remote_tx, remote_rx) = unbounded();
 
-        Shell {
+        let shell = Shell {
             config,
             paths,
             ipc: None,
@@ -548,6 +597,7 @@ impl Shell {
             remote_tx: Some(remote_tx),
             remote_rx: Some(remote_rx),
             remote_thread: None,
+            remote_stop: Arc::new(AtomicBool::new(false)),
             notifier: None,
             autostart: None,
             i18n: Arc::new(RwLock::new(I18n::new(Language::En))),
@@ -566,7 +616,9 @@ impl Shell {
             first_run,
             launched_by_autostart: autostart,
             quit: false,
-        }
+        };
+
+        (shell, events_tx)
     }
 
     /// Whether startup should open the settings window.
@@ -687,10 +739,11 @@ impl Shell {
 
     fn start_background_threads(&mut self) {
         if let Some(effects) = self.remote_rx.take() {
-            self.remote_thread = Some(spawn_remote_dispatcher(
+            self.remote_thread = Some(spawn_remote_dispatcher_with_stop(
                 effects,
                 self.notifier.clone(),
                 self.osc.clone(),
+                self.remote_stop.clone(),
             ));
         }
         if let Some(actions) = self.ui_actions_rx.take() {
@@ -837,6 +890,14 @@ impl Shell {
             log::warn!("settings window failed: {err}");
         }
 
+        self.finish_settings_window();
+    }
+
+    /// Apply the post-window save wait, config reload, and queued effects.
+    ///
+    /// Kept separate from [`Shell::open_settings`] so tests can exercise the
+    /// Save+Close path without creating an eframe window.
+    fn finish_settings_window(&mut self) {
         if self.save_requested.swap(false, Ordering::SeqCst) {
             self.await_config_save_ack();
         }
@@ -849,6 +910,15 @@ impl Shell {
             // arrived after the acknowledgement wait. Reload once more so the
             // shell never keeps the old language/OSC/autostart settings.
             self.reload_config_after_window();
+        }
+        // The UI bridge may have forwarded a late save just after the drain.
+        // Wait once more (bounded) and reload so rapid Save+Close sequences
+        // cannot leave the old file in use.
+        if self.save_requested.swap(false, Ordering::SeqCst) {
+            self.await_config_save_ack();
+            if !self.quit {
+                self.reload_config_after_window();
+            }
         }
     }
 
@@ -870,7 +940,9 @@ impl Shell {
             }
             ConfigSaveWait::Disconnected(events) => {
                 self.apply_shell_events(events);
-                log::warn!("controller channel closed while waiting for a config save");
+                let detail = self.localized("notify.save_timeout");
+                log::warn!("controller channel closed while waiting for a config save: {detail}");
+                self.notify(&Notification::Other(detail));
             }
         }
     }
@@ -1056,11 +1128,28 @@ impl Shell {
         }
 
         // Drain remote effects (notifications and OSC writes) after the
-        // controller finished its final stop, then stop the OSC listener.
+        // controller finished its final stop, then stop the OSC listener. The
+        // dispatcher is bounded: a controller that ignored shutdown may still
+        // hold a sender clone, so a stop flag releases the thread.
         self.remote_tx = None;
         if let Some(handle) = self.remote_thread.take() {
-            if handle.join().is_err() {
-                log::warn!("remote effects dispatcher panicked during shutdown");
+            let deadline = Instant::now() + REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !handle.is_finished() {
+                self.remote_stop.store(true, Ordering::SeqCst);
+                let stop_deadline = Instant::now() + Duration::from_millis(500);
+                while !handle.is_finished() && Instant::now() < stop_deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if handle.is_finished() {
+                if handle.join().is_err() {
+                    log::warn!("remote effects dispatcher panicked during shutdown");
+                }
+            } else {
+                log::warn!("remote effects dispatcher did not stop; detaching it");
             }
         }
         self.stop_osc_service();
@@ -1094,29 +1183,47 @@ pub enum ConfigSaveWait {
 pub fn await_config_saved(events: &Receiver<ShellEvent>, timeout: Duration) -> ConfigSaveWait {
     let deadline = Instant::now() + timeout;
     let mut collected = Vec::new();
+    let mut acknowledged = false;
+    let mut quiet_deadline: Option<Instant> = None;
 
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let wait_deadline = quiet_deadline.map_or(deadline, |quiet| quiet.min(deadline));
+        let remaining = wait_deadline.saturating_duration_since(now);
         if remaining.is_zero() {
-            return ConfigSaveWait::TimedOut(collected);
+            return if acknowledged {
+                ConfigSaveWait::Acknowledged(collected)
+            } else {
+                ConfigSaveWait::TimedOut(collected)
+            };
         }
 
         match events.recv_timeout(remaining) {
             Ok(event) => {
-                let acknowledged = matches!(
+                let is_ack = matches!(
                     &event,
                     ShellEvent::Effects(effects) if effects.contains(&SideEffect::ConfigSaved)
                 );
                 collected.push(event);
-                if acknowledged {
-                    return ConfigSaveWait::Acknowledged(collected);
+                if is_ack {
+                    acknowledged = true;
+                    quiet_deadline = Some(Instant::now() + CONFIG_SAVE_QUIET);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                return ConfigSaveWait::TimedOut(collected);
+                if acknowledged {
+                    return ConfigSaveWait::Acknowledged(collected);
+                }
+                if Instant::now() >= deadline {
+                    return ConfigSaveWait::TimedOut(collected);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return ConfigSaveWait::Disconnected(collected);
+                return if acknowledged {
+                    ConfigSaveWait::Acknowledged(collected)
+                } else {
+                    ConfigSaveWait::Disconnected(collected)
+                };
             }
         }
     }
@@ -1198,11 +1305,14 @@ fn spawn_ui_action_bridge(
                 UiAction::Close => continue,
             };
 
+            if is_save {
+                // Set the flag before forwarding so a Save+Close that returns
+                // before the bridge is scheduled still triggers the ack wait.
+                save_requested.store(true, Ordering::SeqCst);
+            }
+
             if commands.send(command).is_err() {
                 break;
-            }
-            if is_save {
-                save_requested.store(true, Ordering::SeqCst);
             }
         }
     })
@@ -1344,6 +1454,7 @@ impl AppPaths for TestPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use vrc_test_support::fake::FakeNotifier;
 
     fn unused_local_port() -> u16 {
@@ -1472,6 +1583,54 @@ mod tests {
     }
 
     #[test]
+    fn save_close_waits_for_the_ack_and_reloads_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut shell, events_tx) = Shell::for_test_with_events(dir.path(), false);
+        let mut saved = Config::default();
+        saved.system.language = Language::Ja;
+        saved
+            .save_atomic(&config_path(shell.paths.as_ref()))
+            .unwrap();
+
+        shell.save_requested.store(true, Ordering::SeqCst);
+        events_tx
+            .send(ShellEvent::Effects(vec![
+                SideEffect::ConfigSaved,
+                SideEffect::SnapshotChanged,
+            ]))
+            .unwrap();
+
+        shell.finish_settings_window();
+
+        assert_eq!(shell.config.system.language, Language::Ja);
+        assert_eq!(
+            shell.i18n.read().unwrap().t("tray.idle"),
+            "待機中",
+            "the shell must reload the just-saved language"
+        );
+    }
+
+    #[test]
+    fn save_flag_is_set_before_forwarding_the_command() {
+        let (actions_tx, actions_rx) = unbounded();
+        let (commands_tx, commands_rx) = unbounded();
+        drop(commands_rx);
+        let save_requested = Arc::new(AtomicBool::new(false));
+        let handle = spawn_ui_action_bridge(actions_rx, commands_tx, save_requested.clone());
+
+        actions_tx
+            .send(UiAction::SaveConfig(Config::default()))
+            .unwrap();
+        drop(actions_tx);
+        handle.join().unwrap();
+
+        assert!(
+            save_requested.load(Ordering::SeqCst),
+            "the flag must be set before a failed forward, so Save+Close cannot be missed"
+        );
+    }
+
+    #[test]
     fn remote_effects_are_partitioned_away_from_the_shell_channel() {
         let effects = vec![
             SideEffect::Notify(Notification::InputLost),
@@ -1533,6 +1692,31 @@ mod tests {
     }
 
     #[test]
+    fn config_save_wait_coalesces_rapid_acknowledgements() {
+        let (events_tx, events_rx) = unbounded();
+        let sender = thread::spawn(move || {
+            events_tx
+                .send(ShellEvent::Effects(vec![SideEffect::ConfigSaved]))
+                .unwrap();
+            thread::sleep(Duration::from_millis(20));
+            events_tx
+                .send(ShellEvent::Effects(vec![SideEffect::ConfigSaved]))
+                .unwrap();
+        });
+
+        let wait = await_config_saved(&events_rx, Duration::from_secs(1));
+        match wait {
+            ConfigSaveWait::Acknowledged(events) => assert_eq!(
+                events.len(),
+                2,
+                "both rapid save acknowledgements must be captured"
+            ),
+            other => panic!("expected both acknowledgements, got {other:?}"),
+        }
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn config_save_wait_times_out_without_an_acknowledgement() {
         let (_events_tx, events_rx) = unbounded();
         assert_eq!(
@@ -1581,6 +1765,84 @@ mod tests {
         if let Some(service) = osc.read().unwrap().clone() {
             service.shutdown();
         }
+    }
+
+    #[test]
+    fn remote_dispatcher_survives_a_notifier_panic() {
+        #[derive(Clone)]
+        struct PanicOnceNotifier {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            notifications: Arc<Mutex<Vec<Notification>>>,
+        }
+
+        impl Notifier for PanicOnceNotifier {
+            fn notify(&self, notification: &Notification) {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    panic!("notifier panic from test");
+                }
+                self.notifications
+                    .lock()
+                    .unwrap()
+                    .push(notification.clone());
+            }
+        }
+
+        let notifier = PanicOnceNotifier {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (remote_tx, remote_rx) = unbounded();
+        let handle = spawn_remote_dispatcher(
+            remote_rx,
+            Some(Arc::new(notifier.clone())),
+            shared_osc(None),
+        );
+
+        remote_tx
+            .send(vec![SideEffect::Notify(Notification::InputLost)])
+            .unwrap();
+        remote_tx
+            .send(vec![SideEffect::Notify(Notification::Other(
+                "after panic".into(),
+            ))])
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while notifier.notifications.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the dispatcher stopped after a notifier panic"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            notifier.notifications.lock().unwrap().as_slice(),
+            &[Notification::Other("after panic".into())]
+        );
+
+        drop(remote_tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_dispatcher_stop_flag_releases_a_live_sender() {
+        let (remote_tx, remote_rx) = unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle =
+            spawn_remote_dispatcher_with_stop(remote_rx, None, shared_osc(None), stop.clone());
+
+        stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the dispatcher ignored its stop flag"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        handle.join().unwrap();
+        drop(remote_tx);
     }
 
     #[test]

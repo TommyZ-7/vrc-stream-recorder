@@ -33,6 +33,7 @@ signal-hook = "0.3"
 vrc-platform-linux = { path = "../platform-linux" }
 
 [dev-dependencies]
+eframe.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 vrc-test-support = { path = "../test-support" }

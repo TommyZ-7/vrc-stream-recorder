@@ -173,7 +173,7 @@ impl SettingsApp {
                     }
                 });
             });
-            if self.model.recording {
+            if self.model.pipeline_locked {
                 ui.label(
                     egui::RichText::new(i18n.t("settings.recording_locked"))
                         .weak()
