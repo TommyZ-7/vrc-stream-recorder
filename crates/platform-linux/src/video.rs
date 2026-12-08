@@ -110,8 +110,17 @@ impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
     fn probe(&self) -> Result<VideoInputInfo, StartError> {
         let nodes = self.discover_nodes()?;
         let node = select_vrc_node(&nodes).ok_or_else(missing_vrc_sender)?;
-        let caps = probe_caps(node.id)?;
-        video_info_from_caps(&caps, Some(node.id))
+
+        // Prefer a DMABuf negotiation so the recording pipeline can stay on
+        // the GPU. If the node cannot deliver DMABuf, probe system memory and
+        // report the source as copy-based. Each probe tears its pipeline down
+        // before the next one starts.
+        if let Ok(caps) = probe_caps(node.id, true) {
+            return video_info_from_caps(&caps, Some(node.id), true);
+        }
+
+        let caps = probe_caps(node.id, false)?;
+        video_info_from_caps(&caps, Some(node.id), false)
     }
 
     fn build_src(&self, info: &VideoInputInfo) -> Result<gst::Element, StartError> {
@@ -318,9 +327,10 @@ fn node_contains(node: &VideoNode, needle: &str) -> bool {
 
 /// Run a short pipeline against `node_id` and return the negotiated caps.
 ///
-/// The capsfilter keeps negotiation in raw video, so `fakesink` never sees an
-/// audio stream from PipeWire.
-fn probe_caps(node_id: u32) -> Result<gst::Caps, StartError> {
+/// When `dmabuf` is set the pipeline only accepts DMABuf memory, which proves
+/// the source can stay zero-copy. The capsfilter keeps negotiation in raw
+/// video, so `fakesink` never sees an audio stream from PipeWire.
+fn probe_caps(node_id: u32, dmabuf: bool) -> Result<gst::Caps, StartError> {
     ensure_gst()?;
 
     let src = gst::ElementFactory::make("pipewiresrc")
@@ -328,8 +338,15 @@ fn probe_caps(node_id: u32) -> Result<gst::Caps, StartError> {
         .property("do-timestamp", true)
         .build()
         .map_err(|err| unavailable(format!("failed to create pipewiresrc: {err}")))?;
+    let filter_caps = if dmabuf {
+        gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .build()
+    } else {
+        gst::Caps::builder("video/x-raw").build()
+    };
     let filter = gst::ElementFactory::make("capsfilter")
-        .property("caps", gst::Caps::builder("video/x-raw").build())
+        .property("caps", filter_caps)
         .build()
         .map_err(|err| unavailable(format!("failed to create capsfilter: {err}")))?;
     let sink = gst::ElementFactory::make("fakesink")
@@ -387,14 +404,19 @@ fn run_probe(
 }
 
 /// Turn negotiated raw-video caps into the format reported by `probe`.
+///
+/// `zero_copy_hint` is set when the DMABuf probe succeeded; the caps feature
+/// is also checked so a source that advertises DMABuf in its caps is treated
+/// as zero-copy even when the probe used system memory.
 fn video_info_from_caps(
     caps: &gst::Caps,
     node_id: Option<u32>,
+    zero_copy_hint: bool,
 ) -> Result<VideoInputInfo, StartError> {
     let info = gst_video::VideoInfo::from_caps(caps)
         .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
 
-    if colorimetry_is_hdr(&info.colorimetry()) {
+    if caps_are_hdr(caps) {
         return Err(StartError::VideoHdrUnsupported);
     }
 
@@ -403,7 +425,7 @@ fn video_info_from_caps(
         height: info.height(),
         format: info.format().to_string(),
         node_id,
-        zero_copy: caps_use_dmabuf(caps),
+        zero_copy: zero_copy_hint || caps_have_dmabuf(caps),
     })
 }
 
@@ -422,11 +444,59 @@ fn colorimetry_is_hdr(colorimetry: &gst_video::VideoColorimetry) -> bool {
 }
 
 /// Whether any structure in `caps` carries the `memory:DMABuf` feature.
-fn caps_use_dmabuf(caps: &gst::Caps) -> bool {
+fn caps_have_dmabuf(caps: &gst::Caps) -> bool {
     (0..caps.size()).any(|index| {
         caps.features(index)
             .is_some_and(|features| features.contains("memory:DMABuf"))
     })
+}
+
+/// Whether any structure in `caps` describes an HDR signal.
+///
+/// Colorimetry is the canonical source of this information, but a structure
+/// can also carry a bare `transfer` field; both are checked so the helper is
+/// robust against partly-populated caps from platform sources.
+fn caps_are_hdr(caps: &gst::Caps) -> bool {
+    (0..caps.size()).any(|index| {
+        let Some(structure) = caps.structure(index) else {
+            return false;
+        };
+
+        let colorimetry_hdr = structure
+            .get::<&str>("colorimetry")
+            .ok()
+            .is_some_and(|value| {
+                value.parse::<gst_video::VideoColorimetry>().map_or_else(
+                    |_| colorimetry_name_is_hdr(value),
+                    |colorimetry| colorimetry_is_hdr(&colorimetry),
+                )
+            });
+        let transfer_hdr = structure
+            .get::<&str>("transfer")
+            .ok()
+            .is_some_and(transfer_name_is_hdr);
+
+        colorimetry_hdr || transfer_hdr
+    })
+}
+
+/// Fallback for colorimetry strings the parser rejects.
+fn colorimetry_name_is_hdr(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+
+    name.contains("bt2020")
+        || name.contains("bt2100")
+        || name.contains("smpte2084")
+        || name.contains("arib-std-b67")
+        || name.contains("hlg")
+}
+
+/// Whether a bare transfer-function field names PQ or HLG.
+fn transfer_name_is_hdr(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "smpte2084" | "pq" | "arib-std-b67" | "hlg" | "bt2100-pq" | "bt2100-hlg"
+    )
 }
 
 fn ensure_gst() -> Result<(), StartError> {
@@ -653,7 +723,7 @@ mod tests {
     fn caps_info_reports_dimensions_and_format() {
         gst::init().unwrap();
 
-        let info = video_info_from_caps(&raw_caps("BGRA"), Some(42)).unwrap();
+        let info = video_info_from_caps(&raw_caps("BGRA"), Some(42), false).unwrap();
 
         assert_eq!(
             info,
@@ -677,7 +747,7 @@ mod tests {
             .field("colorimetry", "bt2020")
             .build();
 
-        let error = video_info_from_caps(&caps, Some(42)).unwrap_err();
+        let error = video_info_from_caps(&caps, Some(42), false).unwrap_err();
 
         assert_eq!(error, StartError::VideoHdrUnsupported);
     }
@@ -721,10 +791,62 @@ mod tests {
             .field("height", 720i32)
             .build();
 
-        let info = video_info_from_caps(&caps, Some(42)).unwrap();
+        let info = video_info_from_caps(&caps, Some(42), false).unwrap();
 
         assert!(info.zero_copy);
-        assert!(!caps_use_dmabuf(&raw_caps("I420")));
+        assert!(!caps_have_dmabuf(&raw_caps("I420")));
+        assert!(
+            !video_info_from_caps(&raw_caps("I420"), Some(42), false)
+                .unwrap()
+                .zero_copy
+        );
+        assert!(
+            video_info_from_caps(&raw_caps("I420"), Some(42), true)
+                .unwrap()
+                .zero_copy
+        );
+    }
+
+    #[test]
+    fn caps_have_dmabuf_detects_the_dmabuf_feature() {
+        gst::init().unwrap();
+        let dmabuf = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .build();
+        let system_memory = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .build();
+
+        assert!(caps_have_dmabuf(&dmabuf));
+        assert!(!caps_have_dmabuf(&system_memory));
+    }
+
+    #[test]
+    fn caps_are_hdr_detects_bt2020_and_pq() {
+        gst::init().unwrap();
+        let bt2020 = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("colorimetry", "bt2020")
+            .build();
+        let pq = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("transfer", "smpte2084")
+            .build();
+        let sdr = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("colorimetry", "bt709")
+            .build();
+
+        assert!(caps_are_hdr(&bt2020));
+        assert!(caps_are_hdr(&pq));
+        assert!(!caps_are_hdr(&sdr));
     }
 
     #[test]
