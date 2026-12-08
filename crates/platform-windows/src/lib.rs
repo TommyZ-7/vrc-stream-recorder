@@ -8,6 +8,10 @@
 //! workspace still builds on Linux while the Windows modules are filled in by
 //! later tasks.
 
+pub mod spout;
+
+pub use spout::{SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender};
+
 /// Platform bundle for Windows.
 ///
 /// This is an empty shell until the paths, media, tray, and notification

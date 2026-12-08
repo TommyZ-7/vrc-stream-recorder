@@ -10,6 +10,7 @@ vrc-core = { path = "../core" }
 vrc-gstpipe = { path = "../gstpipe" }
 vrc-platform = { path = "../platform" }
 gstreamer.workspace = true
+gstreamer-video.workspace = true
 sysinfo = "0.33"
 
 [target.'cfg(windows)'.dependencies]
