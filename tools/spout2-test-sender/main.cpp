@@ -66,7 +66,7 @@ void print_usage(const char* program)
         "  --height <px>     Frame height (default: 1080)\n"
         "  --fps <n>         Frames per second (default: 60)\n"
         "  --seconds <n>     Run time in seconds; 0 = forever (default: 0)\n"
-        "  --check           Create the device/sender, send one frame, exit\n"
+        "  --check           Create the device/sender, validate LUID/shared handle, exit\n"
         "  --help            Show this help\n"
         "\n"
         "Exit codes: 0 success, 1 runtime failure, 2 invalid arguments.\n",
@@ -259,21 +259,22 @@ bool create_device(D3D11Context& context)
     return true;
 }
 
-void print_adapter_info(ID3D11Device* device)
+bool print_adapter_info(ID3D11Device* device)
 {
     IDXGIDevice* dxgi_device = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) || !dxgi_device) {
         std::fprintf(stderr, "[spout2-test-sender] could not query IDXGIDevice; adapter LUID unavailable\n");
-        return;
+        return false;
     }
 
     IDXGIAdapter* adapter = nullptr;
     if (FAILED(dxgi_device->GetAdapter(&adapter)) || !adapter) {
-        std::fprintf(stderr, "[spout2-test-sender] could not query DXGI adapter\n");
+        std::fprintf(stderr, "[spout2-test-sender] could not query DXGI adapter; adapter LUID unavailable\n");
         dxgi_device->Release();
-        return;
+        return false;
     }
 
+    bool ok = false;
     DXGI_ADAPTER_DESC desc{};
     if (SUCCEEDED(adapter->GetDesc(&desc))) {
         char name[256] = {};
@@ -286,12 +287,15 @@ void print_adapter_info(ID3D11Device* device)
             luid_high, luid_low, luid_high, luid_low);
         std::printf("[spout2-test-sender] adapter vendor=0x%04X device=0x%04X\n",
             desc.VendorId, desc.DeviceId);
+        ok = true;
     } else {
-        std::fprintf(stderr, "[spout2-test-sender] could not read DXGI adapter description\n");
+        std::fprintf(stderr, "[spout2-test-sender] could not read DXGI adapter description; "
+            "adapter LUID unavailable\n");
     }
 
     adapter->Release();
     dxgi_device->Release();
+    return ok;
 }
 
 bool probe_shared_texture(ID3D11Device* device, unsigned width, unsigned height)
@@ -311,16 +315,33 @@ bool probe_shared_texture(ID3D11Device* device, unsigned width, unsigned height)
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
     ID3D11Texture2D* texture = nullptr;
-    const HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
-    if (FAILED(hr) || !texture) {
+    const HRESULT create_result = device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(create_result) || !texture) {
         std::fprintf(stderr,
             "[spout2-test-sender] shared %ux%u BGRA texture creation failed: 0x%08lX; this "
             "adapter (often WARP) cannot act as a Spout sender\n",
-            width, height, static_cast<unsigned long>(hr));
+            width, height, static_cast<unsigned long>(create_result));
         return false;
     }
 
+    IDXGIResource* resource = nullptr;
+    HRESULT hr = texture->QueryInterface(IID_PPV_ARGS(&resource));
+    HANDLE shared_handle = nullptr;
+    if (SUCCEEDED(hr) && resource)
+        hr = resource->GetSharedHandle(&shared_handle);
+
+    if (resource)
+        resource->Release();
     texture->Release();
+
+    if (FAILED(hr) || !shared_handle) {
+        std::fprintf(stderr,
+            "[spout2-test-sender] shared texture has no usable share handle: 0x%08lX; this "
+            "adapter (often WARP) cannot act as a Spout sender\n",
+            static_cast<unsigned long>(hr));
+        return false;
+    }
+
     return true;
 }
 
@@ -416,9 +437,10 @@ public:
         return true;
     }
 
-    const char* name() const { return dx.GetName(); }
+    const char* name() { return dx.GetName(); }
     bool send(ID3D11Texture2D* texture) { return dx.SendTexture(texture); }
-    bool initialized() const { return dx.IsInitialized(); }
+    bool initialized() { return dx.IsInitialized(); }
+    HANDLE share_handle() { return dx.GetSenderHandle(); }
 
 private:
     spoutDX dx;
@@ -442,10 +464,17 @@ bool send_frame(ID3D11DeviceContext* context, SpoutSender& sender, ID3D11Texture
         return false;
     }
 
+    if (!sender.share_handle()) {
+        std::fprintf(stderr,
+            "[spout2-test-sender] Spout sender has no share handle; SendTexture did not create a "
+            "usable shared texture\n");
+        return false;
+    }
+
     return true;
 }
 
-int run_sender(const Options& options, D3D11Context& context)
+int run_sender(const Options& options, D3D11Context& context, bool adapter_luid_ok)
 {
     if (!probe_shared_texture(context.device, options.width, options.height))
         return 1;
@@ -462,8 +491,13 @@ int run_sender(const Options& options, D3D11Context& context)
     if (options.check) {
         std::printf("[spout2-test-sender] check: sending one %ux%u BGRA frame as '%s'\n",
             options.width, options.height, sender.name());
-        const bool ok = send_frame(context.context, sender, texture, options.width, options.height, 0);
-        if (ok) {
+        const bool sent = send_frame(context.context, sender, texture, options.width, options.height, 0);
+        if (!adapter_luid_ok) {
+            std::fprintf(stderr,
+                "[spout2-test-sender] check: adapter LUID unavailable; --check requires a usable "
+                "DXGI adapter LUID\n");
+        }
+        if (sent && adapter_luid_ok) {
             std::printf("[spout2-test-sender] check: OK\n");
         } else {
             std::printf("[spout2-test-sender] check: FAILED\n");
@@ -553,8 +587,8 @@ int main(int argc, char** argv)
         if (!create_device(context)) {
             exit_code = 1;
         } else {
-            print_adapter_info(context.device);
-            exit_code = run_sender(options, context);
+            const bool adapter_luid_ok = print_adapter_info(context.device);
+            exit_code = run_sender(options, context, adapter_luid_ok);
         }
     }
 

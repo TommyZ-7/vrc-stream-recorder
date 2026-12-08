@@ -36,6 +36,13 @@ spout2-test-sender.exe [options]
   --help            Show help
 ```
 
+`--check` creates the D3D11 device and prints/validates the adapter LUID, then
+probes a legacy shared texture with the same flags SpoutDX uses. Only when that
+probe yields a non-null share handle does it open the Spout sender and send one
+frame. It exits 0 only when the LUID is available, the probe and sender
+initialization succeed, and the sender exposes a non-null share handle. It does
+not loop.
+
 Examples:
 
 ```powershell
@@ -78,7 +85,7 @@ The tool falls back to the WARP software adapter when no D3D11 hardware device
 is available. WARP may not support the shared textures Spout requires, so
 `--check`/sending can fail there even though device creation succeeds. Before
 creating the sender, the tool probes the same legacy D3D11 shared-texture flags
-SpoutDX uses so WARP fails cleanly instead of reaching an unchecked SpoutDX
-failure path. This is why the Windows CI runtime check is `continue-on-error`;
-shared-texture and send behaviour must be accepted manually on the real AMD
-Windows 11 machine.
+SpoutDX uses and requires a non-null `IDXGIResource::GetSharedHandle`; this makes
+WARP fail cleanly instead of reaching an unchecked SpoutDX failure path. This
+is why the Windows CI runtime check is `continue-on-error`; shared-texture and
+send behaviour must be accepted manually on the real AMD Windows 11 machine.
