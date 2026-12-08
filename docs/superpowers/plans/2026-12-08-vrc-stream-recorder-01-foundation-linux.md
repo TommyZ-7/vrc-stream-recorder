@@ -550,7 +550,7 @@ git commit -m "feat: add Japanese and English locale loading"
 ### Task 4: Filename rendering, validation, and collision suffix
 
 **Files:**
-- Create: `crates/core/src/filename.rs`
+- Modify: `crates/core/src/filename.rs` (created with minimal `validate_template` in Task 1)
 - Modify: `crates/core/src/lib.rs`
 
 **Interfaces:**
@@ -558,6 +558,8 @@ git commit -m "feat: add Japanese and English locale loading"
 - Produces: `FilenameError` with `Empty`, `PathSeparator`, `ParentTraversal`, `InvalidCharacter(char)`, `ReservedName(String)`, `UnsupportedSpecifier`.
 
 - [ ] **Step 1: Write the failing tests**
+
+Extend the existing `#[cfg(test)] mod tests` in `filename.rs` with the tests below. Do not add a second test module and do not duplicate the Task 1 validation tests.
 
 ```rust
 #[cfg(test)]
@@ -619,6 +621,8 @@ Expected: FAIL.
 - `render_filename`: validate, format with `chrono`, append `.mp4` if the result lacks an extension (case-insensitive). Do not allow the final name to be empty.
 - `unique_path`: if the path doesn't exist, return it; otherwise split the extension and append `_001`.. `_999`; if all exist, continue to `_1000` up to 9999; return the first free. Do not create files.
 - Make `DEFAULT_TEMPLATE` equal `DEFAULT_FILENAME_TEMPLATE` from config or re-export.
+- Fix the Task 1 `split('.').next().unwrap_or(...)` unreachable fallback by using `split_once('.')`.
+- Update the module documentation to say numeric config enums are integers and the remaining enums are short strings.
 
 - [ ] **Step 4: Run tests**
 
