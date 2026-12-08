@@ -2205,15 +2205,31 @@ git commit -m "feat: split recording on input resolution changes"
 - Test: `crates/platform-linux/src/audio.rs`
 
 **Interfaces:**
-- Produces: `LinuxMicInput` (unit struct) implementing `AudioInput`; the source comes from `AudioSourceConfig.source`.
-- Produces: `list_input_devices() -> Result<Vec<AudioDevice>, PlatformError>` with `AudioDevice { id, name, is_default }`.
-- Produces: `build_mic_source(device: &str) -> gst::Element` using `pulsesrc device=<id>`; `"auto"` uses default `pulsesrc`.
+- Produces: `AudioDevice { id: String, name: String, is_default: bool }`.
+- Produces: `list_input_devices() -> Result<Vec<AudioDevice>, PlatformError>` using `gst::DeviceMonitor` with the `Audio/Source` class.
+  - `id` is the device's `node.name` property (the value `pulsesrc device=` accepts through PipeWire-Pulse); fall back to `display_name()` when absent.
+  - `name` is `display_name()`.
+  - `is_default` is the boolean `is-default` property, false when absent.
+  - Sort defaults first, then by name for stable UI output.
+- Produces: `LinuxMicInput` (unit struct) implementing `vrc_platform::audio::AudioInput`.
+- Produces: `build_mic_source(device: &str) -> Result<gst::Element, StartError>` using `pulsesrc`; set `device` only when `device != "auto"`; no property change for auto.
+- `probe`:
+  - For a named source, list devices and require an exact `id` match; otherwise return `StartError::AudioUnavailable` with the device id.
+  - For `auto`, run a short live pipeline `pulsesrc num-buffers=1 ! fakesink sync=false` with a 5s timeout; EOS -> available, error/timeout -> `AudioUnavailable`. If `pulsesrc` is missing, return `AudioUnavailable`.
+  - `AudioProbe { available: true, description }` on success; the description is the selected device name or "PulseAudio default microphone".
+- `build_src` returns `AudioSourceSpec { element, volume_db: cfg.volume_db, enabled: cfg.enabled, name: "mic", handle: None }`.
+- The controller still uses `FakeAudioInput` in its tests; Task 24 wires `LinuxMicInput` into the app.
 
 - [ ] **Step 1: Write the failing tests**
+
+`crates/platform-linux/src/audio.rs`:
 
 ```rust
 #[test]
 fn auto_device_builds_default_pulsesrc() {
+    if gst::ElementFactory::find("pulsesrc").is_none() {
+        return;
+    }
     let el = build_mic_source("auto").unwrap();
     assert_eq!(el.factory().unwrap().name(), "pulsesrc");
     assert_eq!(el.property::<Option<String>>("device"), None);
@@ -2221,50 +2237,80 @@ fn auto_device_builds_default_pulsesrc() {
 
 #[test]
 fn named_device_is_passed_through() {
+    if gst::ElementFactory::find("pulsesrc").is_none() {
+        return;
+    }
     let el = build_mic_source("alsa_input.usb-mic").unwrap();
     assert_eq!(el.property::<String>("device"), "alsa_input.usb-mic");
 }
 
 #[test]
-fn probe_reports_unavailable_when_no_source_exists() {
-    // Use a fake GstDeviceMonitor? Skip if pulsesrc/pipewire-pulse is unavailable.
+fn build_src_returns_mic_spec_with_volume_and_label() {
     if gst::ElementFactory::find("pulsesrc").is_none() {
         return;
     }
-    let input = LinuxMicInput;
-    let probe = input.probe(&AudioSourceConfig { enabled: true, source: "auto".into(), volume_db: 0.0 });
-    // On a headless CI runner there may be no mic; the result may be Err.
-    assert!(probe.is_ok() || matches!(probe, Err(StartError::AudioUnavailable(_))));
+    let cfg = AudioSourceConfig {
+        enabled: true,
+        source: "auto".into(),
+        volume_db: -6.0,
+    };
+    let spec = LinuxMicInput.build_src(&cfg).unwrap();
+    assert_eq!(spec.element.factory().unwrap().name(), "pulsesrc");
+    assert_eq!(spec.volume_db, -6.0);
+    assert!(spec.enabled);
+    assert_eq!(spec.name, "mic");
+}
+
+#[test]
+fn probe_auto_never_panics_without_an_audio_server() {
+    if gst::ElementFactory::find("pulsesrc").is_none() {
+        return;
+    }
+    let cfg = AudioSourceConfig {
+        enabled: true,
+        source: "auto".into(),
+        volume_db: 0.0,
+    };
+    let result = LinuxMicInput.probe(&cfg);
+    assert!(result.is_ok() || matches!(result, Err(StartError::AudioUnavailable(_))));
 }
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
 
 Run: `cargo test -p vrc-platform-linux audio::tests`
-Expected: FAIL.
+Expected: FAIL (module/functions do not exist).
 
 - [ ] **Step 3: Implement**
 
-- `list_input_devices`: `gst::DeviceMonitor::new()`, add filter `Audio/Source`, start, `devices()`, map `display_name`/`name`; default from `Device::is_default()` if available.
-- `LinuxMicInput::probe`: if `cfg.source != "auto"`, check the device list contains it; if not -> `AudioUnavailable`. If auto, run a short `pulsesrc num-buffers=1 ! fakesink` pipeline with a 5s timeout; on error -> `AudioUnavailable`.
-- `build_src`: `pulsesrc` with `device` property set only when not auto; add `audioconvert`/caps in the audio chain (the chain normalizes).
-- `AudioInput` trait implementation; `AudioSourceSpec { element, volume_db: cfg.volume_db, enabled: cfg.enabled, name: "mic", handle: None }`.
-- `LinuxVrchatInput` is Task 21; for now, controller tests use `TestAudioInput`.
+- `list_input_devices`: create `gst::DeviceMonitor`, add an `Audio/Source` filter, `start()`, collect `monitor.devices()`, map properties, sort defaults first then name, `stop()`.
+- `LinuxMicInput::probe` and `build_mic_source` as described. Map monitor/start errors to `PlatformError::Io(std::io::Error::other(...))`; map `pulsesrc` errors to `StartError::AudioUnavailable`.
+- For `auto`, use a 5s `gst::ClockTime`; wait for `EOS` or `ERROR`; set the probe pipeline to NULL in all paths.
+- `lib.rs`: add `pub mod audio;` and re-export `AudioDevice`, `LinuxMicInput`, `build_mic_source`, `list_input_devices`.
+- Use the existing `vrc_platform::audio` types; do not change their contracts. SPDX header; comments and test names English.
 
 - [ ] **Step 4: Run tests**
 
 Run: `cargo test -p vrc-platform-linux audio::tests`
-Expected: PASS (device tests; probe may be skipped).
+Expected: PASS (device tests; probe may be skipped or unavailable on a headless runner).
+
+Run: `cargo test -p vrc-platform-linux`
+Expected: PASS (existing tests unchanged).
+
+Run: `cargo fmt --check`
+Expected: PASS.
+
+Run: `cargo clippy -p vrc-platform-linux --all-targets -- -D warnings`
+Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/platform-linux/src/audio.rs crates/platform-linux/src/lib.rs crates/platform/src
+git add crates/platform-linux/src/audio.rs crates/platform-linux/src/lib.rs
 git commit -m "feat: add Linux microphone input"
 ```
 
 ---
-
 ### Task 21: Linux VRChat app audio capture via PipeWire virtual sink
 
 **Files:**
