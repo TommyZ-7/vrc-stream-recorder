@@ -1743,6 +1743,7 @@ git commit -m "feat: add recording engine with fMP4 finalization"
 
 **Files:**
 - Create: `crates/app/Cargo.toml`
+- Create: `crates/app/src/lib.rs`
 - Create: `crates/app/src/main.rs`
 - Create: `crates/app/src/controller.rs`
 - Create: `crates/app/src/snapshot.rs`
@@ -1756,7 +1757,7 @@ git commit -m "feat: add recording engine with fMP4 finalization"
 - Produces: `Controller::new(deps: ControllerDeps) -> Controller`, `Controller::handle(&mut self, cmd: Command) -> Vec<SideEffect>`, `Controller::snapshot(&self) -> AppSnapshot`.
 - Produces: `ControllerDeps { config, paths, video: Box<dyn VideoInput>, vrchat_audio: Box<dyn AudioInput>, mic_audio: Box<dyn AudioInput>, engine: Box<dyn vrc_gstpipe::engine::RecordingEngine>, notifier: Box<dyn Notifier>, osc: Box<dyn OscSink>, clock: Box<dyn Clock>, disk: Box<dyn DiskSpace> }`.
 - Produces: `SideEffect { Notify(Notification), OscRecord(bool), Chatbox(String), SnapshotChanged, ShowSettings, OpenFolder(std::path::PathBuf), Quit }`.
-- Produces in `vrc-platform`: `AudioSourceConfig { enabled: bool, source: String, volume_db: f32 }`, `AudioProbe`, `AudioInput`, `Notifier`, `Notification`, `OscSink`, `Clock`, `DiskSpace`.
+- Produces in `vrc-platform`: `AudioSourceSpec` (moved from `vrc-gstpipe`), `AudioSourceConfig { enabled: bool, source: String, volume_db: f32 }`, `AudioProbe`, `AudioInput`, `Notifier`, `Notification`, `OscSink`, `Clock`, `DiskSpace`, `SystemClock`, `RealDiskSpace`.
 
 The controller API will be used by the UI/tray tasks. Keep it synchronous for testability; the app shell runs it in a thread.
 
@@ -1816,7 +1817,7 @@ Expected: FAIL.
   2. Set `Starting(CheckVideo)`.
   3. `video.probe()`; on error -> fail.
   4. Build `AudioSourceConfig` for VRChat and mic from `config.audio`; if enabled, call `vrchat_audio.probe()` / `mic_audio.probe()`; if unavailable -> fail. Disabled sources are skipped. If both disabled, proceed with silence.
-  5. Disk: `disk.available(output_dir)`; require `threshold + 1 GiB`; else fail. Ensure output dir exists/creatable.
+  5. Resolve the output directory (`config.output.dir` or `paths.default_videos_dir()`), create it, then call `disk.available(&output_dir)`; require `threshold + 1 GiB`; else fail with `DiskSpaceLow`.
   6. Plan: `RecordingPlan::from_config(&config, now, output_dir).with_source_size(info.width, info.height)`.
   7. Encoder: `resolve_encoders(&config.output, &info, platform)`; if empty -> `EncoderUnavailable` (manual) / `Other` (auto).
   8. Build `StartRequest` with `video.build_src(&info)`, `audio = build_audio_tracks(vrchat_spec, mic_spec, layout)` (disabled sources are omitted and the track builder substitutes silence), and `encoders`.
@@ -1827,13 +1828,16 @@ Expected: FAIL.
   - If not Recording -> ignore (or if Starting, set cancel flag; Plan 1 can reject stop during Starting with a notification "開始処理中").
   - State Stopping(reason); call `engine.stop`; on success State Idle, effects OscRecord(false), Chatbox(stop) only for user/OSC/UI origins (not AppExit/Auto), Notify finalize error if any.
   - On error: State Error, Notify finalize error, OscRecord(false).
-- `Controller::handle(SaveConfig)`: validate; update config; apply safe fields; if recording and pipeline-affecting fields changed, keep them for next recording (the controller stores `pending_config`). For Plan 1, store config; UI disabled fields later.
+- `Controller::handle(SaveConfig)`: validate; on invalid, return `Notify(Other(...))` and keep the old config. On valid, atomically persist to `<paths.config_dir()>/config.toml` with `Config::save_atomic`; on save failure, return `Notify(Other(...))` and keep the old config; on success, update `self.config` and return `SnapshotChanged`. This closes the design §11.1 persistence requirement. Add a test that saves a changed `Language::Ja` and loads it back from the fake config directory.
 - `Controller::handle(ShowSettings)`: return `SideEffect::ShowSettings`; the app shell opens/focuses the window.
 - `Controller::handle(OpenOutputFolder)`: return `SideEffect::OpenFolder(resolved output dir)`; the app shell calls `AppPaths::open_folder`.
 - `Controller::handle(CheckUpdate)` / `handle(ApplyUpdate)`: no-op in Plan 1; Plan 3 replaces them with the updater.
 - `Controller::handle(Quit)`: if recording, stop with AppExit; return `SideEffect::Quit`.
+- `Controller::handle(Tick)`: do nothing unless `State::Recording`. Drain engine events. On `EngineEvent::Error(detail)`, emit `Notify(Other(detail))`, then auto-stop with `StopOrigin::Auto(StopReason::PipelineError)` and return those stop effects. On stop success the state is `Idle` with `OscRecord(false)` and no chatbox; on stop failure it is the normal finalize `Error`. Do not leave the real engine active behind `State::Error`. This moves engine-error auto-stop from Task 18 into Task 17; Task 18 still owns input-loss/disk watchdog and unexpected EOS handling.
 - `Controller::snapshot` clones `AppSnapshot`.
-- `AudioSourceSpec` construction from platform `AudioInput::build_src`; define these traits in `vrc-platform`:
+- Resolve user-facing controller strings with `Language::resolve(config.system.language, sys_locale::get_locale().as_deref())` and `I18n`; add `sys-locale` to `crates/app/Cargo.toml`. Do not call `I18n::new(Auto)` directly: that normalizes to English.
+- Add locale keys in both `crates/core/locales/en.toml` and `ja.toml`: `notify.already_recording`, `notify.busy`, `notify.invalid_config`. Use them for double-start, stop-while-starting/quit-busy, and invalid-config notifications. Chatbox start/stop and these notification bodies must follow the configured/OS language. Add a controller unit test for `localized_text(Language::Auto, Some("ja_JP.UTF-8"), "chatbox.start")` returning the Japanese string.
+- `AudioSourceSpec` construction from platform `AudioInput::build_src`. **Dependency ruling:** `vrc-gstpipe` already depends on `vrc-platform` for `VideoInputInfo`, so `vrc-platform` must not depend on `vrc-gstpipe`. Move the `AudioSourceSpec` struct from `vrc-gstpipe::audio` into `vrc-platform::audio`; `vrc-gstpipe::audio` re-exports it with `pub use vrc_platform::audio::AudioSourceSpec;`. Define these traits in `vrc-platform`:
 ```rust
 pub struct AudioSourceConfig { pub enabled: bool, pub source: String, pub volume_db: f32 }
 pub struct AudioProbe { pub available: bool, pub description: String }
@@ -1855,18 +1859,25 @@ pub trait DiskSpace: Send + Sync {
     fn available(&self, path: &std::path::Path) -> Result<u64, PlatformError>;
 }
 ```
-`vrc-platform` depends on `vrc-gstpipe` for `AudioSourceSpec` and `StartError`; `vrc-gstpipe` must not depend on `vrc-platform` (no cycle).
+`vrc-gstpipe` depends on `vrc-platform` for `AudioSourceSpec` and `VideoInputInfo`; `vrc-platform` must not depend on `vrc-gstpipe` (no cycle). `vrc-platform` also gains `fs2 = "0.4"` for `RealDiskSpace`.
 - `Notification::summary_key()` maps to locale keys; `Notification::InputLost` -> `notify.input_lost`, etc.
 - `SystemClock` and `RealDiskSpace` live in `vrc-platform`; `FakeClock` / `FakeDisk` live in `vrc-test-support`.
-- `TestAudioInput` implements `AudioInput` and returns an `audiotestsrc`-based `AudioSourceSpec`; it can be set unavailable.
+- `crates/test-support/src/fake.rs` exports:
+  - `FakeVideoInput` (cloneable, shared state; `set_missing(bool)`; `probe` returns 1280x720 I420 or `VideoUnavailable`; `build_src` returns a live `videotestsrc`; `last_new_frame` returns `None`).
+  - `FakeAudioInput` (cloneable, constructed with a `&'static str` label; `set_available(bool)`; `probe` returns `AudioProbe`; `build_src` returns an `audiotestsrc`-based `AudioSourceSpec` with the configured volume and label).
+  - `FakePaths` (`new(PathBuf)`; implements `AppPaths` with config/cache/runtime/default-videos under the root; `open_folder` is a no-op).
+  - `FakeNotifier` (records `Notification` values), `FakeOsc` (records `set_record` and `chatbox` calls), `FakeClock` (`new(Instant)`, returns that instant), `FakeDisk` (`with_gb(f64)`, `set_gb(f64)`; means GiB for the threshold math).
+- `vrc-test-support` gains `vrc-core` and `vrc-platform` dependencies. Do not add `vrc-gstpipe`.
 - `TestHarness`:
-  - temp dir, `TestVideoInput` (feature), `TestAudioInput`, `FakeEngine` (implements `RecordingEngine`, increments `start_calls` / `stop_calls`, returns a `RecordingSession` with a temp path), `FakeNotifier`, `FakeOsc`, `FakeClock`, `FakeDisk`.
-  - `FakeEngine` state is shared via `Arc<Mutex<FakeEngineState>>`; the harness keeps a handle to read counters.
-  - `TestVideoInput::set_missing(true)`.
-  - `TestAudioInput` returns an `audiotestsrc` `AudioSourceSpec`.
-  - Use `#[cfg(feature = "test-source")]` on the test harness or a `test-support` crate.
-  - The end-to-end test (Task 26) uses a `RealHarness` with `GstEngine` instead of `FakeEngine`.
-- The controller test needs the engine to actually record; use test sources. Run 6s? For start/stop test, start then immediately stop; fMP4 may have no fragment but bytes >0. The controller test can assert state/effects, not file playability. The engine test covers playability. For start failure no file.
+  - temp dir, `FakeVideoInput`, `FakeAudioInput` (both from `vrc-test-support::fake`), `FakeEngine` (implements `RecordingEngine`, increments `start_calls` / `stop_calls`, returns a `RecordingSession` with a temp path), `FakeNotifier`, `FakeOsc`, `FakeClock`, `FakeDisk`, `FakePaths`.
+  - `FakeEngine` state is shared via `Arc<Mutex<FakeEngineState>>`; the harness keeps a handle to read counters. **Do not put `FakeEngine` in `vrc-test-support`**: that would require `vrc-gstpipe` and create a dev-dependency cycle (`vrc-gstpipe` dev-depends on `vrc-test-support`). Define it in the app test file.
+  - `FakeVideoInput::set_missing(true)`.
+  - `FakeAudioInput` returns an `audiotestsrc` `AudioSourceSpec`; use distinct source labels (`vrchat`, `mic`).
+  - `FakePaths::new(temp_root)`; it implements `AppPaths` over the temp root.
+  - The controller test uses `FakeEngine`, not a real pipeline. It asserts state/effects; Task 26 uses a real `GstEngine` for end-to-end playability.
+  - `FakeDisk` reports at least 10 GiB; config sets `system.disk_threshold_gb = 1`.
+  - Run the focused test with `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`.
+- `host_platform()` is app-local: `Platform::Windows` on Windows, otherwise `Platform::Linux`; it is passed to `resolve_encoders`.
 
 - [ ] **Step 4: Run tests**
 
@@ -1953,7 +1964,7 @@ Expected: FAIL.
   - `VideoInput::frame_counter() -> Option<u64>` or `last_new_frame() -> Option<Instant>`; use `Instant` and `Clock::now() -> Instant`. FakeClock can return `base + offset` where base is a real Instant captured at construction; advance adds a Duration; `Instant + Duration` works. So `Clock::now() -> Instant` is fine. `FakeClock { base: Instant, offset: Duration }`; `now = base + offset`; `advance` adds. Good.
   - `VideoInput::last_new_frame() -> Option<Instant>`; the platform implementation maps the GStreamer source's last-new-frame to `Instant`. For `spout2src`, use a shared `Mutex<Option<Instant>>` updated when a new frame arrives; for pipewiresrc, a pad probe updates it. `PipeWireVideoInput` can expose an `Arc<Mutex<Option<Instant>>>` set by the source element's probe? The source element is created in `build_src`; the probe can be attached there. For the test source, set it when a buffer flows. For controller tests, a fake video input lets us set it. The integration path can use `SystemClock`.
 - Disk check: on start, store `last_disk_check = now`; on tick, if `now - last_disk_check >= 2s`, check available; if `< threshold GB`, auto-stop.
-- Engine events: on `EngineEvent::Error`, auto-stop with `StopReason::PipelineError` (or `AudioLost` if the failing element is an audio source), notify `Notification::Other`, OSC false. On unexpected `Eos`, same. Do not auto-resume.
+- Engine events: Task 17 now auto-stops on `EngineEvent::Error` with `StopReason::PipelineError`, notifies, writes OSC false, and guards `Tick` to `State::Recording`. Keep that behavior. On unexpected `Eos`, also auto-stop; do not auto-resume.
 - Auto-stop function: call `engine.stop(reason)`; state Idle; effects Notify(reason), OscRecord(false), no chatbox; set `last_error`? Auto-stop is not Error; tray shows Idle with a notification. Requirement state "エラー表示" for errors; input loss/disk are auto stops. Keep Idle + notification.
 - If stop fails, set Error and notify finalize error + auto-stop notification? Choose: notify finalize error.
 - Tick must not run when not Recording.
