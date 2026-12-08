@@ -14,6 +14,7 @@ use vrc_core::config::{
 };
 use vrc_core::i18n::I18n;
 use vrc_core::state::AppSnapshot;
+use vrc_diagnostics::Diagnostics;
 
 use crate::model::{Field, SettingsModel, UiAction};
 use crate::theme;
@@ -29,6 +30,9 @@ pub struct UiDeps {
     pub i18n: Arc<RwLock<I18n>>,
     pub focus_requested: Arc<AtomicBool>,
     pub context: Arc<Mutex<Option<egui::Context>>>,
+    /// Shared diagnostics ring buffer. Task 24 builds this alongside its
+    /// logger installation and passes the same handle here.
+    pub diagnostics: Arc<Diagnostics>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,25 +53,34 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
-    /// Create the window with the default configuration.
+    /// Create the window with [`Config::default`].
     ///
-    /// Prefer [`SettingsApp::new_with_config`] or
-    /// [`run_settings_with_config`] when the shell already has a loaded
-    /// configuration.
+    /// **Important:** this fixed constructor cannot see the shell's loaded
+    /// configuration. Task 24 must call [`SettingsApp::new_with_config`] (or
+    /// [`run_settings_with_config`]) so opening and saving the window does not
+    /// replace the user's settings with defaults.
     pub fn new(cc: &eframe::CreationContext<'_>, deps: UiDeps) -> SettingsApp {
-        Self::new_with_config(cc, deps, Config::default())
+        Self::with_context(&cc.egui_ctx, deps, Config::default(), false)
     }
 
     /// Create the window with an explicit configuration draft.
+    ///
+    /// This is the constructor the application shell should use via
+    /// [`run_settings_with_config`].
     pub fn new_with_config(
         cc: &eframe::CreationContext<'_>,
         deps: UiDeps,
         config: Config,
     ) -> SettingsApp {
-        Self::with_context(&cc.egui_ctx, deps, config)
+        Self::with_context(&cc.egui_ctx, deps, config, true)
     }
 
-    fn with_context(ctx: &egui::Context, deps: UiDeps, config: Config) -> SettingsApp {
+    fn with_context(
+        ctx: &egui::Context,
+        deps: UiDeps,
+        config: Config,
+        apply_language: bool,
+    ) -> SettingsApp {
         install_fonts(ctx);
         theme::apply(ctx);
 
@@ -81,12 +94,14 @@ impl SettingsApp {
             .read()
             .map(|snapshot| snapshot.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        let language =
-            Language::resolve(config.system.language, sys_locale::get_locale().as_deref());
-        deps.i18n
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_language(language);
+        if apply_language {
+            let language =
+                Language::resolve(config.system.language, sys_locale::get_locale().as_deref());
+            deps.i18n
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_language(language);
+        }
 
         let mut model = SettingsModel::new(config, snapshot.state.is_recording());
         model.set_snapshot(&snapshot);
@@ -115,6 +130,7 @@ impl SettingsApp {
             .map(|snapshot| snapshot.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
         self.model.set_snapshot(&snapshot);
+        self.model.set_diagnostics(self.deps.diagnostics.snapshot());
     }
 
     fn header(&mut self, ctx: &egui::Context, i18n: &I18n) {
@@ -197,19 +213,6 @@ impl SettingsApp {
     }
 
     fn central(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
-        if !self.model.errors.is_empty() {
-            egui::CollapsingHeader::new(
-                egui::RichText::new(i18n.t("settings.errors.heading")).color(theme::ERROR),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                for error in &self.model.errors {
-                    ui.monospace(format!("{}: {}", error.field, error.message));
-                }
-            });
-            ui.add_space(4.0);
-        }
-
         let tab = self.tab;
         ui.horizontal_wrapped(|ui| {
             tab_button(
@@ -237,12 +240,27 @@ impl SettingsApp {
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| match tab {
-                Tab::Output => self.output_tab(ui, i18n),
-                Tab::Audio => self.audio_tab(ui, i18n),
-                Tab::Osc => self.osc_tab(ui, i18n),
-                Tab::System => self.system_tab(ui, i18n),
-                Tab::Diagnostics => self.diagnostics_tab(ui, i18n),
+            .show(ui, |ui| {
+                if !self.model.errors.is_empty() {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(i18n.t("settings.errors.heading")).color(theme::ERROR),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for error in &self.model.errors {
+                            ui.monospace(format!("{}: {}", error.field, error.message));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                match tab {
+                    Tab::Output => self.output_tab(ui, i18n),
+                    Tab::Audio => self.audio_tab(ui, i18n),
+                    Tab::Osc => self.osc_tab(ui, i18n),
+                    Tab::System => self.system_tab(ui, i18n),
+                    Tab::Diagnostics => self.diagnostics_tab(ui, i18n),
+                }
             });
     }
 
@@ -634,15 +652,15 @@ impl SettingsApp {
 
         ui.add_space(8.0);
         ui.separator();
+        let diagnostics = self.model.diagnostics.clone();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n.t("settings.diagnostics.details")).strong());
             if ui.button(i18n.t("settings.diagnostics.copy")).clicked() {
-                let text = self.diagnostics_text(i18n);
-                ui.ctx().copy_text(text);
+                ui.ctx().copy_text(diagnostics.clone());
             }
         });
 
-        let mut details = self.model.diagnostics.clone();
+        let mut details = diagnostics;
         ui.add(
             egui::TextEdit::multiline(&mut details)
                 .desired_rows(8)
@@ -674,35 +692,6 @@ impl SettingsApp {
                 }
             }
         });
-    }
-
-    fn diagnostics_text(&self, i18n: &I18n) -> String {
-        let mut text = format!(
-            "{}: {}\n",
-            i18n.t("settings.diagnostics.state"),
-            i18n.t(&self.model.state_label)
-        );
-        if let Some(resolved) = &self.model.resolved_path {
-            text.push_str(&format!(
-                "{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n",
-                i18n.t("settings.diagnostics.video"),
-                resolved.video,
-                i18n.t("settings.diagnostics.convert"),
-                resolved.convert,
-                i18n.t("settings.diagnostics.encoder"),
-                resolved.encoder,
-                i18n.t("settings.diagnostics.cpu_fallback"),
-                yes_no(i18n, resolved.cpu_fallback),
-                i18n.t("settings.diagnostics.zero_copy"),
-                yes_no(i18n, resolved.zero_copy),
-            ));
-        }
-        if !self.model.diagnostics.is_empty() {
-            text.push('\n');
-            text.push_str(&self.model.diagnostics);
-            text.push('\n');
-        }
-        text
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
@@ -746,12 +735,18 @@ impl eframe::App for SettingsApp {
     }
 }
 
-/// Open the settings window with the default configuration.
+/// Open the settings window with [`Config::default`].
+///
+/// **Important:** this fixed entry point cannot see the shell's loaded
+/// configuration. Task 24 must call [`run_settings_with_config`]; using this
+/// function would show defaults and could overwrite the real config on save.
 pub fn run_settings(deps: UiDeps) -> Result<(), eframe::Error> {
     run_settings_with_config(deps, Config::default())
 }
 
 /// Open the settings window with an explicit configuration draft.
+///
+/// This is the preferred entry point for the application shell (Task 24).
 pub fn run_settings_with_config(deps: UiDeps, config: Config) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -863,15 +858,19 @@ mod tests {
     use chrono::Local;
     use crossbeam_channel::unbounded;
     use eframe::egui;
-    use vrc_core::config::{Config, Language};
+    use log::Level;
+    use vrc_core::config::{Config, Fps, Language};
     use vrc_core::i18n::I18n;
     use vrc_core::plan::RecordingPlan;
     use vrc_core::state::{AppSnapshot, RecordingSession, ResolvedPath, State};
+    use vrc_diagnostics::Diagnostics;
 
     use super::{SettingsApp, Tab, UiAction, UiDeps, format_elapsed, install_fonts};
 
     fn test_deps() -> (UiDeps, crossbeam_channel::Receiver<UiAction>) {
         let (actions, receiver) = unbounded();
+        let diagnostics = Arc::new(Diagnostics::new(16));
+        diagnostics.push(Level::Info, "test", "settings diagnostics line");
         let deps = UiDeps {
             snapshot: Arc::new(RwLock::new(AppSnapshot {
                 resolved: Some(ResolvedPath {
@@ -888,6 +887,7 @@ mod tests {
             i18n: Arc::new(RwLock::new(I18n::new(Language::En))),
             focus_requested: Arc::new(AtomicBool::new(false)),
             context: Arc::new(Mutex::new(None)),
+            diagnostics,
         };
         (deps, receiver)
     }
@@ -951,7 +951,7 @@ mod tests {
         let (deps, _actions) = test_deps();
         let mut config = Config::default();
         config.system.language = Language::Ja;
-        let mut app = SettingsApp::with_context(&ctx, deps, config);
+        let mut app = SettingsApp::with_context(&ctx, deps, config, true);
 
         for tab in [
             Tab::Output,
@@ -967,12 +967,80 @@ mod tests {
     }
 
     #[test]
+    fn supplied_non_default_config_survives_window_construction() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        let mut config = Config::default();
+        config.output.fps = Fps::Fps30;
+        config.output.dir = "/tmp/vrc-ui-custom-output".into();
+        config.osc.listen_port = 9101;
+        config.system.language = Language::Ja;
+
+        let mut app = SettingsApp::with_context(&ctx, deps, config.clone(), true);
+        assert_eq!(app.model.draft, config);
+        assert_eq!(
+            app.deps
+                .i18n
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .language(),
+            Language::Ja,
+            "the supplied config's language must reach the shared I18n"
+        );
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        assert_eq!(
+            app.model.draft, config,
+            "rendering must not replace the supplied configuration"
+        );
+    }
+
+    #[test]
+    fn default_construction_preserves_the_shells_i18n() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        deps.i18n
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_language(Language::Ja);
+
+        let app = SettingsApp::with_context(&ctx, deps, Config::default(), false);
+
+        assert_eq!(app.model.draft, Config::default());
+        assert_eq!(
+            app.deps
+                .i18n
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .language(),
+            Language::Ja,
+            "the default-config path must not overwrite the shell's language"
+        );
+    }
+
+    #[test]
+    fn diagnostics_ring_buffer_is_loaded_into_the_model() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+
+        app.tab = Tab::Diagnostics;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+
+        assert!(
+            app.model.diagnostics.contains("settings diagnostics line"),
+            "{}",
+            app.model.diagnostics
+        );
+    }
+
+    #[test]
     fn pending_language_switch_updates_i18n() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
         let mut config = Config::default();
         config.system.language = Language::En;
-        let mut app = SettingsApp::with_context(&ctx, deps, config);
+        let mut app = SettingsApp::with_context(&ctx, deps, config, true);
 
         app.pending_language = Some(Language::Ja);
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
@@ -988,14 +1056,14 @@ mod tests {
     }
 
     #[test]
-    fn recording_state_renders_locked_fields_and_elapsed_header() {
+    fn recording_state_renders_output_and_audio_with_elapsed_header() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
         *deps
             .snapshot
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = recording_snapshot();
-        let mut app = SettingsApp::with_context(&ctx, deps, Config::default());
+        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
 
         for tab in [Tab::Output, Tab::Audio] {
             app.tab = tab;

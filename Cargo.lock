@@ -3931,8 +3931,10 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "eframe",
+ "log",
  "sys-locale",
  "vrc-core",
+ "vrc-diagnostics",
 ]
 
 [[package]]

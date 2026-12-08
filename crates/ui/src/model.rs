@@ -62,9 +62,7 @@ impl Field {
     fn is_pipeline_field(self) -> bool {
         matches!(
             self,
-            Field::OutputDir
-                | Field::FilenameTemplate
-                | Field::Fps
+            Field::Fps
                 | Field::ResolutionCap
                 | Field::ColorRange
                 | Field::Bitrate
@@ -102,10 +100,15 @@ pub struct SettingsModel {
     pub recording: bool,
     pub state_label: String,
     pub resolved_path: Option<ResolvedPath>,
+    /// Combined snapshot summary and recent diagnostics ring-buffer lines.
     pub diagnostics: String,
     pub update: Option<String>,
     /// Start time of the current recording, used for the elapsed-time header.
     pub started_at: Option<DateTime<Local>>,
+    /// Technical snapshot summary (error details, resolved elements, output).
+    summary: String,
+    /// Recent lines captured from the diagnostics ring buffer.
+    log_text: String,
     last_saved: Config,
 }
 
@@ -128,6 +131,8 @@ impl SettingsModel {
             diagnostics: String::new(),
             update: None,
             started_at: None,
+            summary: String::new(),
+            log_text: String::new(),
             last_saved: config,
         }
     }
@@ -161,12 +166,29 @@ impl SettingsModel {
         }
     }
 
-    /// Update the recording flag used for field gating.
+    /// Update the recording flag used for field gating and the matching
+    /// recording/idle state label. Snapshots override the label with precise
+    /// starting/stopping/error states.
     pub fn set_recording(&mut self, recording: bool) {
         self.recording = recording;
+        self.state_label = if recording {
+            "settings.state.recording"
+        } else {
+            "settings.state.idle"
+        }
+        .to_string();
         if !recording {
             self.started_at = None;
         }
+    }
+
+    /// Replace the diagnostic log text taken from the shared ring buffer.
+    ///
+    /// Snapshot summaries and log text are combined; a snapshot refresh never
+    /// clears the ring-buffer text.
+    pub fn set_diagnostics(&mut self, log_text: String) {
+        self.log_text = log_text;
+        self.rebuild_diagnostics();
     }
 
     /// Apply the latest application snapshot.
@@ -186,12 +208,22 @@ impl SettingsModel {
             State::Recording(session) => Some(session.started_at),
             _ => None,
         };
-        self.diagnostics = build_diagnostics(snapshot);
+        self.summary = build_diagnostics(snapshot);
+        self.rebuild_diagnostics();
     }
 
     /// Whether `field` may be edited in the current recording state.
     pub fn is_pipeline_field_enabled(&self, field: Field) -> bool {
         !self.recording || !field.is_pipeline_field()
+    }
+
+    fn rebuild_diagnostics(&mut self) {
+        self.diagnostics = match (self.summary.is_empty(), self.log_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => self.summary.clone(),
+            (true, false) => self.log_text.clone(),
+            (false, false) => format!("{}\n\n{}", self.summary, self.log_text),
+        };
     }
 }
 
@@ -223,10 +255,12 @@ mod tests {
 
     use chrono::Local;
     use crossbeam_channel::unbounded;
+    use log::Level;
     use vrc_core::config::{Config, Fps, Language};
     use vrc_core::i18n::I18n;
     use vrc_core::plan::RecordingPlan;
     use vrc_core::state::{AppSnapshot, RecordingSession, ResolvedPath, State};
+    use vrc_diagnostics::Diagnostics;
 
     use super::*;
 
@@ -270,8 +304,14 @@ mod tests {
         m.set_recording(true);
         assert!(!m.is_pipeline_field_enabled(Field::Fps));
         assert!(!m.is_pipeline_field_enabled(Field::Encoder));
+        assert!(m.is_pipeline_field_enabled(Field::OutputDir));
+        assert!(m.is_pipeline_field_enabled(Field::FilenameTemplate));
         assert!(m.is_pipeline_field_enabled(Field::DiskThreshold));
         assert!(m.is_pipeline_field_enabled(Field::Language));
+        assert_eq!(m.state_label, "settings.state.recording");
+        m.set_recording(false);
+        assert!(m.is_pipeline_field_enabled(Field::Fps));
+        assert_eq!(m.state_label, "settings.state.idle");
     }
 
     #[test]
@@ -291,8 +331,6 @@ mod tests {
         m.set_recording(true);
 
         for field in [
-            Field::OutputDir,
-            Field::FilenameTemplate,
             Field::Fps,
             Field::ResolutionCap,
             Field::ColorRange,
@@ -309,6 +347,8 @@ mod tests {
         }
 
         for field in [
+            Field::OutputDir,
+            Field::FilenameTemplate,
             Field::AudioEnabled,
             Field::OscEnabled,
             Field::OscPorts,
@@ -407,6 +447,22 @@ mod tests {
         assert!(m.resolved_path.is_none());
         assert!(m.update.is_none());
         assert!(m.started_at.is_none());
+    }
+
+    #[test]
+    fn diagnostics_ring_buffer_survives_snapshot_refresh() {
+        let diag = Diagnostics::new(8);
+        diag.push(Level::Warn, "gst", "dropped frame");
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.set_diagnostics(diag.snapshot());
+
+        m.set_snapshot(&recording_snapshot());
+        assert!(m.diagnostics.contains("dropped frame"), "{}", m.diagnostics);
+        assert!(m.diagnostics.contains("vah264enc"), "{}", m.diagnostics);
+
+        m.set_snapshot(&AppSnapshot::default());
+        assert!(m.diagnostics.contains("dropped frame"), "{}", m.diagnostics);
+        assert!(!m.diagnostics.contains("vah264enc"), "{}", m.diagnostics);
     }
 
     #[test]
