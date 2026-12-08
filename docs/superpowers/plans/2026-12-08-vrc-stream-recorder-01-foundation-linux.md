@@ -1999,82 +1999,148 @@ git commit -m "feat: auto-stop on input loss and low disk space"
 - Modify: `crates/gstpipe/src/video.rs`
 - Modify: `crates/gstpipe/src/engine.rs`
 - Modify: `crates/app/src/controller.rs`
+- Modify: `crates/test-support/src/fake.rs`
 - Test: `crates/app/tests/controller_split.rs`
 
 **Interfaces:**
-- Produces: `EngineEvent::ResolutionChanged { width: u32, height: u32 }`.
-- Produces: `GstEngine::split(&mut self, req: StartRequest) -> Result<RecordingSession, StartError>`; stops the current file (EOS) and starts a new one.
-- Produces: `Controller` handles `ResolutionChanged` by stopping/starting, keeping state Recording, OSC true, no chatbox.
+- `VideoChain` adds `resolution: Arc<Mutex<Option<(u32, u32)>>>` and `blocked: Arc<AtomicBool>`.
+- `build_video_chain` keeps the existing frame probe but now parses the source pad's current caps on each buffer. The first width/height initializes `resolution`; a later change updates it, sets `blocked`, and drops that buffer. Every subsequent buffer while `blocked` is dropped; when the caps change again while blocked, update `resolution` to the latest value before dropping, so only the newest resolution is used.
+- `last_frame` is updated only for accepted buffers (not dropped ones).
+- `GstEngine::poll_events` emits `EngineEvent::ResolutionChanged { width, height }` once when the active pipeline's latest resolution differs from `last_resolution`. The first observed resolution seeds `last_resolution` without an event.
+- `GstEngine::split` keeps its existing signature: stop with `StopReason::ResolutionSplit`, start the new request, and return the new session with `split_index = previous + 1`. The new pipeline gets a fresh video source and audio bin.
+- `Controller` stores the start `VideoInputInfo` and the resolved encoder candidates. On `ResolutionChanged`, it builds a fresh `StartRequest`:
+  - clone the active session's `RecordingPlan`, call `with_source_size(width, height)`, and set `started_at = chrono::Local::now()`;
+  - build a new video source with `video.build_src(&info)` using the unchanged format/node/zero-copy fields and the new width/height;
+  - build new audio tracks from the active session's `AudioPlan` (not the current config), using the platform audio inputs and `build_audio_tracks`;
+  - reuse the stored encoder candidates.
+- On split success: state stays `Recording` with the new session, `resolved` updates, `video_info` updates, both watchdog timestamps reset, and the only effect is `SnapshotChanged`. Do not emit `OscRecord`, `Chatbox`, or a `Start`/`Stop` notification.
+- On split failure: stop the old pipeline if it is still active, then use the normal start-error path (`Error` kind `Start`, `Notify(StartFailed)`, `OscRecord(false)`, `SnapshotChanged`). No chatbox.
+- `FakeVideoInput` becomes a real test source:
+  - shared `resolution: Arc<Mutex<(u32, u32)>>` (default 1920x1080), `last_frame`, and a current-source `frame_count`;
+  - `build_src` returns a bin with `videotestsrc is-live=true ! capsfilter` at the current resolution, installs a fresh frame counter for that source, and attaches a buffer probe that updates `last_frame` and increments the counter; `frame_count()` returns the current source's count;
+  - `change_resolution(width, height)` updates the shared resolution and the currently built capsfilter, so the running source renegotiates;
+  - `probe` returns the current resolution; `last_new_frame` remains available.
+  Existing controller tests must still pass; their fake video source is not run through a real pipeline.
+- `RealHarness` in `controller_split.rs` uses the real `GstEngine`, `FakeVideoInput`, two `FakeAudioInput`s, `FakePaths`, `FakeNotifier`, `FakeOsc`, `FakeClock`, and `FakeDisk`. Config: temp output dir, `filename_template = "split"`, `EncoderId::X264`, `disk_threshold_gb = 1`, `osc.chatbox = false`. Initial source resolution 1920x1080.
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Write the failing tests**
 
-Use an `appsrc`-based test video source that pushes 1080p frames, then changes caps to 720p. The test uses `RealHarness` (real `GstEngine` + `TestVideoInput`), so it produces actual files. The test harness exposes `TestVideoInput::change_resolution(1280, 720)`, which triggers the pad probe. The controller receives `EngineEvent::ResolutionChanged` on the next `Tick` and splits.
+`crates/app/tests/controller_split.rs`:
 
 ```rust
 #[test]
 fn resolution_change_splits_files_and_keeps_recording_state() {
     let mut h = RealHarness::new();
     h.controller.handle(Command::Start { origin: StartOrigin::Tray });
+    h.wait_for_frame();
+    h.controller.handle(Command::Tick); // seed the engine's initial resolution
+    assert_eq!(h.output_files().len(), 1);
+
     h.video.change_resolution(1280, 720);
-    h.controller.handle(Command::Tick);
-    h.controller.handle(Command::Tick);
+    h.wait_for_files(2);
+
     let snapshot = h.controller.snapshot();
-    assert!(matches!(snapshot.state, State::Recording(_)));
-    assert_eq!(h.output_files().len(), 2);
-    assert!(h.osc.events().contains(&true));
-    assert!(h.osc.events().iter().filter(|v| **v == true).count() >= 1);
-    assert!(h.osc.chatbox_messages().is_empty());
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 1);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    let files = h.output_files();
+    assert_eq!(files.len(), 2);
+    assert!(ffprobe_json(&files[0])["streams"][0]["codec_name"] == "h264");
+    assert!(ffprobe_json(&files[1])["streams"][0]["codec_name"] == "h264");
+    assert_eq!(ffprobe_json(&files[0])["streams"][0]["width"], 1920);
+    assert_eq!(ffprobe_json(&files[1])["streams"][0]["width"], 1280);
+
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
+}
+
+#[test]
+fn two_resolution_changes_produce_three_playable_files() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start { origin: StartOrigin::Tray });
+    h.wait_for_frame();
+    h.controller.handle(Command::Tick);
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_files(2);
+    h.wait_for_frame();
+    h.controller.handle(Command::Tick);
+
+    h.video.change_resolution(960, 540);
+    h.wait_for_files(3);
+
+    let snapshot = h.controller.snapshot();
+    let State::Recording(session) = &snapshot.state else {
+        panic!("expected Recording, got {:?}", snapshot.state);
+    };
+    assert_eq!(session.split_index, 2);
+    assert_eq!(h.osc.record_calls(), vec![true]);
+    assert!(h.osc.chatbox_calls().is_empty());
+
+    let files = h.output_files();
+    assert_eq!(files.len(), 3);
+    for path in &files {
+        assert_eq!(ffprobe_json(path)["streams"][0]["codec_name"], "h264");
+    }
+
+    h.controller.handle(Command::Stop { origin: StopOrigin::Tray });
     for path in h.output_files() {
-        let json = ffprobe_json(&path);
-        assert_eq!(json["streams"][0]["codec_name"], "h264");
+        assert_eq!(
+            ffprobe_json(&path)["streams"][0]["codec_name"],
+            "h264"
+        );
     }
 }
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+`RealHarness` helpers:
+- `output_files()` scans the output directory for `.mp4` and sorts by filename.
+- `wait_for_frame()` loops `Tick` every 50ms until `video.frame_count() > 0` or 5s. `build_src` resets the current-source counter, so this also waits for the new source after a split.
+- `wait_for_files(n)` loops `Tick` every 50ms until `output_files().len() >= n` or 15s; panic with the state and current files on timeout.
+- `wait_for_frame` / `wait_for_files` call `controller.handle(Command::Tick)` so the controller processes `ResolutionChanged`.
+- The harness calls `vrc_gstpipe::init()` before constructing the engine/sources.
+
+- [ ] **Step 2: Run tests to verify they fail**
 
 Run: `cargo test -p vrc-app --test controller_split -- --test-threads=1`
-Expected: FAIL.
+Expected: FAIL (no split / second file timeout).
 
 - [ ] **Step 3: Implement**
 
-- In `build_video_chain`, attach a pad probe to the source element's src pad (or the chain's input pad):
-  - On `GstEvent::Caps`, parse width/height; if different from the last seen and a callback is set, call `on_resolution_changed(width, height)`.
-  - Return `GST_PAD_PROBE_DROP` for buffers while a shared `AtomicBool` `blocked` is true.
-  - The engine sets the callback to push `EngineEvent::ResolutionChanged` into an `mpsc` queue; controller polls.
-- `GstEngine` stores `blocked` and the callback; `split`:
-  1. Set `blocked = true`.
-  2. `stop(StopReason::ResolutionSplit)` (EOS, finalize).
-  3. The controller builds a fresh `StartRequest` for the new resolution: new video source element and a new `AudioTrackSet` (a GStreamer bin cannot be moved from the old pipeline to the new one).
-  4. Render a new filename with `std::time::SystemTime` now / `Local`; unique path.
-  5. Build a new pipeline with the new source size and plan; start.
-  6. `blocked = false` for the new pipeline.
-  7. Return new session with `split_index + 1`.
-- The controller on `EngineEvent::ResolutionChanged`:
-  - If state Recording, set `Starting(BuildPipeline)`? The requirement says keep Recording; internally use `Stopping(ResolutionSplit)` then `Recording`. The UI should not show Stopping? It may briefly. Use a `splitting` flag; keep snapshot state Recording with the existing session until new file starts. On failure -> Error, notify, OSC false.
-  - Call `engine.split` with the same plan and source config. Do not emit OscRecord(true/false) or chatbox.
-  - Update snapshot path/start time; keep state Recording.
-- The test's `TestVideoInput` must expose a source whose caps can change. Use `appsrc` in `test-support`:
-  - `TestVideoInput` holds an `appsrc` element and a handle `TestVideoHandle` with `push_frame()` / `change_resolution()`.
-  - `build_src` returns the appsrc; the handle pushes caps and frames on a timer thread. This is more work but necessary for split tests and watchdog tests.
-  - Alternative: use `videotestsrc` and change its `pattern`? No caps change.
-  - Implement a `test-support::TestVideoSource` with `appsrc is-live=true` and a background thread pushing 30fps frames at the current resolution; `change_resolution` updates caps and pushes a caps event. Use `appsrc.push_buffer`.
-- `PipeWireVideoInput` real implementation attaches the same caps probe; `last_new_frame` updates on buffers.
+- `video.rs`: add the `resolution`/`blocked` fields; update `attach_frame_probe` to parse `pad.current_caps()` width/height on `PadProbeType::BUFFER`. Return `GstPadProbeReturn::Drop` while blocked and on the first buffer of a changed resolution; update `resolution` to the latest caps even while blocked; update `last_frame` only when the buffer is accepted. Keep the existing h264 caps and conversion logic unchanged.
+- `engine.rs`: `build_candidate`/`build_and_play` return the `VideoChain` resolution Arc; store it on `ActivePipeline` with `last_resolution`; `poll_events` emits one `ResolutionChanged` when the latest differs from `last_resolution`, then updates it. `split` captures the old `split_index`, calls `stop(StopReason::ResolutionSplit)`, calls `start(req)`, sets the new session's `split_index` and the active pipeline's session to old + 1.
+- `controller.rs`: add `video_info: Option<VideoInputInfo>` and `encoders: Vec<ResolvedEncoder>`; set them on a successful start, clear them on start failure/stop. In `tick`, handle `ResolutionChanged` after `EngineEvent::Error`: call a `split_resolution(width, height)` helper. The helper builds the new request as described, calls `engine.split`, and on success updates the state without OSC/chatbox effects. On preparation failure, stop the old recording with `StopOrigin::Auto(StopReason::ResolutionSplit)` (discard those effects) and use `fail_start`; on `engine.split` failure, use `fail_start` directly because the engine has already stopped/finalized the old file.
+- `fake.rs`: implement the resolution-changeable live source described in Interfaces. Keep the existing `set_missing` behavior and `build_src` signature. The fake's capsfilter must be stored behind `Arc<Mutex<Option<gst::Element>>>` so `change_resolution` can update a running source. `build_src` replaces the current frame counter with a fresh `Arc<AtomicU64>`; the probe holds that Arc, and `frame_count()` reads the current one. Also expose `change_resolution(width, height)` and `frame_count() -> u64`.
+- Keep the split test's config `osc.chatbox = false`; the split path itself must not emit chatbox or OSC changes.
 
-- [ ] **Step 4: Run test**
+- [ ] **Step 4: Run tests**
 
 Run: `cargo test -p vrc-app --test controller_split -- --test-threads=1`
-Expected: PASS (2 files, both H.264, state Recording, no chatbox).
+Expected: PASS (2 tests, 2 and 3 playable files).
+
+Run: `cargo test -p vrc-app --test controller_start_stop -- --test-threads=1`
+Expected: PASS (15 existing tests).
+
+Run: `cargo test -p vrc-gstpipe`
+Expected: PASS (video/engine tests unchanged).
+
+Run: `cargo fmt --check`
+Expected: PASS.
+
+Run: `cargo clippy -p vrc-gstpipe -p vrc-app -p vrc-test-support --all-targets -- -D warnings`
+Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/gstpipe/src/video.rs crates/gstpipe/src/engine.rs crates/app/src/controller.rs crates/test-support crates/app/tests/controller_split.rs
+git add crates/gstpipe/src/video.rs crates/gstpipe/src/engine.rs crates/app/src/controller.rs crates/test-support/src/fake.rs crates/app/tests/controller_split.rs
 git commit -m "feat: split recording on input resolution changes"
 ```
 
 ---
-
 ### Task 20: Linux microphone audio input
 
 **Files:**
