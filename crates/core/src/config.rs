@@ -2,8 +2,10 @@
 
 //! Configuration model, validation, and atomic persistence.
 //!
-//! The on-disk format is TOML with a schema version. Enum values are stored as
-//! short strings so that the file stays readable and forward-compatible.
+//! The on-disk format is TOML with a schema version. Numeric enums (`fps`,
+//! `resolution_cap`, `track_layout`) are stored as bare integers; the remaining
+//! enums are stored as short strings so that the file stays readable and
+//! forward-compatible.
 
 use std::path::Path;
 
