@@ -31,6 +31,28 @@ pub struct VideoChain {
     /// Set when the source resolution changed; every later buffer is dropped
     /// until the pipeline is restarted at the new size.
     pub blocked: Arc<AtomicBool>,
+    /// Removes the source-pad probe when this chain is dropped.
+    pub probe: VideoProbe,
+}
+
+/// Owns one source-pad probe for exactly one video chain.
+///
+/// The source element is reused across encoder candidates. Dropping a failed
+/// chain must remove its probe, otherwise its `blocked` flag could drop every
+/// buffer before the next candidate's probe sees it.
+pub struct VideoProbe {
+    source: gst::Element,
+    id: Option<gst::PadProbeId>,
+}
+
+impl Drop for VideoProbe {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            if let Some(pad) = self.source.static_pad("src") {
+                pad.remove_probe(id);
+            }
+        }
+    }
 }
 
 /// Conversion strategy inserted between the source and the encoder.
@@ -76,7 +98,7 @@ pub fn build_video_chain(
     let last_frame = Arc::new(Mutex::new(None));
     let resolution = Arc::new(Mutex::new(None));
     let blocked = Arc::new(AtomicBool::new(false));
-    attach_frame_probe(&src, &last_frame, &resolution, &blocked)?;
+    let probe_source = src.clone();
 
     let mut elements = Vec::new();
     elements.push(src);
@@ -143,11 +165,14 @@ pub fn build_video_chain(
     bin.add_pad(&ghost)
         .map_err(|err| pipeline_error(format!("failed to export the video chain: {err}")))?;
 
+    let probe = attach_frame_probe(&probe_source, &last_frame, &resolution, &blocked)?;
+
     Ok(VideoChain {
         bin,
         last_frame,
         resolution,
         blocked,
+        probe,
     })
 }
 
@@ -221,7 +246,7 @@ fn attach_frame_probe(
     last_frame: &Arc<Mutex<Option<Instant>>>,
     resolution: &Arc<Mutex<Option<(u32, u32)>>>,
     blocked: &Arc<AtomicBool>,
-) -> Result<(), StartError> {
+) -> Result<VideoProbe, StartError> {
     let pad = src
         .static_pad("src")
         .ok_or_else(|| pipeline_error("video source has no static `src` pad"))?;
@@ -229,19 +254,23 @@ fn attach_frame_probe(
     let last_frame = Arc::clone(last_frame);
     let resolution = Arc::clone(resolution);
     let blocked = Arc::clone(blocked);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, _info| {
-        if let Some((width, height)) = pad.current_caps().as_ref().and_then(source_resolution) {
-            if drop_for_resolution(&resolution, &blocked, width, height) {
-                return gst::PadProbeReturn::Drop;
+    let id = pad
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, _info| {
+            if let Some((width, height)) = pad.current_caps().as_ref().and_then(source_resolution) {
+                if drop_for_resolution(&resolution, &blocked, width, height) {
+                    return gst::PadProbeReturn::Drop;
+                }
             }
-        }
 
-        store_frame_time(&last_frame);
-        gst::PadProbeReturn::Ok
+            store_frame_time(&last_frame);
+            gst::PadProbeReturn::Ok
+        })
+        .ok_or_else(|| pipeline_error("failed to attach a frame probe to the video source"))?;
+
+    Ok(VideoProbe {
+        source: src.clone(),
+        id: Some(id),
     })
-    .ok_or_else(|| pipeline_error("failed to attach a frame probe to the video source"))?;
-
-    Ok(())
 }
 
 /// Width and height carried by `caps`, when it describes fixed raw video.
@@ -321,5 +350,47 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, StartError::PipelineError(_)));
+    }
+
+    #[test]
+    fn dropping_a_chain_removes_its_blocked_source_probe() {
+        crate::init().unwrap();
+        let plan =
+            RecordingPlan::from_config(&Config::default(), chrono::Local::now(), Path::new("/tmp"))
+                .with_source_size(1280, 720);
+        let encoder = ENCODERS
+            .iter()
+            .find(|encoder| encoder.id == EncoderId::X264)
+            .unwrap();
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", false)
+            .property("num-buffers", 1i32)
+            .build()
+            .unwrap();
+
+        let chain = build_video_chain(src.clone(), &plan, encoder, Platform::Linux).unwrap();
+        chain.blocked.store(true, Ordering::SeqCst);
+        drop(chain);
+
+        // Reuse the same source. A stale blocked probe would drop its only
+        // buffer and the pipeline would never reach EOS.
+        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&src, &sink]).unwrap();
+        gst::Element::link_many([&src, &sink]).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let bus = pipeline.bus().unwrap();
+        let message = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(5),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("reused source should deliver its buffer");
+        assert_eq!(
+            message.type_(),
+            gst::MessageType::Eos,
+            "the dropped chain must remove its blocked probe"
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 }

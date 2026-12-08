@@ -27,6 +27,7 @@ const LINUX_REQUIRED: &[&str] = &[
     "volume",
     "audiodynamic",
     "audiotestsrc",
+    "pulsesrc",
     "h264parse",
     "aacparse",
     "mp4mux",
@@ -168,6 +169,7 @@ mod tests {
     fn required_elements_are_listed_per_platform() {
         assert!(required_elements(Platform::Linux).contains(&"mp4mux"));
         assert!(required_elements(Platform::Linux).contains(&"pipewiresrc"));
+        assert!(required_elements(Platform::Linux).contains(&"pulsesrc"));
         assert!(required_elements(Platform::Windows).contains(&"wasapi2src"));
     }
 

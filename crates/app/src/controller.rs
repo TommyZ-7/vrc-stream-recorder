@@ -536,59 +536,64 @@ impl Controller {
             return Vec::new();
         };
         let plan = session.plan.clone();
-        let Some(mut video_info) = self.video_info.clone() else {
+        let Some(stored_info) = self.video_info.clone() else {
             return self.split_preparation_failed(StartError::Other(
                 "the video input info is unavailable".into(),
             ));
         };
         let encoders = self.encoders.clone();
-
-        video_info.width = width;
-        video_info.height = height;
         let audio_plan = plan.audio.clone();
-        let mut new_plan = plan.with_source_size(width, height);
-        new_plan.started_at = chrono::Local::now();
+        let video_input = self.video.as_ref();
+        let vrchat_input = self.vrchat_audio.as_ref();
+        let mic_input = self.mic_audio.as_ref();
+        let mut latest_info: Option<VideoInputInfo> = None;
 
-        let prepared = (|| {
-            let video = self.video.build_src(&video_info)?;
-            let vrchat_cfg = audio_source_config(
-                audio_plan.vrchat_enabled,
-                audio_plan.vrchat_source.clone(),
-                audio_plan.vrchat_volume_db,
-            );
-            let mic_cfg = audio_source_config(
-                audio_plan.mic_enabled,
-                audio_plan.mic_source.clone(),
-                audio_plan.mic_volume_db,
-            );
-            let vrchat = if vrchat_cfg.enabled {
-                Some(self.vrchat_audio.build_src(&vrchat_cfg)?)
-            } else {
-                None
+        // `GstEngine::split_deferred` stops the old pipeline before calling
+        // this closure, so the re-probe sees the source after finalization
+        // instead of trusting a resolution event that may already be stale.
+        let result = {
+            let mut build = || -> Result<StartRequest, StartError> {
+                let info = video_input.probe()?;
+                let mut new_plan = plan.clone().with_source_size(info.width, info.height);
+                new_plan.started_at = chrono::Local::now();
+                let video = video_input.build_src(&info)?;
+
+                let vrchat_cfg = audio_source_config(
+                    audio_plan.vrchat_enabled,
+                    audio_plan.vrchat_source.clone(),
+                    audio_plan.vrchat_volume_db,
+                );
+                let mic_cfg = audio_source_config(
+                    audio_plan.mic_enabled,
+                    audio_plan.mic_source.clone(),
+                    audio_plan.mic_volume_db,
+                );
+                let vrchat = if vrchat_cfg.enabled {
+                    Some(vrchat_input.build_src(&vrchat_cfg)?)
+                } else {
+                    None
+                };
+                let mic = if mic_cfg.enabled {
+                    Some(mic_input.build_src(&mic_cfg)?)
+                } else {
+                    None
+                };
+                let audio = build_audio_tracks(vrchat, mic, audio_plan.track_layout)?;
+
+                latest_info = Some(info);
+                Ok(StartRequest {
+                    plan: new_plan,
+                    video,
+                    audio,
+                    encoders: encoders.clone(),
+                    platform: host_platform(),
+                })
             };
-            let mic = if mic_cfg.enabled {
-                Some(self.mic_audio.build_src(&mic_cfg)?)
-            } else {
-                None
-            };
-            let audio = build_audio_tracks(vrchat, mic, audio_plan.track_layout)?;
-            Ok::<_, StartError>((video, audio))
-        })();
-
-        let (video, audio) = match prepared {
-            Ok(prepared) => prepared,
-            Err(err) => return self.split_preparation_failed(err),
+            self.engine.split_deferred(&mut build)
         };
+        let latest_info = latest_info.unwrap_or(stored_info);
 
-        let request = StartRequest {
-            plan: new_plan,
-            video,
-            audio,
-            encoders: encoders.clone(),
-            platform: host_platform(),
-        };
-
-        match self.engine.split(request) {
+        match result {
             Ok(session) => {
                 log::info!(
                     "split: recording continues at {} (split_index={})",
@@ -598,13 +603,14 @@ impl Controller {
                 self.last_error = None;
                 self.resolved = Some(session.resolved.clone());
                 self.state = State::Recording(session);
-                self.video_info = Some(video_info);
+                self.video_info = Some(latest_info);
                 self.encoders = encoders;
                 let now = self.clock.now();
                 self.last_frame_at = Some(now);
                 self.last_disk_check = Some(now);
                 vec![SideEffect::SnapshotChanged]
             }
+            Err(err) if self.engine.is_recording() => self.split_preparation_failed(err),
             Err(err) => self.fail_start(err),
         }
     }

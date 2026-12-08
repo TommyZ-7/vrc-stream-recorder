@@ -1380,7 +1380,7 @@ Expected: FAIL with `build_video_chain` not defined.
     - bitrate = plan.bitrate_kbps
     - keyframe: `key-int-max` = fps*2 for X264/VA; `gop-size` = fps*2 for Nv/Vulkan.
     - `x264enc`: `bframes=0`, `speed-preset=veryfast`, `tune=zerolatency`? Tune zerolatency can lower quality; use `speed-preset=veryfast`, `bframes=0`, `rc-lookahead=0`.
-    - `vah264enc`: `rate-control=vbr`? The default cbr; requirement says average VBR. Set `rate-control=4` (vbr) for VA. For x264 default ABR. For hardware, set `rate-control` if property exists and enum contains `vbr`; use property introspection? Simpler: set `vah264enc rate-control=4`, `amfh264enc rate-control=2` (vbr), `qsvh264enc rate-control=2` (vbr), `nvh264enc rc-mode=2`? Need enum values; avoid setting hardware rate-control in Plan 1 except VA. Plan 2 handles Windows. For VA, set `rate-control=4` (VBR) and `target-percentage=100`? VBR target = bitrate; max = bitrate*100/66; okay.
+    - `vah264enc`: `rate-control=vbr`, `target-percentage=100`, `key-int-max`, `bitrate`. `nvh264enc`: `rc-mode=vbr` (before bitrate), `gop-size`, `bitrate`. `vulkanh264enc`: `rate-control=vbr` (before bitrate), `idr-period`, `bitrate`. Setting `bitrate` without VBR does not honor the target on Vulkan/NVENC. Windows hardware rate-control remains Plan 2.
   - Build everything inside a `gst::Bin` with a ghost `src` pad. The bin owns the source and the converter/encoder chain.
   - Add a pad probe on the source element's src pad that updates `last_frame` on every buffer. Task 19 adds the caps-change blocking probe.
   - Return `VideoChain { bin, last_frame }`.

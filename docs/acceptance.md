@@ -83,7 +83,7 @@ Windows の実装・実機受け入れは Plan 2、配布パッケージと自�
 
 - 実 VRChat + Spout2PW の `VRCSender1` 映像入力
 - PipeWire の VRChat アプリ音声キャプチャ（実 VRChat の再生ストリーム）
-- AMD VAAPI / NVIDIA NVENC / Intel QSV / Vulkan Video の実録画と画質
+- AMD VAAPI / NVIDIA NVENC / Intel QSV (Windows) / Vulkan Video の実録画と画質
 - 2160p60 / H.264 level 5.2 / full range の VUI
 - HDR 入力の開始失敗と通知
 - 実デスクトップでのトレイメニュー、通知、設定画面のフォーカス

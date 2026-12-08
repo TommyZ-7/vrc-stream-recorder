@@ -121,6 +121,67 @@ fn va_properties_enable_vbr_and_full_target() {
 }
 
 #[test]
+fn vulkan_properties_enable_vbr_before_bitrate() {
+    vrc_gstpipe::init().unwrap();
+    if gst::ElementFactory::find("vulkanh264enc").is_none() {
+        return;
+    }
+    let spec = ENCODERS
+        .iter()
+        .find(|e| e.factory == "vulkanh264enc")
+        .unwrap();
+    let el = element("vulkanh264enc", &[]);
+    if el.find_property("rate-control").is_none() {
+        return;
+    }
+
+    let plan = plan_1080p60();
+    apply_encoder_properties(&el, spec, &plan).unwrap();
+    assert_eq!(el.property::<u32>("bitrate"), 10_000);
+    assert_eq!(el.property::<u32>("idr-period"), 120);
+
+    let rate_control = el
+        .property_value("rate-control")
+        .transform::<String>()
+        .expect("rate-control should be readable as a string")
+        .get::<String>()
+        .unwrap();
+    assert!(
+        rate_control == "vbr" || rate_control == "Variable bitrate",
+        "vulkanh264enc must use VBR so bitrate is honored, got {rate_control}"
+    );
+}
+
+#[test]
+fn nvenc_properties_enable_vbr_before_bitrate() {
+    vrc_gstpipe::init().unwrap();
+    if gst::ElementFactory::find("nvh264enc").is_none() {
+        return;
+    }
+    let spec = ENCODERS.iter().find(|e| e.factory == "nvh264enc").unwrap();
+    let el = element("nvh264enc", &[]);
+    if el.find_property("rc-mode").is_none() {
+        return;
+    }
+
+    let plan = plan_1080p60();
+    apply_encoder_properties(&el, spec, &plan).unwrap();
+    assert_eq!(el.property::<u32>("bitrate"), 10_000);
+    assert_eq!(el.property::<i32>("gop-size"), 120);
+
+    let rc_mode = el
+        .property_value("rc-mode")
+        .transform::<String>()
+        .expect("rc-mode should be readable as a string")
+        .get::<String>()
+        .unwrap();
+    assert!(
+        rc_mode == "vbr" || rc_mode == "Variable Bit Rate",
+        "nvh264enc must use VBR so bitrate is honored, got {rc_mode}"
+    );
+}
+
+#[test]
 fn probe_failure_is_encoder_init_failed() {
     vrc_gstpipe::init().unwrap();
     static FAKE_SPEC: EncoderSpec = EncoderSpec {
@@ -130,6 +191,8 @@ fn probe_failure_is_encoder_init_failed() {
         bitrate_unit: BitrateUnit::Kbps,
         keyframe_property: Some("key-int-max"),
         gop_property: None,
+        rate_control_property: None,
+        rate_control_value: None,
         hardware: false,
         zero_copy: false,
         platform: Platform::All,

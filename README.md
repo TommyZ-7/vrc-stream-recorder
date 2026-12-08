@@ -35,7 +35,7 @@ sudo apt install -y \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-pipewire \
+  gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
   libpipewire-0.3-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
   libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \

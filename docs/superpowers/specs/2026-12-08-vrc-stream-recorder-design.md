@@ -33,6 +33,7 @@ VRChat の Stream Camera 映像（Spout2）と VRChat 音声・マイク音声�
 4. **§14.1 / §15 コード署名**: 今回はコード署名を実施しない。Windows SmartScreen の警告が出る可能性がある。CI に証明書 Secret を追加すれば署名できるフックを残す。
 5. **§6 音声の既定**: 要件書に明記漏れ。VRChat 音声・マイクの両方を既定で有効とする。
 6. **GStreamer バージョン**: アプリは GStreamer 1.24 の API でビルドし、1.24 以降のランタイムで動作する。Windows は 1.28 を同梱、Arch はシステムの 1.28、Ubuntu 24.04 の deb / AppImage は 1.24 を利用する。`vulkanh264enc` はランタイムが 1.28 以降かつ対応ドライバのときだけ自動選択候補に加わる。
+7. **§2.3 Linux Intel QSV**: 要件書は Linux の Intel ゼロコピー経路として `qsvh264enc` を挙げるが、本設計では Linux の Intel / AMD ゼロコピー経路を VAAPI (`vah264enc`) とし、QSV は Windows 専用とする（§8.3 の表）。Linux 向け `qsvh264enc` は Plan 1 では実装しない。この相違は承認済みの設計判断として扱う。
 
 ### 2.2 検証上の制約
 
@@ -399,7 +400,8 @@ Mic source ────┘                                                      
 - 手動モード:
   - 指定エンコーダだけを試す。失敗したら開始失敗。別エンコーダへフォールバックしない。
 - 診断に「映像入力 → 変換 → エンコーダ」「ゼロコピー / CPU フォールバック」を表示する。CPU フォールバックは録画開始ごとに通知しない。
-- エンコーダのプロパティは `gst-inspect` のメタデータを実行時に調べ、存在するものだけ設定する。単位の違いは `EncoderSpec` で吸収する。
+- エンコーダのプロパティは `gst-inspect` のメタデータを実行時に調べ、存在するものだけ設定する。単位の違いは `EncoderSpec` で吸収する。`vulkanh264enc` は既定の CQP ではビットレートを守らないため `rate-control=vbr` を、`nvh264enc` は `rc-mode=vbr` を、それぞれ bitrate より先に設定する。`vah264enc` も `rate-control=vbr` と `target-percentage=100` を使う。
+- Linux では QSV (`qsvh264enc`) を使わない。Intel / AMD の Linux ゼロコピー経路は VAAPI (`vah264enc`) とする（§2.1-7）。
 
 ### 8.4 ファイル出力
 

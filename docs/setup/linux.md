@@ -65,7 +65,7 @@ sudo apt install -y \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  gstreamer1.0-pipewire \
+  gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
   libpipewire-0.3-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
   libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
@@ -74,8 +74,9 @@ sudo apt install -y \
 ```
 
 `gstreamer1.0-pipewire` は `pipewiresrc` を提供します。`libpipewire-0.3-dev`
-だけでは GStreamer の PipeWire プラグインは入りません。`clang` /
-`libclang-dev` は `pipewire-sys` の bindgen に必要です。
+だけでは GStreamer の PipeWire プラグインは入りません。`gstreamer1.0-pulseaudio`
+はマイク入力に使う `pulsesrc` を提供します（`gstreamer1.0-plugins-good` には
+含まれません）。`clang` / `libclang-dev` は `pipewire-sys` の bindgen に必要です。
 
 Ubuntu 24.04 のパッケージ版 Rust は edition 2024 / Rust 1.85 に足りないため、
 rustup でツールチェーンを導入します。
@@ -299,7 +300,8 @@ PulseAudio mic: Ryzen HD Audio Controller Digital Microphone
 ```
 
 - `Missing` が空なら必須要素は揃っています。空でない場合は不足要素を
-  インストールしてください。
+  インストールしてください。`pulsesrc` が不足する場合は Ubuntu では
+  `gstreamer1.0-pulseaudio`、Arch では `gst-plugins-good` を確認してください。
 - `Optional` はハードウェア encoder など任意の要素です。空でなくても
   録画できます。
 - `Encoders` に `x264enc` があれば CPU フォールバックできます。

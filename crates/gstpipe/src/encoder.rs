@@ -137,6 +137,13 @@ pub fn apply_encoder_properties(
     spec: &EncoderSpec,
     plan: &RecordingPlan,
 ) -> Result<(), StartError> {
+    // Select a bitrate-targeting rate-control mode before the bitrate itself;
+    // Vulkan's default is CQP and NVENC's default may be constant quality, so
+    // setting `bitrate` alone would not honor the recording plan.
+    if let (Some(property), Some(value)) = (spec.rate_control_property, spec.rate_control_value) {
+        set_property_from_str_if_present(element, spec, property, value)?;
+    }
+
     set_required_property(element, spec, spec.bitrate_property, plan.bitrate_kbps)?;
 
     let keyframe_interval = plan.fps.as_u32() * 2;
@@ -158,7 +165,6 @@ pub fn apply_encoder_properties(
     }
 
     if spec.id == EncoderId::Va {
-        set_property_from_str_if_present(element, spec, "rate-control", "vbr")?;
         set_property_if_present(element, spec, "target-percentage", 100u32)?;
     }
 
