@@ -35,6 +35,9 @@ enum Conversion {
     Va,
     /// `videoconvert ! videoscale ! videorate` producing NV12.
     Nv,
+    /// `videoconvert ! videoscale ! videorate ! vulkanupload` producing Vulkan
+    /// image memory.
+    Vulkan,
     /// `d3d11convert` producing D3D11 memory.
     D3d11,
 }
@@ -44,6 +47,10 @@ enum Conversion {
 /// `src` is owned by the returned bin. The bin exposes a ghost `src` pad with
 /// caps `video/x-h264, profile=high, stream-format=avc, alignment=au` so the
 /// caller can link it directly to `mp4mux`.
+///
+/// `platform` is the runtime host platform: it selects the Windows-specific
+/// converter path. [`Platform::All`] is not a host and uses the non-Windows
+/// converter chain.
 pub fn build_video_chain(
     src: gst::Element,
     plan: &RecordingPlan,
@@ -83,6 +90,15 @@ pub fn build_video_chain(
             elements.push(make_element("videoscale")?);
             elements.push(make_element("videorate")?);
         }
+        Conversion::Vulkan => {
+            elements.push(make_element("videoconvert")?);
+            elements.push(make_element("videoscale")?);
+            elements.push(make_element("videorate")?);
+            if gst::ElementFactory::find("vulkanupload").is_none() {
+                return Err(pipeline_error("vulkanupload is not available"));
+            }
+            elements.push(make_element("vulkanupload")?);
+        }
         Conversion::D3d11 => {
             elements.push(make_element("d3d11convert")?);
         }
@@ -92,11 +108,7 @@ pub fn build_video_chain(
     raw_caps_filter.set_property("caps", raw_caps(plan, conversion));
     elements.push(raw_caps_filter);
 
-    let encoder_element = gst::ElementFactory::make(encoder.factory)
-        .build()
-        .map_err(|err| {
-            StartError::EncoderInitFailed(format!("failed to create `{}`: {err}", encoder.factory))
-        })?;
+    let encoder_element = make_element(encoder.factory)?;
     apply_encoder_properties(&encoder_element, plan, encoder)?;
     elements.push(encoder_element);
 
@@ -138,8 +150,7 @@ fn conversion_for(encoder: &EncoderSpec, platform: Platform) -> Conversion {
     match encoder.id {
         EncoderId::Va => Conversion::Va,
         EncoderId::Nv => Conversion::Nv,
-        // Vulkan has no Plan 1 integration; I420 through the software
-        // converters is the conservative fallback.
+        EncoderId::Vulkan => Conversion::Vulkan,
         _ => Conversion::Software,
     }
 }
@@ -150,6 +161,7 @@ fn raw_caps(plan: &RecordingPlan, conversion: Conversion) -> gst::Caps {
         Conversion::Software => ("I420", gst::CapsFeatures::new_empty()),
         Conversion::Va => ("NV12", gst::CapsFeatures::new(["memory:VAMemory"])),
         Conversion::Nv => ("NV12", gst::CapsFeatures::new_empty()),
+        Conversion::Vulkan => ("NV12", gst::CapsFeatures::new(["memory:VulkanImage"])),
         Conversion::D3d11 => ("NV12", gst::CapsFeatures::new(["memory:D3D11Memory"])),
     };
 
@@ -289,4 +301,32 @@ fn store_frame_time(last_frame: &Mutex<Option<Instant>>) {
 
 fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
     StartError::PipelineError(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use vrc_core::config::Config;
+    use vrc_core::encoder::ENCODERS;
+
+    #[test]
+    fn zero_output_dimensions_are_rejected() {
+        crate::init().unwrap();
+        let plan =
+            RecordingPlan::from_config(&Config::default(), chrono::Local::now(), Path::new("/tmp"));
+        assert_eq!((plan.output_width, plan.output_height), (0, 0));
+
+        let encoder = ENCODERS
+            .iter()
+            .find(|encoder| encoder.id == EncoderId::X264)
+            .unwrap();
+        let src = gst::ElementFactory::make("videotestsrc").build().unwrap();
+
+        let error = match build_video_chain(src, &plan, encoder, Platform::Linux) {
+            Ok(_) => panic!("zero output dimensions must be rejected"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, StartError::PipelineError(_)));
+    }
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use gst::prelude::*;
 use gstreamer as gst;
 use vrc_core::config::Config;
@@ -52,6 +54,7 @@ fn x264_video_chain_writes_high_profile_bt709_60fps() {
         .unwrap();
     assert_eq!(msg.type_(), gst::MessageType::Eos);
     pipeline.set_state(gst::State::Null).unwrap();
+    assert!(chain.last_frame.lock().unwrap().is_some());
 
     let json = ffprobe_json(&dir.path().join("out.mp4"));
     let v = &json["streams"][0];
