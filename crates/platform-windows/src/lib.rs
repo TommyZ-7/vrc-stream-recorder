@@ -8,8 +8,13 @@
 //! workspace still builds on Linux while the Windows modules are filled in by
 //! later tasks.
 
+pub mod audio;
 pub mod spout;
 
+pub use audio::{
+    VrchatProcess, WindowsVrchatAudio, build_wasapi2_process_source, find_vrchat_processes,
+    has_active_render_stream,
+};
 pub use spout::{
     SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender, validate_sender,
 };
