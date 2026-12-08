@@ -2725,15 +2725,19 @@ git commit -m "feat: wire app shell, tray, IPC, and settings window"
 - Create: `crates/osc/Cargo.toml`
 - Create: `crates/osc/src/lib.rs`
 - Modify: `crates/app/src/controller.rs`
+- Modify: `crates/app/src/commands.rs`
+- Modify: `crates/app/src/shell.rs`
 - Modify: `crates/app/src/main.rs`
+- Modify: `crates/app/Cargo.toml`, `Cargo.toml`, `Cargo.lock`
 - Test: `crates/osc/src/lib.rs`
 - Test: `crates/app/tests/controller_osc.rs`
 
 **Interfaces:**
-- Produces: `OscConfig` (from core) consumed by `OscService`.
-- Produces: `OscService::start(cfg: OscConfig, tx: Sender<OscEvent>) -> Result<OscService, OscError>`; `OscService::set_record(&self, on: bool)`; `OscService::chatbox(&self, message: &str)`; `OscService::shutdown()`.
-- Produces: `OscEvent { Record(bool), Mic(bool), VrchatAudio(bool) }`.
-- Produces: `EdgeTracker` pure logic: `observe(name, value, now) -> Option<bool>` with 2s initial grace and same-value suppression.
+- Produces: `vrc_osc::OscEvent { Record(bool), Mic(bool), VrchatAudio(bool) }`, `OscError`, `EdgeTracker`, and `OscService`.
+- Produces: `OscService::start(cfg: OscConfig, tx: crossbeam_channel::Sender<OscEvent>) -> Result<OscService, OscError>`; `set_record(&self, on: bool)`; `chatbox(&self, message: &str)`; `shutdown()`; `OscService: Send + Sync`.
+- Produces: `EdgeTracker::new(grace: Duration)` and `observe(name: &str, value: bool, now: Instant) -> Option<bool>` with 2s initial grace and same-value suppression; defaults record=false, mic/vrchat=true.
+- Produces: `Command::Osc(OscEvent)` in `vrc-app`; controller handles Record/Mic/VrchatAudio.
+- `OscConfig` (from core) is consumed by `OscService`; app receives on 9001 and sends to 9000.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2770,23 +2774,22 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-- Use `rosc` for UDP. Receiver thread binds `127.0.0.1:<listen_port>`; `rosc::OscPacket::Message`/`Bundle`; parse address `/avatar/parameters/<name>`; match configured names; bool arg.
-- Sender: `UdpSocket::bind("127.0.0.1:0")`, send to `127.0.0.1:<vrchat_input_port>` via `rosc::encoder::encode`.
+- Use `rosc = "0.11"` for UDP. Receiver thread binds `127.0.0.1:<listen_port>` with a short read timeout; decode `Message` and recurse into `Bundle`; parse `/avatar/parameters/<name>`; accept bool (and int 0/1); ignore malformed/unknown messages.
+- Sender: `UdpSocket::bind("127.0.0.1:0")`, send to `127.0.0.1:<vrchat_input_port>` via `rosc::encoder::encode`; guard the sender with a mutex.
 - `EdgeTracker`:
-  - Record: initial known value false; during 2s after start, ignore all values but store last; after grace, compare to last and return Some if changed.
-  - Mic/VRChatAudio: initial known value true (defaults); during grace ignore; after grace, edge changes.
-  - Same value -> None.
-- Write-back: `set_record(on)` sends the current record parameter bool. Called by controller on state transitions. Do not send if OSC disabled.
-- Chatbox: send `/chatbox/input` with string, `true`, `false`; only if chatbox enabled and language; `chatbox` method.
+  - Record initial false; Mic/VRChatAudio initial true.
+  - During 2s after start, update last values but return None; after grace, return Some(value) only on change.
+  - Same value -> None; configured parameter names are mapped to tracker keys before calling.
+- Write-back: `set_record(on)` sends the configured record parameter bool; the shell applies `SideEffect::OscRecord`. Do not send if OSC disabled.
+- Chatbox: send `/chatbox/input` with `[message, true, false]`; only when `cfg.chatbox`.
+- `OscError` at least `Bind`, `Io`, `Encode`; port conflict returns `Bind`.
 - Controller integration:
-  - Add `Command::Osc(OscEvent)` to the command enum (Task 17 intentionally left it out to avoid a build-order dependency).
-  - At startup, create `OscService` if enabled; pass `tx` to controller via `Command::Osc(OscEvent)`; controller handles events in its loop.
-  - On Record(true): if Idle/Error -> Start; on false -> Stop.
-  - On Mic/VrchatAudio: update `pending_config.audio.*`; if recording, do not alter current plan; log "next recording".
-  - On start success/failure/stop: `SideEffect::OscRecord`.
-  - The app shell applies `OscRecord` by calling `osc.set_record`.
-- Port conflict: return `OscError::Bind`; app logs and shows a notification/warning; recording can still start manually.
-- On `SaveConfig` with OSC changes: stop the old service and start a new one. If the new bind fails, restore the old config/service and show an error; do not leave OSC dead.
+  - Add `Command::Osc(OscEvent)`; on Record(true) start from Idle/Error with `StartOrigin::Osc`; Record(false) stop from Recording with `StopOrigin::Osc`.
+  - On Mic/VrchatAudio update `self.config.audio.*` as the next-recording setting; do not mutate the active plan; emit SnapshotChanged. Do not duplicate existing `OscRecord`/chatbox effects.
+- App shell:
+  - Create `OscService` when enabled; map its `OscEvent` channel to `Command::Osc`; apply `OscRecord`/`Chatbox` effects via the service.
+  - After the settings window closes and config reloads, stop/restart the service if OSC settings changed; if the new bind fails, keep/restore the old service and notify.
+  - `shutdown()` on exit; if the service failed to bind, notify and continue without OSC.
 - OSC disabled: no service; no write-back.
 
 - [ ] **Step 4: Run tests**
@@ -2797,7 +2800,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/osc crates/app Cargo.toml
+git add crates/osc crates/app Cargo.toml Cargo.lock
 git commit -m "feat: add OSC control, state write-back, and chatbox"
 ```
 
