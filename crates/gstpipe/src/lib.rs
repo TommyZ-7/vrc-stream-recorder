@@ -6,6 +6,7 @@
 //! elements and usable encoders so the UI can surface environment problems
 //! before a recording starts.
 
+pub mod audio;
 pub mod check;
 pub mod video;
 

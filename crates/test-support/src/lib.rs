@@ -31,6 +31,22 @@ pub fn element(name: &str, props: &[(&str, Value)]) -> gst::Element {
     element
 }
 
+/// Link `src` to `sink`, panicking with both element names on failure.
+///
+/// Integration tests use this instead of `gst::Element::link` so a broken
+/// fixture reports which two elements failed to negotiate.
+pub fn link<S: IsA<gst::Element>, D: IsA<gst::Element>>(src: &S, sink: &D) {
+    let src = src.upcast_ref();
+    let sink = sink.upcast_ref();
+    if let Err(err) = src.link(sink) {
+        panic!(
+            "failed to link `{}` to `{}`: {err}",
+            src.name(),
+            sink.name()
+        );
+    }
+}
+
 /// Run `ffprobe` on `path` and return its JSON output.
 pub fn ffprobe_json(path: &Path) -> serde_json::Value {
     let output = std::process::Command::new("ffprobe")
