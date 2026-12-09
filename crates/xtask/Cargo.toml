@@ -1,0 +1,18 @@
+[package]
+name = "vrc-xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Maintenance tasks for VRC Stream Recorder releases"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+vrc-updater = { path = "../updater" }
