@@ -164,7 +164,7 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 | 設定 | `%APPDATA%\VRCStreamRecorder\config.toml` |
 | キャッシュ | `%LOCALAPPDATA%\VRCStreamRecorder\cache` |
 | 実行時データ | `%LOCALAPPDATA%\VRCStreamRecorder\runtime` |
-| 単一インスタンス | `\\.\pipe\vrc-stream-recorder` |
+| 単一インスタンス | `\\.\pipe\vrc-stream-recorder-session-<session-id>` |
 
 保存先は設定画面で変更できます。録画開始時には「空き容量の停止閾値 + 1 GB」
 以上の空きが必要です。録画中も定期的に空き容量を確認し、閾値を下回ると
@@ -194,9 +194,11 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 ## 9. 単一インスタンス（名前付きパイプ）
 
 2 つ目の `vrc-stream-recorder.exe` を起動すると、名前付きパイプ
-`\\.\pipe\vrc-stream-recorder` で既存インスタンスに `ShowSettings` を送り、
-設定画面を前面に出して終了します。パイプは現在のユーザーだけが接続できる
-設定です。
+`\\.\pipe\vrc-stream-recorder-session-<session-id>` で既存インスタンスに
+`ShowSettings` を送り、設定画面を前面に出して終了します。`<session-id>` は
+Windows のログオンセッション ID で、高速ユーザー切り替え時の衝突を避けます。
+パイプは `PIPE_REJECT_REMOTE_CLIENTS` と既定の DACL により、同じセッション
+（通常は現在のユーザー）だけが接続できる設定です。
 
 ## 10. `--check` で環境を確認する
 

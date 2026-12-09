@@ -48,6 +48,9 @@ use crate::{IpcError, IpcMessage};
 /// Base name of the per-session single-instance pipe.
 pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\vrc-stream-recorder";
 
+/// Namespace shared by every named pipe on Windows.
+const PIPE_NAMESPACE: &str = r"\\.\pipe\";
+
 /// Maximum size of one JSON message, in bytes.
 const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
 
@@ -204,8 +207,8 @@ fn current_session_id() -> u32 {
 }
 
 fn is_pipe_path(raw: &str) -> bool {
-    raw.get(..PIPE_NAME_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_NAME_PREFIX))
+    raw.get(..PIPE_NAMESPACE.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_NAMESPACE))
 }
 
 fn pipe_name_for(path: &Path) -> String {
@@ -419,6 +422,9 @@ fn pipe_thread(
             ServeOutcome::Continue => {}
             ServeOutcome::Stop => break,
             ServeOutcome::Recreate => {
+                // A fatal handle failure is the only path that drops and
+                // recreates the instance. Normal message turnover reuses the
+                // handle, so the no-pipe window is limited to error recovery.
                 drop(pipe);
                 loop {
                     if control.stop.load(Ordering::SeqCst) {
@@ -767,7 +773,11 @@ mod tests {
     }
 
     #[test]
-    fn explicit_pipe_paths_are_case_insensitive() {
+    fn explicit_pipe_paths_preserve_the_namespace_and_name() {
+        assert_eq!(
+            pipe_name_for(Path::new(r"\\.\pipe\custom-test-pipe")),
+            r"\\.\pipe\custom-test-pipe"
+        );
         assert_eq!(
             pipe_name_for(Path::new(r"\\.\PIPE\custom-test-pipe")),
             r"\\.\PIPE\custom-test-pipe"

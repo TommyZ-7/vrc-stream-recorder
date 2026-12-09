@@ -590,7 +590,7 @@ fn autostart_command_quotes_exe_with_spaces() {
 
 - `RtlGetVersion` via `ntdll`; compare `dwBuildNumber >= 22000`.
 - Autostart: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `VRCStreamRecorder`; `RegSetValueExW` / `RegDeleteValueW`.
-- Windows IPC: `CreateNamedPipeW` / `ConnectNamedPipe` / `ReadFile` in a listener thread; client `CreateFileW` + `WriteFile`. Name `\\.\pipe\vrc-stream-recorder`. Set `PIPE_ACCESS_INBOUND` and message mode; one message per connection.
+- Windows IPC: `CreateNamedPipeW` / `ConnectNamedPipe` / `ReadFile` in a listener thread; client `CreateFileW` + `WriteFile`. Name `\\.\pipe\vrc-stream-recorder-session-<session-id>` (per-session; the earlier fixed `\\.\pipe\vrc-stream-recorder` name is superseded by the W10 review fix). Set `PIPE_ACCESS_INBOUND` and message mode; one message per connection.
 - App startup: call `ensure_windows_11`; if unsupported, show a MessageBox and exit 3.
 
 - [ ] **Step 3: Run**
