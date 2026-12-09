@@ -226,8 +226,8 @@ jobs:
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
           installed="$(gst-inspect-1.0 --version | sed -n 's/^GStreamer //p' | head -n 1)"
-          if [[ "$installed" != "$GSTREAMER_VERSION" ]]; then
-            echo "::error::Arch GStreamer is $installed; expected $GSTREAMER_VERSION"
+          if [[ ! "$installed" =~ ^1\.28\. ]]; then
+            echo "::error::Arch GStreamer is $installed; expected 1.28.x (1.28.8 or newer patch)"
             exit 1
           fi
           echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"

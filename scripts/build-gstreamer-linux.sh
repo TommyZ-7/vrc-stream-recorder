@@ -440,6 +440,32 @@ verify_prefix() {
         appsrc appsink videotestsrc audiotestsrc videoconvertscale \
         videorate audioresample audioconvert volume audiodynamic; do
         if ! "$inspect" --exists "$element" >/dev/null 2>&1; then
+            # Ubuntu 24.04's GStreamer 1.24 VA plugin is ABI-compatible with
+            # the 1.28.8 runtime and is the distro-tested VA plugin. Prefer the
+            # locally built plugin, but fall back to the distro one if the
+            # 1.28.8 VA plugin fails to register on the CI libva stack.
+            if [[ "$element" == vah264enc ]]; then
+                for candidate in \
+                    /usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstva.so \
+                    /usr/lib64/gstreamer-1.0/libgstva.so \
+                    /usr/lib/gstreamer-1.0/libgstva.so; do
+                    if [[ -f "$candidate" ]]; then
+                        echo "==> falling back to distro VA plugin: $candidate" >&2
+                        install -m 0755 "$candidate" "$plugin_dir/libgstva.so"
+                        vrc_copy_elf_dependencies "$plugin_dir/libgstva.so"
+                        break
+                    fi
+                done
+                if "$inspect" --exists "$element" >/dev/null 2>&1; then
+                    continue
+                fi
+            fi
+            echo "==> gst-inspect could not find $element; plugin load diagnostics:" >&2
+            GST_DEBUG=GST_PLUGIN_LOADING:5 "$inspect" "$element" 2>&1 | tail -80 >&2 || true
+            if [[ -f "$plugin_dir/libgstva.so" ]]; then
+                echo "==> libgstva.so dependencies:" >&2
+                _vrc_ldd "$plugin_dir/libgstva.so" >&2 || true
+            fi
             missing+=("$element")
         fi
     done

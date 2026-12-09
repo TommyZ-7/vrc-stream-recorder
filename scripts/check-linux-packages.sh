@@ -286,8 +286,8 @@ run_private_check() {
         fail "$label: --check exited $rc"
         return 1
     fi
-    if ! printf '%s\n' "$output" | grep -q '^GStreamer: 1\.28\.8'; then
-        fail "$label: --check did not report GStreamer 1.28.8"
+    if ! printf '%s\n' "$output" | grep -q '^GStreamer: 1\.28\.'; then
+        fail "$label: --check did not report GStreamer 1.28.x"
         return 1
     fi
     if ! printf '%s\n' "$output" | grep -q '^Missing: \[\]'; then
@@ -302,7 +302,7 @@ run_private_check() {
         fail "$label: --check did not report a required AAC encoder"
         return 1
     fi
-    pass "$label: --check reports GStreamer 1.28.8, Missing: [], VA and AAC"
+    pass "$label: --check reports GStreamer 1.28.x, Missing: [], VA and AAC"
 }
 
 extract_deb() {

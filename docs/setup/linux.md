@@ -23,7 +23,7 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 | 通知 | libnotify 対応の通知デーモン |
 | VRChat | Steam 版 VRChat、GE-Proton 11 系 |
 | 映像ブリッジ | メンテナンス済みの Spout2PW |
-| GStreamer | 1.28.8（deb / AppImage / tar.gz / Arch のすべてに同梱。別途導入不要） |
+| GStreamer | 1.28.8（deb / AppImage / tar.gz）または Arch ネイティブ 1.28.x（すべて同梱。別途導入不要） |
 
 アプリは GStreamer の次の要素を使います。
 
@@ -159,13 +159,13 @@ sudo pacman -S --needed \
 
 `gst-plugin-pipewire` は `pipewiresrc` を提供します。VAAPI を使う場合は
 `gst-plugin-va` も追加してください（任意）。配布 Arch パッケージは
-Arch のネイティブ GStreamer 1.28.8 を private runtime として同梱します
+Arch のネイティブ GStreamer 1.28.x（リリース時点は 1.28.9）を private runtime として同梱します
 （`gst-plugin-va` の `libgstva.so`、`gst-plugin-pipewire` の
 `libgstpipewire.so`、`gst-plugins-good` の `libgstpulseaudio.so`、
 `gst-plugins-bad` の `libgstfdkaac.so` を含む）。Ubuntu portable prefix とは
 別のネイティブビルドです。
 
-Arch のネイティブ GStreamer 1.28.8 が Vulkan 対応でビルドされている場合、
+Arch のネイティブ GStreamer 1.28.x が Vulkan 対応でビルドされている場合、
 `vulkanh264enc` が利用できることがあります。ただし Vulkan Video はドライバと
 GPU の対応に依存し、自動選択された場合も実際に録画できるとは限りません。
 動作しない場合は設定で `x264` または `va` を明示してください。Ubuntu 24.04
@@ -289,7 +289,7 @@ root でアプリを起動しないでください。設定ファイルは
 | deb | Ubuntu 24.04 LTS 向け。アプリと GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱。`/usr/bin` wrapper から起動。GStreamer のシステム依存なし。 |
 | AppImage | GStreamer 1.28.8 と必要プラグインを同梱する。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
 | tar.gz | AppImage 相当の portable 構成。同じ GStreamer 1.28.8 runtime を同梱。展開して実行ファイルを起動する。 |
-| Arch pkg | アプリと GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱し、`/usr/bin` wrapper を置く。GStreamer のシステム依存なし。`pacman -U` で導入。 |
+| Arch pkg | アプリと Arch ネイティブ GStreamer 1.28.x を `/opt/vrc-stream-recorder/` に同梱し、`/usr/bin` wrapper を置く。GStreamer のシステム依存なし。`pacman -U` で導入。 |
 
 自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
 `latest.json` を確認し、Ed25519 署名と資産の SHA-256 を検証します。適用前に
@@ -379,7 +379,7 @@ cargo test -p vrc-app --test end_to_end_linux -- --test-threads=1
 ## 12. 制限事項
 
 - **SDR のみ**です。HDR 入力は録画開始に失敗し、トーンマッピングは行いません。
-- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Ubuntu 24.04
+- deb / AppImage / tar.gz は GStreamer 1.28.8、Arch はネイティブ 1.28.x を同梱します。Ubuntu 24.04
   portable prefix では Vulkan Video を無効化しています。Arch のネイティブ
   GStreamer が Vulkan を提供する場合だけ候補になります。ハードウェア
   encoder の実録画は環境依存です。自動モードで失敗する場合は `x264` を
