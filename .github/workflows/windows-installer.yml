@@ -1,0 +1,62 @@
+name: windows-installer
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install GStreamer 1.28
+        shell: pwsh
+        run: |
+          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.8/msvc/gstreamer-1.0-msvc-x86_64-1.28.8.exe"
+          Invoke-WebRequest -Uri $url -OutFile gstreamer.exe
+          $installer = Start-Process .\gstreamer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel','/DIR=C:\gstreamer\1.0\msvc_x86_64' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) {
+            throw "GStreamer installer failed with exit code $($installer.ExitCode)"
+          }
+          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_PATH=C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
+          echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
+
+      - name: Build application and Spout2 plugin
+        run: cargo build --release -p vrc-app -p vrc-spout2src
+
+      - name: Stage the trimmed runtime
+        shell: pwsh
+        run: ./scripts/stage-windows.ps1
+
+      - name: Check the staged package without installing
+        shell: pwsh
+        run: ./scripts/check-windows-stage.ps1
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: ./scripts/build-installer.ps1
+
+      - name: Test silent install and uninstall
+        shell: pwsh
+        run: ./scripts/test-installer.ps1
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/VRCStreamRecorder-*-windows-x86_64-setup.exe
+          if-no-files-found: error
