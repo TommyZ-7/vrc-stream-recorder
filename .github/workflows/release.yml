@@ -436,28 +436,6 @@ jobs:
           done
           ls -l dist
 
-      - name: Add GPL source offer and license assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp LICENSE dist/LICENSE
-          cp packaging/linux/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-linux.txt
-          cp packaging/linux/BUNDLED_LIBRARIES.txt dist/BUNDLED_LIBRARIES-linux.txt
-          cp packaging/windows/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-windows.txt
-          cp packaging/licenses/LGPL-2.1.txt dist/LICENSE-GStreamer-LGPL-2.1.txt
-          cp packaging/licenses/LGPL-2.1-glib.txt dist/LICENSE-glib-LGPL-2.1.txt
-          cp packaging/licenses/LGPL-2.1-libpulse.txt dist/LICENSE-libpulse-LGPL-2.1.txt
-          cp packaging/licenses/GPL-2.0-libx264.txt dist/LICENSE-libx264-GPL-2.0.txt
-          cp packaging/licenses/MIT-PipeWire.txt dist/LICENSE-PipeWire-MIT.txt
-          cp packaging/licenses/GPL-2.0.txt dist/LICENSE-x264-GPL-2.0.txt
-          cp packaging/licenses/FDK-AAC.txt dist/LICENSE-FDK-AAC.txt
-          cp packaging/licenses/Apache-2.0.txt dist/LICENSE-Apache-2.0.txt
-          cp packaging/licenses/BSD-2-Clause-Spout2.txt dist/LICENSE-Spout2-BSD-2-Clause.txt
-          cp packaging/licenses/OFL-1.1-NotoSansJP.txt dist/LICENSE-NotoSansJP-OFL-1.1.txt
-          cp crates/ui/assets/fonts/OFL.txt dist/OFL.txt
-          # Public, non-secret key used by users to verify latest.json.sig.
-          printf '%s\n' "$UPDATE_PUBLIC_KEY" > dist/update-public-key.txt
-
       - name: Collect application source
         shell: bash
         run: |
@@ -474,6 +452,9 @@ jobs:
             --output dist \
             --app-version "$VERSION" \
             --gstreamer "$GSTREAMER_VERSION"
+          # Keep licenses/provenance inside the source archive and packages,
+          # not as individual release text assets.
+          rm -f dist/SOURCE-OFFER.txt
 
       - name: Generate latest.json
         shell: bash
@@ -602,7 +583,7 @@ jobs:
           print()
           print("Download `SHA256SUMS` and run `sha256sum -c SHA256SUMS`.")
           print("`latest.json.sig` is an Ed25519 signature over the exact `latest.json` bytes.")
-          print("See `SOURCE-OFFER.txt` and `third-party-source.tar.gz` for corresponding source.")
+          print(f"GPL/LGPL corresponding source and license texts are included in `third-party-source.tar.gz`; the application source is in `VRCStreamRecorder-{version}-source.tar.gz`.")
           PY
 
           gh release create "$TAG" \
