@@ -203,6 +203,7 @@ mod tests {
             enabled: true,
             source: "auto".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
         let probe = input.probe(&cfg).unwrap();
 
@@ -251,6 +252,7 @@ mod tests {
             enabled: false,
             source: "auto".into(),
             volume_db: -6.0,
+            system_audio: false,
         };
         let spec = input.build_src(&cfg).unwrap();
 

@@ -146,7 +146,7 @@ fn probe_named(device: &str) -> Result<AudioProbe, StartError> {
 ///
 /// `num-buffers=1` makes `pulsesrc` post EOS after the first buffer, so the
 /// probe does not depend on wall-clock timing or on how long the user speaks.
-fn probe_device(device: Option<&str>) -> Result<(), StartError> {
+pub(crate) fn probe_device(device: Option<&str>) -> Result<(), StartError> {
     ensure_gst()?;
 
     let mut builder = gst::ElementFactory::make("pulsesrc").property("num-buffers", 1);
@@ -195,7 +195,7 @@ fn run_probe(pipeline: &gst::Pipeline) -> Result<(), StartError> {
             Ok(())
         }
         None => Err(unavailable(format!(
-            "timed out after {PROBE_TIMEOUT} waiting for a microphone buffer"
+            "timed out after {PROBE_TIMEOUT} waiting for an audio buffer"
         ))),
     }
 }
@@ -297,6 +297,7 @@ mod tests {
             enabled: true,
             source: "auto".into(),
             volume_db: -6.0,
+            system_audio: false,
         };
         let spec = LinuxMicInput.build_src(&cfg).unwrap();
         assert_eq!(spec.element.factory().unwrap().name(), "pulsesrc");
@@ -316,6 +317,7 @@ mod tests {
             enabled: false,
             source: "alsa_input.usb-mic".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
         let spec = LinuxMicInput.build_src(&cfg).unwrap();
         assert_eq!(
@@ -375,6 +377,7 @@ mod tests {
             enabled: true,
             source: "definitely-not-a-real-source".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
 
         let result = LinuxMicInput.probe(&cfg);
@@ -399,6 +402,7 @@ mod tests {
             enabled: true,
             source: "auto".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
         let result = LinuxMicInput.probe(&cfg);
         assert!(result.is_ok() || matches!(result, Err(StartError::AudioUnavailable(_))));
@@ -420,6 +424,7 @@ mod tests {
             enabled: true,
             source: device.id.clone(),
             volume_db: 0.0,
+            system_audio: false,
         };
 
         let probe = LinuxMicInput.probe(&cfg).unwrap();

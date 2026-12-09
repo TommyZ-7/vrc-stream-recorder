@@ -111,6 +111,9 @@
 
 "settings.audio.vrchat_enabled" = "VRChat 音声を録音"
 "settings.audio.mic_enabled" = "マイクを録音"
+"settings.audio.vrchat_capture" = "VRChat 音声の取得先"
+"settings.audio.vrchat_capture.app" = "アプリ単体（VRChat のみ）"
+"settings.audio.vrchat_capture.system" = "システム全体"
 "settings.audio.vrchat_source" = "VRChat 音声ソース"
 "settings.audio.mic_source" = "マイクソース"
 "settings.audio.source_hint" = "「auto」でシステム既定を使用します"

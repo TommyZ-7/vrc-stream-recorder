@@ -191,6 +191,24 @@ systemctl --user enable --now pipewire pipewire-pulse wireplumber
 ログインし直すか、少なくともユーザーの PipeWire セッションを再起動して
 ください。
 
+### VRChat 音声の取得先
+
+設定画面の「VRChat 音声の取得先」で、次のどちらかを選べます。既定は
+「アプリ単体（VRChat のみ）」です。
+
+- **アプリ単体（VRChat のみ）**: `pw-dump` で VRChat の再生ノードを探し、
+  専用の仮想シンク経由で VRChat の音声だけを録音します。
+- **システム全体**: PulseAudio / PipeWire-Pulse の既定出力モニターを
+  `pulsesrc device="@DEFAULT_MONITOR@"` でキャプチャします。デスクトップの
+  すべての音声が VRChat 音声トラックに入ります。システム全体の音声ソースは
+  VRChat の再生ノードや `pw-dump` を必要としません。映像の録画には VRChat
+  と Spout2PW が必要です。
+
+システム全体を使う場合も、PipeWire-Pulse（`pipewire-pulse`）と
+`gst-plugins-good` の `pulsesrc` が必要です。既定の出力先がモニターを公開
+していない環境では、録画開始時に音声ソースのエラーになります。取得先は
+録画中には変更できません。
+
 ## 5. GE-Proton 11 と Spout2PW
 
 VRChat の Stream Camera は Windows の Spout2 を使って出力されます。Linux では

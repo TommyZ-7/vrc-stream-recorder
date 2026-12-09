@@ -164,6 +164,8 @@ fn fake_source_error(detail: impl std::fmt::Display) -> StartError {
 pub struct FakeAudioInput {
     label: &'static str,
     available: Arc<AtomicBool>,
+    last_source: Arc<Mutex<Option<String>>>,
+    last_system_audio: Arc<Mutex<Option<bool>>>,
 }
 
 impl FakeAudioInput {
@@ -172,6 +174,8 @@ impl FakeAudioInput {
         Self {
             label,
             available: Arc::new(AtomicBool::new(true)),
+            last_source: Arc::new(Mutex::new(None)),
+            last_system_audio: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -179,10 +183,26 @@ impl FakeAudioInput {
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }
+
+    /// Source selector the controller last passed to `probe` or `build_src`.
+    pub fn last_source(&self) -> Option<String> {
+        self.last_source.lock().unwrap().clone()
+    }
+
+    /// System-audio flag the controller last passed to `probe` or `build_src`.
+    pub fn last_system_audio(&self) -> Option<bool> {
+        *self.last_system_audio.lock().unwrap()
+    }
+
+    fn record(&self, cfg: &AudioSourceConfig) {
+        *self.last_source.lock().unwrap() = Some(cfg.source.clone());
+        *self.last_system_audio.lock().unwrap() = Some(cfg.system_audio);
+    }
 }
 
 impl AudioInput for FakeAudioInput {
-    fn probe(&self, _cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
+    fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
+        self.record(cfg);
         if !self.available.load(Ordering::SeqCst) {
             return Err(StartError::AudioUnavailable(format!(
                 "fake {} input is unavailable",
@@ -197,6 +217,7 @@ impl AudioInput for FakeAudioInput {
     }
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
+        self.record(cfg);
         let element = gst::ElementFactory::make("audiotestsrc")
             .property("is-live", true)
             .build()

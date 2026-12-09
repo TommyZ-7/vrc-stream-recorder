@@ -111,6 +111,9 @@
 
 "settings.audio.vrchat_enabled" = "Capture VRChat audio"
 "settings.audio.mic_enabled" = "Capture microphone"
+"settings.audio.vrchat_capture" = "VRChat audio capture"
+"settings.audio.vrchat_capture.app" = "VRChat application only"
+"settings.audio.vrchat_capture.system" = "All system audio"
 "settings.audio.vrchat_source" = "VRChat audio source"
 "settings.audio.mic_source" = "Microphone source"
 "settings.audio.source_hint" = "\"auto\" selects the system default"

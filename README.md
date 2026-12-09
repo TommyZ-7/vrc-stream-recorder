@@ -19,6 +19,7 @@ VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 
 - 出力解像度の上限（720p / 1080p / 1440p / 2160p）と BT.709 SDR
 - ハードウェア encoder の自動選択と `x264enc` への CPU フォールバック
 - 音声 1 / 2 / 3 トラック（ミックス、VRChat、マイク）
+- VRChat 音声の取得先をアプリ単体 / システム全体から選択（既定はアプリ単体）
 - タスクトレイ常駐、設定画面、デスクトップ通知、自動起動
 - OSC による録画開始 / 停止、状態の書き戻し、チャットボックス通知
 - 入力消失（5 秒）と空き容量不足による自動停止
@@ -120,9 +121,9 @@ VRChat、Spout2PW、PipeWire のアプリノードは不要です。トレイま
 ## クイックスタート（Windows 11）
 
 Windows 11 x86_64（build 22000 以降）と AMD GPU を対象に、Spout2 の
-`VRCSender1` 映像、WASAPI プロセスループバック音声、AMF / Media Foundation /
-x264 の H.264、AAC、Win32 トレイで録画します。Windows 10 と ARM64 は非対応
-です。
+`VRCSender1` 映像、WASAPI ループバック音声（既定は VRChat アプリのみ、
+システム全体も選択可）、AMF / Media Foundation / x264 の H.264、AAC、Win32
+トレイで録画します。Windows 10 と ARM64 は非対応です。
 
 必要なもの:
 

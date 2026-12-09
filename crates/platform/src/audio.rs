@@ -45,6 +45,10 @@ pub struct AudioSourceConfig {
     pub source: String,
     /// Gain in decibels applied to the source.
     pub volume_db: f32,
+    /// Select the system-wide source instead of the application/device in
+    /// `source`. `source` is only the app/device selector and is not a mode
+    /// marker.
+    pub system_audio: bool,
 }
 
 /// Result of probing an audio capture source.

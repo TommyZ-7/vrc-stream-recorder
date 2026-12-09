@@ -59,7 +59,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 12 | 入力消失から 5 秒で自動停止し、MP4 を確定する | ◐ | `controller_start_stop::input_loss_after_five_seconds_stops_and_writes_osc_false` が FakeClock / FakeVideoInput で確認。実映像断の試験はなし | Plan 2 |
 | 13 | 空き容量閾値で自動停止し、トレイ通知する | ◐ | `controller_start_stop::disk_below_threshold_stops_and_notifies` が FakeDisk で確認。実ファイルシステムを埋める試験はなし | Plan 2 |
 | 14 | 異常終了後、最後まで完了したフラグメントまで再生できる | ○ 実装済み・未検証 | `mp4mux` の fragmented MP4（5 秒）として実装。プロセス強制終了・クラッシュ注入試験は未実施 | Plan 2 |
-| 15 | 解像度変更時にファイルを分割し、録画を継続できる | ✅ | `crates/app/tests/controller_split.rs` の 4 テストが実 GStreamer / x264 / ffprobe で分割と継続を確認 | Plan 2 |
+| 15 | 解像度変更時にファイルを分割し、録画を継続できる | ✅ | `crates/app/tests/controller_split.rs` の 5 テストが実 GStreamer / x264 / ffprobe で分割と継続を確認 | Plan 2 |
 | 16 | OSC で録画開始 / 停止と状態返却ができる | ◐ | `crates/osc` のローカル UDP テストと `controller_osc` で開始・停止・書き戻しを確認。実 VRChat は未確認 | Plan 2 |
 | 17 | OSC の音声切替は次の録画から反映される | ◐ | `controller_osc::osc_audio_toggles_apply_to_the_next_recording_only` で確認。実 VRChat は未確認 | Plan 2 |
 | 18 | 第二インスタンス起動時に設定画面がフォーカスされる | ◐ | `crates/ipc` の `second_bind_reports_already_running` などと `app_shell` の IPC / フォーカスフラグテストで確認。実デスクトップのウィンドウフォーカスは未確認 | Plan 2 |
@@ -67,6 +67,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 20 | 自動起動がユーザー単位で機能し、既定はオフ | ◐ | `crates/platform-linux/src/autostart.rs` のテストで desktop entry の作成・削除・既定オフ・権限を確認。実ログイン時の起動は未確認 | Plan 2 |
 | 21 | Windows / Linux の各配布形態でインストールと起動ができる | ◐ 一部検証 | deb / AppImage / tar.gz / Arch を開発ホストでビルドし、private wrapper / AppRun の `--check` が GStreamer 1.28.8・`Missing: []` で成功。パッケージメタデータに GStreamer ランタイム依存なし。Ubuntu 24.04 CI prefix、apt / dpkg / pacman による実インストール、クリーン Ubuntu での録画、Windows インストーラーは未実行。§8 | Plan 3 / 未検証 |
 | 22 | 自動更新が確認・確認付き適用・検証まで動作する | ◐ 一部検証 | `crates/updater` の署名・改ざん・チェックサム不一致テストは pass。`latest.json` の実リリース署名、ダウンロード、適用、録画ガード、実 VRChat / Windows 実機は未実行。§8 | Plan 3 / 未検証 |
+| 23 | VRChat 音声の取得先をアプリ単体 / システム全体から選択できる | ◐ 一部検証 | 設定の既定値・TOML 往復、UI の取得先によるソース欄ロック、コントローラと分割録画が `system_audio` を保持することを単体テストで確認。Linux は `pulsesrc device="@DEFAULT_MONITOR@"` の構築と `pw-dump` 非依存も確認。実システム音声の録音は未確認 | Plan 2 / ◐ Windows はエンドポイントループバックと既定出力の probe を単体テストで確認。実音声は未確認 |
 
 ## 4. 受け入れ済みの逸脱
 
@@ -110,6 +111,8 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 
 - 実 VRChat + Spout2PW の `VRCSender1` 映像入力
 - PipeWire の VRChat アプリ音声キャプチャ（実 VRChat の再生ストリーム）
+- システム全体のデスクトップ音声キャプチャ（Linux の既定モニター /
+  Windows のエンドポイントループバック）
 - AMD VAAPI / NVIDIA NVENC / Intel QSV (Windows) / Vulkan Video の実録画と画質
 - 2160p60 / H.264 level 5.2 / full range の VUI
 - HDR 入力の開始失敗と通知
@@ -174,6 +177,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | adapter LUID の一致（VRChat と AMF） | — | — | — 未検証 | Windows グラフィックス設定、`--check` |
 | AMF (`amfh264enc`) で H.264 High 1920x1080 60 fps | — | — | — 未検証 | ffprobe、`--debug` の encoder ログ |
 | VRChat 音声の WASAPI プロセスループバック | — | — | — 未検証 | 実 VRChat で録画、ffprobe |
+| システム全体の WASAPI エンドポイントループバック | ○ 単体テスト定義済み | — | — 未検証 | `build_wasapi2_system_source` の `loopback=true` / `low-latency=false` / ターゲット PID なしと、probe の既定出力エンドポイント確認をテスト。実音声は実機で録画・ffprobe |
 | マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
 | AAC 48 kHz ステレオ / fMP4 確定 | ○ `aac_factory` / 192 kbps property の単体テスト定義済み | — | — 未検証 | `crates/gstpipe/src/audio.rs` の tests、`scripts/acceptance-windows.ps1`。Windows は `mfaacenc` / `voaacenc` を候補に含む |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |

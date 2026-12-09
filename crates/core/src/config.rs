@@ -81,6 +81,9 @@ impl Default for OutputConfig {
 pub struct AudioConfig {
     pub vrchat_enabled: bool,
     pub mic_enabled: bool,
+    /// Capture all system audio instead of only the VRChat application.
+    pub vrchat_system_audio: bool,
+    /// Application-only VRChat source selector; unused in system mode.
     pub vrchat_source: String,
     pub mic_source: String,
     pub vrchat_volume_db: f32,
@@ -93,6 +96,7 @@ impl Default for AudioConfig {
         Self {
             vrchat_enabled: true,
             mic_enabled: true,
+            vrchat_system_audio: false,
             vrchat_source: "auto".to_string(),
             mic_source: "auto".to_string(),
             vrchat_volume_db: 0.0,
@@ -531,6 +535,7 @@ mod tests {
         assert_eq!(c.output.encoder, EncoderId::Auto);
         assert!(c.audio.vrchat_enabled);
         assert!(c.audio.mic_enabled);
+        assert!(!c.audio.vrchat_system_audio);
         assert_eq!(c.audio.track_layout, TrackLayout::One);
         assert_eq!(c.audio.vrchat_volume_db, 0.0);
         assert_eq!(c.osc.vrchat_input_port, 9000);
@@ -552,6 +557,42 @@ mod tests {
         let text = c.to_toml().unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded, c);
+    }
+
+    #[test]
+    fn system_audio_setting_round_trips_and_defaults_to_app_only() {
+        let default = Config::default();
+        assert!(!default.audio.vrchat_system_audio);
+        assert!(
+            default
+                .to_toml()
+                .unwrap()
+                .contains("vrchat_system_audio = false")
+        );
+
+        let mut c = Config::default();
+        c.audio.vrchat_system_audio = true;
+        let text = c.to_toml().unwrap();
+        assert!(text.contains("vrchat_system_audio = true"), "{text}");
+
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert!(loaded.audio.vrchat_system_audio);
+        assert_eq!(loaded, c);
+        assert!(loaded.validate().is_ok());
+    }
+
+    #[test]
+    fn missing_system_audio_key_keeps_the_app_only_default() {
+        let text = Config::default()
+            .to_toml()
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("vrchat_system_audio"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded: Config = toml::from_str(&text).unwrap();
+
+        assert!(!loaded.audio.vrchat_system_audio);
     }
 
     #[test]

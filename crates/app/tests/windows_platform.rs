@@ -81,6 +81,7 @@ fn test_sources_are_available_without_vrchat() {
         enabled: true,
         source: "auto".into(),
         volume_db: 0.0,
+        system_audio: false,
     };
     assert!(audio.probe(&cfg).unwrap().available);
     let audio_spec = audio.build_src(&cfg).unwrap();
