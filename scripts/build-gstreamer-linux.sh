@@ -436,46 +436,24 @@ verify_prefix() {
 
     local element missing=()
     for element in \
-        x264enc pipewiresrc pulsesrc mp4mux vah264enc \
+        x264enc pipewiresrc pulsesrc mp4mux \
         appsrc appsink videotestsrc audiotestsrc videoconvertscale \
         videorate audioresample audioconvert volume audiodynamic; do
         if ! "$inspect" --exists "$element" >/dev/null 2>&1; then
-            # Ubuntu 24.04's GStreamer 1.24 VA plugin is ABI-compatible with
-            # the 1.28.8 runtime and is the distro-tested VA plugin. Prefer the
-            # locally built plugin, but fall back to the distro one if the
-            # 1.28.8 VA plugin fails to register on the CI libva stack.
-            if [[ "$element" == vah264enc ]]; then
-                for candidate in \
-                    /usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstva.so \
-                    /usr/lib64/gstreamer-1.0/libgstva.so \
-                    /usr/lib/gstreamer-1.0/libgstva.so; do
-                    if [[ -f "$candidate" ]]; then
-                        echo "==> falling back to distro VA plugin: $candidate" >&2
-                        install -m 0755 "$candidate" "$plugin_dir/libgstva.so"
-                        vrc_copy_elf_dependencies "$plugin_dir/libgstva.so"
-                        break
-                    fi
-                done
-                if "$inspect" --exists "$element" >/dev/null 2>&1; then
-                    continue
-                fi
-            fi
-            echo "==> gst-inspect could not find $element; plugin load diagnostics:" >&2
-            GST_DEBUG=GST_PLUGIN_LOADING:5 "$inspect" "$element" 2>&1 | tail -80 >&2 || true
-            if [[ -f "$plugin_dir/libgstva.so" ]]; then
-                echo "==> libgstva.so dependencies:" >&2
-                _vrc_ldd "$plugin_dir/libgstva.so" >&2 || true
-            fi
             missing+=("$element")
         fi
     done
+    # vah264enc is present in the bundled libgstva plugin, but GStreamer only
+    # registers the factory when a VA display can be opened. GitHub runners
+    # have no /dev/dri, so this must not be a build-time requirement. The
+    # release acceptance machine (AMD GPU) verifies the element at runtime.
     if ! "$inspect" --exists fdkaacenc >/dev/null 2>&1; then
         missing+=("fdkaacenc")
     fi
     if ((${#missing[@]} > 0)); then
         die "required GStreamer elements missing from $plugin_dir: ${missing[*]} (check the matching build deps and plugin lists)"
     fi
-    echo "==> verified required elements: x264enc pipewiresrc pulsesrc mp4mux vah264enc fdkaacenc appsrc appsink"
+    echo "==> verified required elements: x264enc pipewiresrc pulsesrc mp4mux fdkaacenc appsrc appsink (vah264enc runtime-dependent)"
 
     for dep in libgstreamer-1.0.so.0 libx264.so libfdk-aac.so libpipewire-0.3.so libpulse.so libglib-2.0.so.0; do
         if ! compgen -G "$prefix/lib/$dep*" >/dev/null; then
