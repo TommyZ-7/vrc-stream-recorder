@@ -23,8 +23,8 @@ pub mod tray;
 
 pub use audio::{
     AudioDevice, VrchatProcess, WindowsMicInput, WindowsVrchatAudio, build_mic_source,
-    build_wasapi2_process_source, find_vrchat_processes, has_active_render_stream,
-    list_input_devices,
+    build_wasapi2_process_source, build_wasapi2_system_source, find_vrchat_processes,
+    has_active_render_stream, list_input_devices,
 };
 pub use autostart::{WindowsAutostart, autostart_command};
 pub use console::install_quit_handler;

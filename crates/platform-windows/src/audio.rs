@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Windows audio inputs: VRChat process loopback and the microphone.
+//! Windows audio inputs: VRChat loopback and the microphone.
 //!
-//! VRChat audio is captured with `wasapi2src` process loopback rather than an
-//! endpoint loopback, so other applications playing on the same output device
-//! are excluded. Process loopback requires the Windows 10 build 20348 API
-//! (Windows 11 / Server 2022) and a running VRChat render session. Session
-//! discovery uses WASAPI's audio session manager; COM is initialized per
-//! calling thread and released before the function returns.
+//! In the default app-only mode, VRChat audio is captured with `wasapi2src`
+//! process loopback rather than an endpoint loopback, so other applications
+//! playing on the same output device are excluded. Process loopback requires
+//! the Windows 10 build 20348 API (Windows 11 / Server 2022) and a running
+//! VRChat render session. Session discovery uses WASAPI's audio session
+//! manager; COM is initialized per calling thread and released before the
+//! function returns.
+//!
+//! In system-wide mode ([`SYSTEM_AUDIO_SOURCE`]) the same element uses endpoint
+//! loopback on the default render endpoint with no target process, so every
+//! application's output is captured and VRChat does not need to be running.
 
 use std::ffi::OsStr;
 use std::io;
@@ -17,7 +22,9 @@ use gstreamer as gst;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use vrc_core::error::StartError;
 use vrc_platform::PlatformError;
-use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
+use vrc_platform::audio::{
+    AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, SYSTEM_AUDIO_SOURCE,
+};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2,
@@ -47,6 +54,11 @@ fn normalize_source(source: &str) -> &str {
 /// Whether `source` selects automatic discovery, ignoring case.
 fn is_auto(source: &str) -> bool {
     normalize_source(source).eq_ignore_ascii_case(AUTO_SOURCE)
+}
+
+/// Whether `source` selects all system audio instead of one process.
+fn is_system_source(source: &str) -> bool {
+    source.trim().eq_ignore_ascii_case(SYSTEM_AUDIO_SOURCE)
 }
 
 /// A running VRChat process.
@@ -222,6 +234,34 @@ pub fn build_wasapi2_process_source(pid: u32) -> Result<gst::Element, StartError
     Ok(element)
 }
 
+/// Builds `wasapi2src` endpoint loopback for the default render device.
+///
+/// No `loopback-target-pid` is set: endpoint loopback captures every process
+/// playing on the default output. A missing endpoint is reported when the
+/// element starts, not here.
+pub fn build_wasapi2_system_source() -> Result<gst::Element, StartError> {
+    ensure_gst()?;
+
+    let element = gst::ElementFactory::make("wasapi2src")
+        .build()
+        .map_err(|err| unavailable(format!("wasapi2src: {err}")))?;
+    if !element.has_property_with_type("loopback", gst::glib::Type::BOOL) {
+        return Err(unavailable(
+            "wasapi2src is missing the `loopback` property or it has the wrong type",
+        ));
+    }
+    if !element.has_property_with_type("low-latency", gst::glib::Type::BOOL) {
+        return Err(unavailable(
+            "wasapi2src is missing the `low-latency` property or it has the wrong type",
+        ));
+    }
+
+    element.set_property("loopback", true);
+    element.set_property("low-latency", false);
+
+    Ok(element)
+}
+
 /// Verify the process-loopback property surface before setting anything.
 fn validate_process_loopback_properties(element: &gst::Element) -> Result<(), StartError> {
     for property in [
@@ -278,6 +318,16 @@ impl WindowsVrchatAudio {
 
 impl AudioInput for WindowsVrchatAudio {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
+        if is_system_source(&cfg.source) {
+            // Endpoint existence is checked by the element at start; probing
+            // must not require VRChat or a captured process session.
+            build_wasapi2_system_source()?;
+            return Ok(AudioProbe {
+                available: true,
+                description: "system output".to_owned(),
+            });
+        }
+
         let process = running_process(&cfg.source)?;
 
         Ok(AudioProbe {
@@ -287,6 +337,16 @@ impl AudioInput for WindowsVrchatAudio {
     }
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
+        if is_system_source(&cfg.source) {
+            return Ok(AudioSourceSpec {
+                element: build_wasapi2_system_source()?,
+                volume_db: cfg.volume_db,
+                enabled: cfg.enabled,
+                name: "system",
+                handle: None,
+            });
+        }
+
         let process = running_process(&cfg.source)?;
         let element = build_wasapi2_process_source(process.pid)?;
 
@@ -749,6 +809,64 @@ mod tests {
         assert_eq!(el.property::<u32>("loopback-target-pid"), 1234);
         assert!(el.property::<bool>("loopback"));
         assert!(!el.property::<bool>("low-latency"));
+    }
+
+    #[test]
+    fn system_source_selector_is_trimmed_and_case_insensitive() {
+        assert!(is_system_source(" system "));
+        assert!(is_system_source("SYSTEM"));
+        assert!(!is_system_source(""));
+        assert!(!is_system_source("auto"));
+        assert!(!is_system_source("VRChat.exe"));
+    }
+
+    #[test]
+    fn builds_endpoint_loopback_element_without_a_target_pid() {
+        if !wasapi2_available() {
+            eprintln!("skipping: wasapi2src is not installed");
+            return;
+        }
+
+        let el = build_wasapi2_system_source().unwrap();
+
+        assert_eq!(el.factory().unwrap().name(), "wasapi2src");
+        assert!(el.property::<bool>("loopback"));
+        assert!(!el.property::<bool>("low-latency"));
+        if el.has_property("loopback-target-pid") {
+            assert_eq!(
+                el.property::<u32>("loopback-target-pid"),
+                0,
+                "endpoint loopback must not target a process"
+            );
+        }
+    }
+
+    #[test]
+    fn system_probe_and_spec_do_not_require_vrchat() {
+        if !wasapi2_available() {
+            eprintln!("skipping: wasapi2src is not installed");
+            return;
+        }
+
+        let cfg = AudioSourceConfig {
+            enabled: true,
+            source: "  SYSTEM  ".into(),
+            volume_db: -3.0,
+        };
+        let probe = WindowsVrchatAudio.probe(&cfg).unwrap();
+        assert!(probe.available);
+        assert_eq!(probe.description, "system output");
+
+        let spec = WindowsVrchatAudio.build_src(&cfg).unwrap();
+        assert_eq!(spec.name, "system");
+        assert_eq!(spec.volume_db, -3.0);
+        assert!(spec.enabled);
+        assert!(spec.handle.is_none());
+        assert!(spec.element.property::<bool>("loopback"));
+        assert!(!spec.element.property::<bool>("low-latency"));
+        if spec.element.has_property("loopback-target-pid") {
+            assert_eq!(spec.element.property::<u32>("loopback-target-pid"), 0);
+        }
     }
 
     #[test]

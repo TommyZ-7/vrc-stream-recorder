@@ -146,7 +146,7 @@ fn probe_named(device: &str) -> Result<AudioProbe, StartError> {
 ///
 /// `num-buffers=1` makes `pulsesrc` post EOS after the first buffer, so the
 /// probe does not depend on wall-clock timing or on how long the user speaks.
-fn probe_device(device: Option<&str>) -> Result<(), StartError> {
+pub(crate) fn probe_device(device: Option<&str>) -> Result<(), StartError> {
     ensure_gst()?;
 
     let mut builder = gst::ElementFactory::make("pulsesrc").property("num-buffers", 1);
@@ -195,7 +195,7 @@ fn run_probe(pipeline: &gst::Pipeline) -> Result<(), StartError> {
             Ok(())
         }
         None => Err(unavailable(format!(
-            "timed out after {PROBE_TIMEOUT} waiting for a microphone buffer"
+            "timed out after {PROBE_TIMEOUT} waiting for an audio buffer"
         ))),
     }
 }

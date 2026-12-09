@@ -225,6 +225,14 @@ impl SettingsModel {
         !self.pipeline_locked || !field.is_pipeline_field()
     }
 
+    /// Whether the application-only VRChat source selector is editable.
+    ///
+    /// The field is unused when all system audio is captured, and it is locked
+    /// while the audio pipeline is locked like the other source fields.
+    pub fn vrchat_source_enabled(&self) -> bool {
+        self.is_pipeline_field_enabled(Field::AudioSources) && !self.draft.audio.vrchat_system_audio
+    }
+
     fn rebuild_diagnostics(&mut self) {
         self.diagnostics = match (self.summary.is_empty(), self.log_text.is_empty()) {
             (true, true) => String::new(),
@@ -372,6 +380,27 @@ mod tests {
                 "{field:?} must stay editable while recording"
             );
         }
+    }
+
+    #[test]
+    fn system_audio_mode_disables_the_app_only_source_field() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        assert!(!m.draft.audio.vrchat_system_audio);
+        assert!(m.vrchat_source_enabled());
+
+        m.draft.audio.vrchat_system_audio = true;
+        assert!(!m.vrchat_source_enabled());
+
+        m.draft.audio.vrchat_system_audio = false;
+        assert!(m.vrchat_source_enabled());
+
+        m.draft.audio.vrchat_system_audio = true;
+        m.set_recording(true);
+        assert!(!m.vrchat_source_enabled());
+        assert!(!m.is_pipeline_field_enabled(Field::AudioSources));
+
+        m.draft.audio.vrchat_system_audio = false;
+        assert!(!m.vrchat_source_enabled());
     }
 
     #[test]

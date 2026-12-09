@@ -14,7 +14,7 @@ pub mod video;
 
 pub use audio::{
     AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, Clock, DiskSpace, Notification,
-    Notifier, OscSink, RealDiskSpace, SystemClock,
+    Notifier, OscSink, RealDiskSpace, SYSTEM_AUDIO_SOURCE, SystemClock,
 };
 pub use tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel, TrayState, icon_argb};
 pub use video::{CommandRunner, VideoInput, VideoInputInfo, VideoNode};

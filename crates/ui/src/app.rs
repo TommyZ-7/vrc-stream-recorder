@@ -425,9 +425,22 @@ impl SettingsApp {
                 ui.end_row();
 
                 let enabled = self.field_enabled(Field::AudioSources);
+                ui.label(i18n.t("settings.audio.vrchat_capture"));
+                combo(
+                    ui,
+                    "settings_vrchat_capture",
+                    enabled,
+                    &mut self.model.draft.audio.vrchat_system_audio,
+                    &[
+                        (false, i18n.t("settings.audio.vrchat_capture.app")),
+                        (true, i18n.t("settings.audio.vrchat_capture.system")),
+                    ],
+                );
+                ui.end_row();
+
                 ui.label(i18n.t("settings.audio.vrchat_source"));
                 ui.add_enabled(
-                    enabled,
+                    self.model.vrchat_source_enabled(),
                     egui::TextEdit::singleline(&mut self.model.draft.audio.vrchat_source)
                         .desired_width(320.0)
                         .hint_text(i18n.t("settings.audio.source_hint")),

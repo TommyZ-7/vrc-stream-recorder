@@ -139,6 +139,12 @@ impl TestHarness {
     }
 
     fn with_language(language: Language) -> Self {
+        let mut config = Config::default();
+        config.system.language = language;
+        Self::with_config(config)
+    }
+
+    fn with_config(mut config: Config) -> Self {
         vrc_gstpipe::init().unwrap();
 
         let temp = tempfile::tempdir().unwrap();
@@ -155,10 +161,8 @@ impl TestHarness {
         let output_dir = paths.default_videos_dir();
         let config_file = paths.config_dir().join("config.toml");
 
-        let mut config = Config::default();
         config.output.encoder = EncoderId::X264;
         config.system.disk_threshold_gb = 1;
-        config.system.language = language;
 
         let deps = ControllerDeps {
             config,
@@ -232,6 +236,44 @@ fn start_success_enters_recording_and_writes_osc_true() {
     });
     assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
     assert!(effects.contains(&SideEffect::OscRecord(true)));
+}
+
+#[test]
+fn vrchat_audio_source_follows_the_capture_mode_for_every_recording() {
+    let mut system = Config::default();
+    system.audio.vrchat_system_audio = true;
+    let mut h = TestHarness::with_config(system);
+
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert_eq!(h.vrchat_audio.last_source().as_deref(), Some("system"));
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("start did not reach Recording");
+    };
+    assert_eq!(session.plan.audio.vrchat_source, "system");
+
+    h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert_eq!(
+        h.vrchat_audio.last_source().as_deref(),
+        Some("system"),
+        "the next recording must keep the system source"
+    );
+
+    let mut app_only = TestHarness::new();
+    app_only.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert_eq!(app_only.vrchat_audio.last_source().as_deref(), Some("auto"));
+    let State::Recording(session) = app_only.controller.snapshot().state else {
+        panic!("start did not reach Recording");
+    };
+    assert_eq!(session.plan.audio.vrchat_source, "auto");
 }
 
 #[test]

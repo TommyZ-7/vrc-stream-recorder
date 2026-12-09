@@ -25,6 +25,7 @@ use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
 use vrc_osc::OscEvent;
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
+    SYSTEM_AUDIO_SOURCE,
 };
 use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 use vrc_updater::UpdateInfo;
@@ -349,8 +350,11 @@ impl Controller {
             available as f64 / GIB as f64,
         );
 
-        let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
+        let mut plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
             .with_source_size(info.width, info.height);
+        // The plan snapshots the effective source so a resolution split keeps
+        // using the same application-only or system-wide selector.
+        plan.audio.vrchat_source = vrchat_cfg.source.clone();
 
         self.state = State::Starting(StartStep::ProbeEncoder);
         log::info!(
@@ -957,9 +961,14 @@ impl Controller {
     }
 
     fn vrchat_config(&self) -> AudioSourceConfig {
+        let source = if self.config.audio.vrchat_system_audio {
+            SYSTEM_AUDIO_SOURCE.to_owned()
+        } else {
+            self.config.audio.vrchat_source.clone()
+        };
         audio_source_config(
             self.config.audio.vrchat_enabled,
-            self.config.audio.vrchat_source.clone(),
+            source,
             self.config.audio.vrchat_volume_db,
         )
     }

@@ -17,6 +17,12 @@ use vrc_core::error::StartError;
 
 use crate::PlatformError;
 
+/// Source selector that captures all system audio instead of one application.
+///
+/// The platform audio implementation interprets this sentinel; the configured
+/// application selector is ignored while it is in effect.
+pub const SYSTEM_AUDIO_SOURCE: &str = "system";
+
 /// One audio source feeding a recording track.
 ///
 /// The struct lives in `vrc-platform` rather than `vrc-gstpipe` because the

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! VRChat application audio capture through a PipeWire virtual sink.
+//! VRChat application audio capture through a PipeWire virtual sink, plus
+//! optional system-wide capture.
 //!
 //! VRChat plays its audio on a normal PipeWire playback stream. Recording it
 //! without also capturing the rest of the desktop needs a private sink: this
@@ -9,9 +10,14 @@
 //! pushed into a GStreamer `appsrc`, which the recording engine consumes like
 //! any other audio source.
 //!
-//! Discovery reads `pw-dump`, so it works before any PipeWire object is
-//! created locally. The capture itself owns a dedicated PipeWire thread; none
-//! of the low-level PipeWire objects leave that thread.
+//! When the configured source is [`SYSTEM_AUDIO_SOURCE`], VRChat discovery is
+//! skipped and the default output monitor is captured through PulseAudio /
+//! PipeWire-Pulse (`pulsesrc device="@DEFAULT_MONITOR@"`). That mode does not
+//! require a running VRChat or a `pw-dump` playback node.
+//!
+//! Application discovery reads `pw-dump`, so it works before any PipeWire
+//! object is created locally. The capture itself owns a dedicated PipeWire
+//! thread; none of the low-level PipeWire objects leave that thread.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,8 +37,11 @@ use pw::proxy::ProxyT;
 use pw::spa;
 use vrc_core::error::StartError;
 use vrc_platform::CommandRunner;
-use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
+use vrc_platform::audio::{
+    AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, SYSTEM_AUDIO_SOURCE,
+};
 
+use crate::audio::probe_device;
 use crate::video::SystemCommandRunner;
 
 /// Default application selector used by the normal (non-test) constructor.
@@ -40,6 +49,14 @@ const DEFAULT_APP: &str = "VRChat";
 
 /// Selector that makes discovery pick the application automatically.
 const AUTO_SOURCE: &str = "auto";
+
+/// PulseAudio / PipeWire-Pulse name for the default output monitor.
+const SYSTEM_MONITOR_DEVICE: &str = "@DEFAULT_MONITOR@";
+
+/// Whether `source` selects the system-wide monitor instead of one app.
+fn is_system_source(source: &str) -> bool {
+    source.trim().eq_ignore_ascii_case(SYSTEM_AUDIO_SOURCE)
+}
 
 /// Sample rate of the capture stream and the `appsrc` caps.
 const SAMPLE_RATE: u32 = 48_000;
@@ -277,6 +294,10 @@ impl<R: CommandRunner> LinuxVrchatInput<R> {
 
 impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
+        if is_system_source(&cfg.source) {
+            return probe_system_audio();
+        }
+
         let nodes = self.discover()?;
         let node = self.selected(&nodes, &cfg.source)?;
 
@@ -287,6 +308,16 @@ impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
     }
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
+        if is_system_source(&cfg.source) {
+            return Ok(AudioSourceSpec {
+                element: build_system_source()?,
+                volume_db: cfg.volume_db,
+                enabled: cfg.enabled,
+                name: "system",
+                handle: None,
+            });
+        }
+
         let nodes = self.discover()?;
         let node = self.selected(&nodes, &cfg.source)?.clone();
 
@@ -302,6 +333,28 @@ impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
             handle: Some(Box::new(capture)),
         })
     }
+}
+
+/// Capture the default output monitor without looking for a VRChat node.
+fn probe_system_audio() -> Result<AudioProbe, StartError> {
+    probe_device(Some(SYSTEM_MONITOR_DEVICE)).map_err(|err| match err {
+        StartError::AudioUnavailable(_) => unavailable("system audio output"),
+        other => other,
+    })?;
+
+    Ok(AudioProbe {
+        available: true,
+        description: "system audio output".to_owned(),
+    })
+}
+
+/// Build the PulseAudio / PipeWire-Pulse capture of the default monitor.
+fn build_system_source() -> Result<gst::Element, StartError> {
+    ensure_gst()?;
+    gst::ElementFactory::make("pulsesrc")
+        .property("device", SYSTEM_MONITOR_DEVICE)
+        .build()
+        .map_err(|err| unavailable(format!("pulsesrc: {err}")))
 }
 
 /// Human-readable label for a discovered playback node.
@@ -1618,6 +1671,53 @@ mod tests {
         let _ = pipeline.set_state(gst::State::Null);
 
         assert_eq!(detail.as_deref(), Some("VRChat audio test failure"));
+    }
+
+    #[test]
+    fn system_mode_probe_skips_pw_dump() {
+        let input = LinuxVrchatInput::with_runner(FakeRunner::failing());
+
+        let result = input.probe(&config("  SyStEm  "));
+
+        assert!(
+            input.runner.calls().is_empty(),
+            "system mode must not discover VRChat nodes: {:?}",
+            input.runner.calls()
+        );
+        match result {
+            Ok(probe) => assert!(probe.available),
+            Err(StartError::AudioUnavailable(detail)) => {
+                assert!(
+                    detail.contains("system audio output"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            Err(other) => panic!("unexpected probe error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn system_mode_builds_the_default_monitor_source() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pulsesrc").is_none() {
+            eprintln!("skipping: pulsesrc is not installed");
+            return;
+        }
+
+        let input = LinuxVrchatInput::with_runner(FakeRunner::failing());
+        let spec = input.build_src(&config("system")).unwrap();
+
+        assert_eq!(spec.element.factory().unwrap().name(), "pulsesrc");
+        assert_eq!(
+            spec.element.property::<String>("device"),
+            "@DEFAULT_MONITOR@"
+        );
+        assert_eq!(spec.name, "system");
+        assert!(spec.handle.is_none());
+        assert!(
+            input.runner.calls().is_empty(),
+            "system mode must not discover VRChat nodes"
+        );
     }
 
     #[test]
