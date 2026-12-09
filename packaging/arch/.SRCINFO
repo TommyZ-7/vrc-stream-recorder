@@ -34,6 +34,7 @@ pkgbase = vrc-stream-recorder
 	optdepends = gst-plugin-va: VA-API H.264 encoder and post-processing
 	optdepends = nvidia-utils: NVENC H.264 encoder
 	optdepends = intel-media-driver: Intel QSV / VA-API backend
+	options = !lto
 	source = vrc-stream-recorder-0.1.0.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.1.0.tar.gz
 	sha256sums = SKIP
 
