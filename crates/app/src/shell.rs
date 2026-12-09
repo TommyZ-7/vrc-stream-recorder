@@ -64,6 +64,8 @@ pub struct AppArgs {
     pub autostart: bool,
     /// Print the GStreamer environment report and exit.
     pub check: bool,
+    /// Open the settings window even when a config file already exists.
+    pub show_settings: bool,
     /// Use the synthetic test video and audio sources.
     pub test_source: bool,
     /// Echo diagnostics to stderr. `GST_DEBUG` is left untouched.
@@ -94,6 +96,7 @@ impl AppArgs {
             match arg {
                 "--autostart" => parsed.autostart = true,
                 "--check" => parsed.check = true,
+                "--show-settings" => parsed.show_settings = true,
                 "--test-source" => parsed.test_source = true,
                 "--debug" => parsed.debug = true,
                 "--help" | "-h" => return Err(AppArgsError::Help),
@@ -106,11 +109,12 @@ impl AppArgs {
 
     /// Usage text shown for `--help` and invalid arguments.
     pub fn usage() -> &'static str {
-        "Usage: vrc-stream-recorder [--autostart] [--check] [--test-source] [--debug]\n\
+        "Usage: vrc-stream-recorder [--autostart] [--check] [--show-settings] [--test-source] [--debug]\n\
          \n\
          Options:\n\
          \x20 --autostart     Started by the desktop autostart entry (never opens settings)\n\
          \x20 --check         Print the GStreamer environment report and exit\n\
+         \x20 --show-settings Open the settings window at startup\n\
          \x20 --test-source   Use synthetic video and audio sources (test-source builds)\n\
          \x20 --debug         Echo diagnostics to stderr\n\
          \x20 -h, --help      Print this help"
@@ -511,6 +515,7 @@ pub struct Shell {
     osc_config: OscConfig,
     osc_startup_error: Option<OscError>,
     first_run: bool,
+    show_settings: bool,
     launched_by_autostart: bool,
     quit: bool,
 }
@@ -562,6 +567,7 @@ impl Shell {
             osc_config,
             osc_startup_error: None,
             first_run,
+            show_settings: false,
             launched_by_autostart: false,
             quit: false,
         }
@@ -619,6 +625,7 @@ impl Shell {
             osc_config,
             osc_startup_error: None,
             first_run,
+            show_settings: false,
             launched_by_autostart: autostart,
             quit: false,
         };
@@ -628,10 +635,11 @@ impl Shell {
 
     /// Whether startup should open the settings window.
     ///
-    /// Only a first run (no config file) opens settings, and autostart launches
+    /// An explicit `--show-settings` request always opens settings. Otherwise
+    /// only a first run (no config file) opens settings, and autostart launches
     /// never show a window.
     pub fn should_open_settings_on_start(&self) -> bool {
-        self.first_run && !self.launched_by_autostart
+        self.show_settings || (self.first_run && !self.launched_by_autostart)
     }
 
     /// Shared locale handle, also used by the notifier and tray labels.
@@ -655,6 +663,15 @@ impl Shell {
     /// Autostart launches never open the settings window, even on a first run.
     pub fn with_launched_by_autostart(mut self, launched: bool) -> Shell {
         self.launched_by_autostart = launched;
+        self
+    }
+
+    /// Open the settings window at startup on an explicit user request.
+    ///
+    /// Unlike a first run, this overrides the autostart suppression so the
+    /// Start menu / desktop "Settings" shortcut always shows the window.
+    pub fn with_show_settings(mut self, show: bool) -> Shell {
+        self.show_settings = show;
         self
     }
 

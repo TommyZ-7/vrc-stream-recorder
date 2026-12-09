@@ -143,7 +143,8 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_controller_thread(controller_thread)
         .with_osc(osc_service, osc_tx)
         .with_diagnostics(diagnostics)
-        .with_launched_by_autostart(args.autostart);
+        .with_launched_by_autostart(args.autostart)
+        .with_show_settings(args.show_settings);
 
     let _signal_thread = spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 
@@ -308,7 +309,8 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_controller_thread(controller_thread)
         .with_osc(osc_service, osc_tx)
         .with_diagnostics(diagnostics)
-        .with_launched_by_autostart(args.autostart);
+        .with_launched_by_autostart(args.autostart)
+        .with_show_settings(args.show_settings);
 
     let _signal_thread =
         platform_windows::spawn_signal_bridge(commands_tx, shell.ui_context_handle());

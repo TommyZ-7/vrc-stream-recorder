@@ -151,15 +151,15 @@ pub fn check(platform: Platform) -> CheckReport {
 
 /// Preferred AAC encoder factory name.
 ///
-/// `aacenc` is preferred and `fdkaacenc` is the fallback. Call [`init`] first.
+/// The order keeps the best available encoder per platform: `aacenc` and
+/// `fdkaacenc` when the distribution ships them, `voaacenc` on Ubuntu 24.04,
+/// `avenc_aac` from gst-libav, and Media Foundation's `mfaacenc` on Windows.
+/// Call [`init`] first.
 pub fn aac_factory() -> Option<&'static str> {
-    if gst::ElementFactory::find("aacenc").is_some() {
-        Some("aacenc")
-    } else if gst::ElementFactory::find("fdkaacenc").is_some() {
-        Some("fdkaacenc")
-    } else {
-        None
-    }
+    ["aacenc", "fdkaacenc", "voaacenc", "avenc_aac", "mfaacenc"]
+        .iter()
+        .copied()
+        .find(|factory| gst::ElementFactory::find(factory).is_some())
 }
 
 #[cfg(test)]
@@ -189,10 +189,17 @@ mod tests {
     }
 
     #[test]
-    fn aac_factory_prefers_aacenc_then_fdkaacenc() {
+    fn aac_factory_uses_the_documented_priority() {
         crate::init().unwrap();
         let aac = aac_factory();
-        assert!(matches!(aac, Some("aacenc") | Some("fdkaacenc")));
+        assert!(matches!(
+            aac,
+            Some("aacenc")
+                | Some("fdkaacenc")
+                | Some("voaacenc")
+                | Some("avenc_aac")
+                | Some("mfaacenc")
+        ));
         if gst::ElementFactory::find("aacenc").is_some() {
             assert_eq!(aac, Some("aacenc"));
         }

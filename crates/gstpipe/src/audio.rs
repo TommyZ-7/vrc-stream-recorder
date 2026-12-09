@@ -478,6 +478,7 @@ fn configure_aac_encoder(element: &gst::Element, factory: &str) -> Result<(), St
     match factory {
         "aacenc" => set_encoder_property_from_str_if_present(element, "profile", "lc"),
         "fdkaacenc" => set_encoder_property_from_str_if_present(element, "rate-control", "cbr"),
+        "avenc_aac" => set_encoder_property_from_str_if_present(element, "base-profile", "lc"),
         _ => Ok(()),
     }
 }

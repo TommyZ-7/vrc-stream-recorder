@@ -41,6 +41,7 @@ fn parses_autostart_flag() {
     let args = AppArgs::parse_from(["vrc-stream-recorder", "--autostart"]).unwrap();
     assert!(args.autostart);
     assert!(!args.check);
+    assert!(!args.show_settings);
     assert!(!args.test_source);
     assert!(!args.debug);
 }
@@ -51,12 +52,14 @@ fn parses_every_flag_together() {
         "vrc-stream-recorder",
         "--autostart",
         "--check",
+        "--show-settings",
         "--test-source",
         "--debug",
     ])
     .unwrap();
     assert!(args.autostart);
     assert!(args.check);
+    assert!(args.show_settings);
     assert!(args.test_source);
     assert!(args.debug);
 }
@@ -102,6 +105,15 @@ fn the_autostart_launch_flag_also_suppresses_first_run_settings() {
     assert!(!shell.should_open_settings_on_start());
 }
 
+#[test]
+fn an_explicit_show_settings_request_opens_even_with_autostart() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = Shell::for_test(dir.path(), true)
+        .with_launched_by_autostart(true)
+        .with_show_settings(true);
+    assert!(shell.should_open_settings_on_start());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_existing_config_does_not_open_settings() {
@@ -111,6 +123,9 @@ fn an_existing_config_does_not_open_settings() {
 
     let shell = Shell::for_test(dir.path(), false);
     assert!(!shell.should_open_settings_on_start());
+
+    let shell = Shell::for_test(dir.path(), false).with_show_settings(true);
+    assert!(shell.should_open_settings_on_start());
 }
 
 #[test]
