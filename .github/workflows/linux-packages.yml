@@ -248,9 +248,8 @@ jobs:
           rm -rf "$work"
           mkdir -p "$work"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git -C "$GITHUB_WORKSPACE" archive --format=tar.gz \
-            --prefix="vrc-stream-recorder-0.1.0/" \
-            -o "$work/vrc-stream-recorder-0.1.0.tar.gz" HEAD
+          (cd "$GITHUB_WORKSPACE" && tar --exclude=.git -czf "$work/vrc-stream-recorder-0.1.0.tar.gz" \
+            --transform "s,^\\./,vrc-stream-recorder-0.1.0/," .)
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-0.1.0.tar.gz\")|" "$work/PKGBUILD"
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"

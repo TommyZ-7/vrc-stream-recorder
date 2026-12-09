@@ -351,9 +351,8 @@ jobs:
           # pkgver cannot contain a hyphen, so a prerelease version is mapped
           # from 0.1.1-test to 0.1.1_test for the package only.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git -C "$GITHUB_WORKSPACE" archive --format=tar.gz \
-            --prefix="vrc-stream-recorder-$arch_version/" \
-            -o "$work/vrc-stream-recorder-$arch_version.tar.gz" HEAD
+          (cd "$GITHUB_WORKSPACE" && tar --exclude=.git -czf "$work/vrc-stream-recorder-$arch_version.tar.gz" \
+            --transform "s,^\\./,vrc-stream-recorder-$arch_version/," .)
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
           sed -i "s/^pkgver=.*/pkgver=$arch_version/" "$work/PKGBUILD"
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-$arch_version.tar.gz\")|" "$work/PKGBUILD"
