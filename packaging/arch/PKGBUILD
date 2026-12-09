@@ -95,6 +95,8 @@ package() {
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 packaging/linux/THIRD_PARTY_LICENSES.txt \
         "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY_LICENSES.txt"
+    install -Dm644 packaging/linux/BUNDLED_LIBRARIES.txt \
+        "$pkgdir/usr/share/doc/$pkgname/BUNDLED_LIBRARIES.txt"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 crates/ui/assets/fonts/OFL.txt \
         "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
