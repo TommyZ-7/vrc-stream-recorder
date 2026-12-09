@@ -103,3 +103,27 @@ jobs:
             dist/VRCStreamRecorder-*-linux-x86_64.AppImage
             dist/VRCStreamRecorder-*-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  arch:
+    name: Arch Linux package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and runtime dependencies
+        run: |
+          pacman -Syu --noconfirm base-devel git rust cargo pkgconf clang \
+            gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+            gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+            libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
+            libxcursor libxrandr libxi libxcb mesa libglvnd namcap
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Validate PKGBUILD and generated .SRCINFO
+        run: |
+          cd "$GITHUB_WORKSPACE/packaging/arch"
+          su builder -c 'makepkg --printsrcinfo' > /tmp/srcinfo
+          diff -u .SRCINFO /tmp/srcinfo
+          namcap PKGBUILD

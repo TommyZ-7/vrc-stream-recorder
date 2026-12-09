@@ -1,0 +1,68 @@
+# Maintainer: TommyZ-7 <tommyz7@users.noreply.github.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+pkgname=vrc-stream-recorder
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="VRChat Stream Camera recorder"
+arch=('x86_64')
+url="https://github.com/TommyZ-7/vrc-stream-recorder"
+license=('GPL-3.0-or-later' 'OFL-1.1')
+depends=(
+    'gstreamer'
+    'gst-plugins-base'
+    'gst-plugins-good'
+    'gst-plugins-bad'
+    'gst-plugins-ugly'
+    'gst-plugin-pipewire'
+    'pipewire'
+    'pipewire-pulse'
+    'libnotify'
+    'libva'
+    'vulkan-icd-loader'
+    'libxkbcommon'
+    'wayland'
+    'libx11'
+    'libxcursor'
+    'libxrandr'
+    'libxi'
+    'libxcb'
+    'mesa'
+    'libglvnd'
+)
+makedepends=('cargo' 'rust' 'pkgconf' 'clang')
+optdepends=(
+    'gst-plugin-va: VA-API H.264 encoder and post-processing'
+    'nvidia-utils: NVENC H.264 encoder'
+    'intel-media-driver: Intel QSV / VA-API backend'
+)
+install="$pkgname.install"
+source=("$pkgname-$pkgver.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname-$pkgver"
+    cargo build --release --locked -p vrc-app
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+
+    install -Dm755 target/release/vrc-stream-recorder \
+        "$pkgdir/usr/bin/vrc-stream-recorder"
+    install -Dm644 packaging/linux/deb/usr/share/applications/io.github.tommyz7.VRCStreamRecorder.desktop \
+        "$pkgdir/usr/share/applications/io.github.tommyz7.VRCStreamRecorder.desktop"
+    install -Dm644 packaging/linux/deb/usr/share/icons/hicolor/128x128/apps/io.github.tommyz7.VRCStreamRecorder.png \
+        "$pkgdir/usr/share/icons/hicolor/128x128/apps/io.github.tommyz7.VRCStreamRecorder.png"
+
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 packaging/linux/THIRD_PARTY_LICENSES.txt \
+        "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY_LICENSES.txt"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 crates/ui/assets/fonts/OFL.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+    install -Dm644 packaging/licenses/LGPL-2.1.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-GStreamer-LGPL-2.1.txt"
+    install -Dm644 packaging/licenses/GPL-2.0.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-x264-GPL-2.0.txt"
+}
