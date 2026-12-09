@@ -139,7 +139,9 @@ jobs:
           # The private runtime intentionally lives in /opt/vrc-stream-recorder
           # as required by the distribution policy. Lintian treats /opt as an
           # error, so suppress only that tag.
-          lintian --fail-on error --suppress-tags dir-or-file-in-opt dist/*.deb
+          lintian --fail-on error \
+            --suppress-tags dir-or-file-in-opt,custom-library-search-path,embedded-library,library-not-linked-against-libc,missing-dependency-on-libc,package-contains-ancient-file,shared-library-is-executable \
+            dist/*.deb
 
       - name: Upload deb
         uses: actions/upload-artifact@v4

@@ -38,6 +38,9 @@ fi
 # The runtime stage only walks plugin/scanner dependencies. The application
 # binary links glib/gio directly, so copy its private closure too.
 vrc_copy_elf_dependencies "$private_root/vrc-stream-recorder"
+# Debian's lintian requires shared objects to be non-executable. GStreamer's
+# install tree marks plugins 0755; dlopen does not need the executable bit.
+find "$private_root" -type f -name '*.so*' -exec chmod 0644 {} +
 install_linux_private_launcher "$root" "$stage/usr/bin/vrc-stream-recorder"
 
 # Static package payload: desktop entry, icon, copyright, changelog template.
