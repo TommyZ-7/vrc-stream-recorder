@@ -102,6 +102,7 @@ impl RecordingEngine for FakeEngine {
 struct TestHarness {
     controller: Controller,
     video: FakeVideoInput,
+    vrchat_audio: FakeAudioInput,
     engine: FakeEngine,
     _temp: tempfile::TempDir,
 }
@@ -113,6 +114,7 @@ impl TestHarness {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
         let video = FakeVideoInput::new();
+        let vrchat_audio = FakeAudioInput::new("vrchat");
         let engine = FakeEngine::default();
         let clock = FakeClock::new(Instant::now());
         let disk = FakeDisk::with_gb(10.0);
@@ -127,7 +129,7 @@ impl TestHarness {
             config,
             paths: Box::new(paths),
             video: Box::new(video.clone()),
-            vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
+            vrchat_audio: Box::new(vrchat_audio.clone()),
             mic_audio: Box::new(FakeAudioInput::new("mic")),
             engine: Box::new(engine.clone()),
             notifier: Box::new(FakeNotifier::default()),
@@ -140,6 +142,7 @@ impl TestHarness {
         Self {
             controller: Controller::new(deps),
             video,
+            vrchat_audio,
             engine,
             _temp: temp,
         }
@@ -232,6 +235,43 @@ fn osc_audio_toggles_apply_to_the_next_recording_only() {
     assert!(!next_audio.vrchat_enabled);
     assert_eq!(next_audio.mic_source, active_plan.audio.mic_source);
     assert_eq!(next_audio.vrchat_source, active_plan.audio.vrchat_source);
+}
+
+#[test]
+fn osc_audio_source_switch_applies_to_the_next_recording_only() {
+    let mut h = TestHarness::new();
+    h.handle(Command::Osc(OscEvent::Record(true)));
+    let active_plan = h.recording_plan();
+    assert!(!active_plan.audio.vrchat_system_audio);
+    assert_eq!(h.vrchat_audio.last_system_audio(), Some(false));
+
+    let effects = h.handle(Command::Osc(OscEvent::VrchatAudioSource(true)));
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert!(
+        !h.recording_plan().audio.vrchat_system_audio,
+        "the active recording plan must not change"
+    );
+    assert_eq!(
+        h.vrchat_audio.last_system_audio(),
+        Some(false),
+        "the active audio source must not be rebuilt"
+    );
+
+    h.handle(Command::Osc(OscEvent::Record(false)));
+    h.handle(Command::Osc(OscEvent::Record(true)));
+
+    let next_audio = h.engine.last_audio().expect("the engine received a plan");
+    assert!(next_audio.vrchat_system_audio);
+    assert_eq!(h.vrchat_audio.last_system_audio(), Some(true));
+
+    // Switching back to app-only is also stored for the next recording.
+    h.handle(Command::Osc(OscEvent::VrchatAudioSource(false)));
+    h.handle(Command::Osc(OscEvent::Record(false)));
+    h.handle(Command::Osc(OscEvent::Record(true)));
+
+    let next_audio = h.engine.last_audio().expect("the engine received a plan");
+    assert!(!next_audio.vrchat_system_audio);
+    assert_eq!(h.vrchat_audio.last_system_audio(), Some(false));
 }
 
 #[test]

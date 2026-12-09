@@ -1123,19 +1123,20 @@ impl Shell {
 
         let new_config = self.config.osc.clone();
         let old_config = self.osc_config.clone();
+        let source = self.config.audio.vrchat_system_audio;
         let same_listen_port = new_config.listen_port == old_config.listen_port;
         let old_service = self.current_osc();
 
         if same_listen_port && old_service.is_some() {
             self.stop_osc_service();
-            match OscService::start(new_config.clone(), tx.clone()) {
+            match OscService::start_with_source(new_config.clone(), tx.clone(), source) {
                 Ok(service) => {
                     self.replace_osc(Some(service));
                     self.osc_config = new_config;
                 }
                 Err(err) => {
                     self.notify_osc_error(&err);
-                    match OscService::start(old_config.clone(), tx) {
+                    match OscService::start_with_source(old_config.clone(), tx, source) {
                         Ok(service) => {
                             log::info!("restored the previous OSC configuration");
                             self.replace_osc(Some(service));
@@ -1150,7 +1151,7 @@ impl Shell {
             return;
         }
 
-        match OscService::start(new_config.clone(), tx) {
+        match OscService::start_with_source(new_config.clone(), tx, source) {
             Ok(service) => {
                 if let Some(old) = self.replace_osc(Some(service)) {
                     old.shutdown();
@@ -1660,6 +1661,7 @@ mod tests {
         osc_tx.send(OscEvent::Record(true)).unwrap();
         osc_tx.send(OscEvent::Mic(false)).unwrap();
         osc_tx.send(OscEvent::VrchatAudio(false)).unwrap();
+        osc_tx.send(OscEvent::VrchatAudioSource(true)).unwrap();
         drop(osc_tx);
 
         handle.join().unwrap();
@@ -1669,6 +1671,7 @@ mod tests {
                 Command::Osc(OscEvent::Record(true)),
                 Command::Osc(OscEvent::Mic(false)),
                 Command::Osc(OscEvent::VrchatAudio(false)),
+                Command::Osc(OscEvent::VrchatAudioSource(true)),
             ]
         );
     }

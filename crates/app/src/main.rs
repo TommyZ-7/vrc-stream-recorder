@@ -124,7 +124,11 @@ fn run_app(args: AppArgs) -> ExitCode {
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start(config.osc.clone(), osc_tx.clone()) {
+        match OscService::start_with_source(
+            config.osc.clone(),
+            osc_tx.clone(),
+            config.audio.vrchat_system_audio,
+        ) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");
@@ -290,7 +294,11 @@ fn run_app(args: AppArgs) -> ExitCode {
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start(config.osc.clone(), osc_tx.clone()) {
+        match OscService::start_with_source(
+            config.osc.clone(),
+            osc_tx.clone(),
+            config.audio.vrchat_system_audio,
+        ) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");

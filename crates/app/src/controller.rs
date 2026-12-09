@@ -219,8 +219,8 @@ impl Controller {
     /// Apply one OSC parameter change.
     ///
     /// Record edges behave like tray/UI start and stop commands. Audio toggles
-    /// only change the configuration used by the next recording; the active
-    /// plan is never mutated.
+    /// and the audio source switch only change the configuration used by the
+    /// next recording; the active plan is never mutated.
     fn osc(&mut self, event: OscEvent) -> Vec<SideEffect> {
         match event {
             OscEvent::Record(true) => {
@@ -245,6 +245,11 @@ impl Controller {
             OscEvent::VrchatAudio(enabled) => {
                 log::info!("OSC VRChat audio toggle: enabled={enabled}");
                 self.config.audio.vrchat_enabled = enabled;
+                vec![SideEffect::SnapshotChanged]
+            }
+            OscEvent::VrchatAudioSource(system_wide) => {
+                log::info!("OSC VRChat audio source: system_wide={system_wide}");
+                self.config.audio.vrchat_system_audio = system_wide;
                 vec![SideEffect::SnapshotChanged]
             }
         }
