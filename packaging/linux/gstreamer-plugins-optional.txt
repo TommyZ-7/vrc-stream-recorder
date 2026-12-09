@@ -1,12 +1,11 @@
 # Optional GStreamer 1.28.8 plugins bundled when the supplied prefix
 # provides them.
 #
-# Hardware encoders are selected only after a probe, so a missing plugin is
-# harmless. At least one AAC plugin (fdkaac or voaac) must be present for the
-# recording pipeline; the staging helper enforces that separately.
-libgstva.so
+# Required plugins are in gstreamer-plugins.txt: x264, VA-API, FDK AAC,
+# PipeWire, and PulseAudio are release requirements. Vulkan Video and other
+# hardware encoders are optional; the Ubuntu 24.04 portable prefix does not
+# include Vulkan Video.
 libgstvulkan.so
 libgstnvcodec.so
 libgstqsv.so
-libgstfdkaac.so
 libgstvoaacenc.so

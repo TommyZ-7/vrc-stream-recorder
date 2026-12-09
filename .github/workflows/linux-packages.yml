@@ -28,7 +28,6 @@ jobs:
             libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxv-dev \
             libwayland-dev wayland-protocols libdrm-dev libgbm-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libvulkan-dev mesa-vulkan-drivers glslc glslang-tools \
             libva-dev libgudev-1.0-dev libpulse-dev \
             libpipewire-0.3-dev libspa-0.2-dev gstreamer1.0-pipewire \
             libx264-dev libfdk-aac-dev \
@@ -174,26 +173,13 @@ jobs:
 
   arch:
     name: Arch Linux package
-    needs: gstreamer
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download GStreamer prefix
-        uses: actions/download-artifact@v4
-        with:
-          name: gstreamer-linux-prefix
-          path: ${{ runner.temp }}/gstreamer-artifact
-
-      - name: Extract GStreamer prefix
-        run: |
-          mkdir -p "$RUNNER_TEMP/gstreamer"
-          tar -xJf "$RUNNER_TEMP/gstreamer-artifact/gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz" \
-            -C "$RUNNER_TEMP/gstreamer"
-          echo "GSTREAMER_PREFIX=$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" >> "$GITHUB_ENV"
-
-      - name: Install build dependencies
+      - name: Install native GStreamer build dependencies
+        shell: bash
         run: |
           pacman -Syu --noconfirm base-devel git rust cargo pkgconf clang \
             gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
@@ -202,6 +188,12 @@ jobs:
             libxcursor libxrandr libxi libxcb mesa libglvnd namcap
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
+          installed="$(gst-inspect-1.0 --version | sed -n 's/^GStreamer //p' | head -n 1)"
+          if [[ "$installed" != "$GSTREAMER_VERSION" ]]; then
+            echo "::error::Arch GStreamer is $installed; expected $GSTREAMER_VERSION"
+            exit 1
+          fi
+          echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"
 
       - name: Validate PKGBUILD and generated .SRCINFO
         run: |

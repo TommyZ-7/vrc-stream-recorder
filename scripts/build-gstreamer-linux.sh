@@ -10,6 +10,11 @@
 # so this script installs Ubuntu's gstreamer1.0-pipewire plugin and the SPA
 # client plugins into the prefix and verifies pipewiresrc there.
 #
+# The prefix is made self-contained by copying the non-excluded ELF
+# dependencies of its libraries, plugins, scanner, and SPA plugins. Vulkan
+# Video is disabled: Ubuntu 24.04's Vulkan-Headers cannot build the GStreamer
+# 1.28.8 Vulkan Video plugin, so the portable prefix does not claim it.
+#
 # Usage:
 #   sudo apt-get install ...   # see the CI job / --check-deps output
 #   scripts/build-gstreamer-linux.sh \
@@ -22,6 +27,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/linux-runtime.sh
+source "$root/scripts/lib/linux-runtime.sh"
 version="${GSTREAMER_VERSION:-1.28.8}"
 prefix="${GSTREAMER_BUILD_PREFIX:-$root/dist/gstreamer-$version-linux-x86_64}"
 output="${GSTREAMER_BUILD_OUTPUT:-$root/dist}"
@@ -143,14 +150,11 @@ check_deps() {
     for tool in curl tar xz sha256sum meson ninja pkg-config cc c++ python3 make; do
         require_tool "$tool"
     done
-    if ! command -v glslc >/dev/null 2>&1 && ! command -v glslangValidator >/dev/null 2>&1; then
-        die "Vulkan shader compiler not found: install glslc or glslang-tools"
-    fi
 
     local module
     for module in \
         glib-2.0 gobject-2.0 gmodule-2.0 gio-2.0 gio-unix-2.0 \
-        libva vulkan x264 fdk-aac libpulse libpipewire-0.3 \
+        libva x264 fdk-aac libpulse libpipewire-0.3 \
         libavcodec libavformat libavutil libavfilter libswscale libswresample \
         libdrm x11 xext xfixes xi xrandr wayland-client gudev-1.0; do
         require_pkg "$module"
@@ -273,6 +277,9 @@ download_tarballs
 extract_tarballs
 
 # Start from a clean prefix so stale host/plugin files cannot leak in.
+if ! vrc_assert_safe_rm_prefix "$prefix"; then
+    exit 1
+fi
 rm -rf "$prefix"
 mkdir -p "$prefix"
 
@@ -288,7 +295,7 @@ build_module gst-plugins-good \
     -Dv4l2=disabled
 build_module gst-plugins-bad \
     -Ddoc=disabled -Dtests=disabled -Dexamples=disabled -Dintrospection=disabled \
-    -Dtools=disabled -Dva=enabled -Dvulkan=enabled -Dfdkaac=enabled \
+    -Dtools=disabled -Dva=enabled -Dvulkan=disabled -Dfdkaac=enabled \
     -Dwayland=disabled -Dx11=disabled -Dgl=disabled -Dnvcodec=disabled
 build_module gst-plugins-ugly \
     -Ddoc=disabled -Dtests=disabled -Dgpl=enabled -Dx264=enabled
@@ -334,6 +341,36 @@ fi
 echo "==> bundling SPA client plugins: $spa_dir"
 rm -rf "$prefix/lib/spa-0.2"
 cp -a "$spa_dir" "$prefix/lib/spa-0.2"
+
+# Make the prefix self-contained for packaging. Copy the non-excluded ELF
+# dependencies of the prefix libraries, plugins, scanner, and SPA plugins
+# (glib, libpipewire, libpulse, libfdk-aac, libx264, ...). The copier strips
+# LD_PRELOAD/LD_AUDIT and excludes the C runtime, X11/Wayland/GL, and
+# libfakeroot.
+echo "==> copying non-excluded ELF dependencies into $prefix/lib"
+VRC_LIB_SEARCH_PATH="$prefix/lib"
+VRC_LIB_DEST="$prefix/lib"
+VRC_SEEN_LIBS=()
+for lib in "$prefix/lib"/*.so*; do
+    [[ -e "$lib" ]] || continue
+    VRC_SEEN_LIBS["$(basename "$lib")"]=1
+done
+for lib in "$prefix/lib"/*.so*; do
+    [[ -e "$lib" ]] || continue
+    vrc_copy_elf_dependencies "$lib"
+done
+for plugin in "$prefix/lib/gstreamer-1.0"/*.so; do
+    [[ -e "$plugin" ]] || continue
+    vrc_copy_elf_dependencies "$plugin"
+done
+vrc_copy_elf_dependencies "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner"
+while IFS= read -r -d '' spa_plugin; do
+    vrc_copy_elf_dependencies "$spa_plugin"
+done < <(find "$prefix/lib/spa-0.2" -type f -name '*.so*' -print0)
+
+if find "$prefix" -name 'libfakeroot*.so*' -print -quit | grep -q .; then
+    die "libfakeroot leaked into the GStreamer prefix"
+fi
 
 # Keep the license texts with the prefix. The package scripts also install the
 # application's third-party license files.
@@ -387,21 +424,27 @@ verify_prefix() {
 
     local element missing=()
     for element in \
-        x264enc pipewiresrc pulsesrc mp4mux vah264enc vulkanh264enc \
+        x264enc pipewiresrc pulsesrc mp4mux vah264enc \
         appsrc appsink videotestsrc audiotestsrc videoconvertscale \
         videorate audioresample audioconvert volume audiodynamic; do
         if ! "$inspect" --exists "$element" >/dev/null 2>&1; then
             missing+=("$element")
         fi
     done
-    if ! "$inspect" --exists fdkaacenc >/dev/null 2>&1 &&
-        ! "$inspect" --exists aacenc >/dev/null 2>&1; then
-        missing+=("fdkaacenc|aacenc")
+    if ! "$inspect" --exists fdkaacenc >/dev/null 2>&1; then
+        missing+=("fdkaacenc")
     fi
     if ((${#missing[@]} > 0)); then
         die "required GStreamer elements missing from $plugin_dir: ${missing[*]} (check the matching build deps and plugin lists)"
     fi
-    echo "==> verified required elements: x264enc pipewiresrc pulsesrc mp4mux vah264enc vulkanh264enc appsrc appsink"
+    echo "==> verified required elements: x264enc pipewiresrc pulsesrc mp4mux vah264enc fdkaacenc appsrc appsink"
+
+    for dep in libgstreamer-1.0.so.0 libx264.so libfdk-aac.so libpipewire-0.3.so libpulse.so libglib-2.0.so.0; do
+        if ! compgen -G "$prefix/lib/$dep*" >/dev/null; then
+            die "bundled dependency missing from prefix: $dep"
+        fi
+    done
+    echo "==> verified self-contained dependency libraries in $prefix/lib"
 }
 
 verify_prefix

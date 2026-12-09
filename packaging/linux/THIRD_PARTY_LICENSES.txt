@@ -4,10 +4,17 @@ VRC Stream Recorder - third-party licenses (Linux packages)
 VRC Stream Recorder itself is licensed under GPL-3.0-or-later. The complete
 license text is in LICENSE.
 
-Every Linux package (deb, AppImage, tar.gz, Arch) bundles the same GStreamer
-1.28.8 runtime under a private path. The deb and Arch packages place it under
+Every Linux package (deb, AppImage, tar.gz, Arch) bundles a private GStreamer
+1.28.8 runtime. The deb and Arch packages place it under
 /opt/vrc-stream-recorder; the AppImage and tar.gz use the AppDir tree. No
 system GStreamer runtime is used or required.
+
+The portable Ubuntu 24.04 prefix is built from the GStreamer 1.28.8 tarballs,
+the distro PipeWire GStreamer plugin/SPA plugins, and the non-excluded ELF
+dependencies from the Ubuntu 24.04 build host (glib, libpulse, libpipewire,
+libx264, libfdk-aac, libva, and their transitive libraries). The Arch package
+is built natively against Arch's GStreamer 1.28.8 and stages the same private
+layout.
 
 1. GStreamer 1.28.8
    Copyright (C) 1999-2026 The GStreamer team.
@@ -17,40 +24,66 @@ system GStreamer runtime is used or required.
    Source:  https://gstreamer.freedesktop.org/src/
             https://gitlab.freedesktop.org/gstreamer/gstreamer
 
-2. x264 (libgstx264.so / x264enc)
+2. libx264 / x264 (libx264.so, libgstx264.so / x264enc)
    Copyright (C) 2003-2026 x264 project authors.
-   License: GPL-2.0-or-later. See LICENSE-x264-GPL-2.0.txt.
+   License: GPL-2.0-or-later. See LICENSE-x264-GPL-2.0.txt and
+   LICENSE-libx264-GPL-2.0.txt.
    Project: https://www.videolan.org/developers/x264.html
    Source:  https://code.videolan.org/videolan/x264
 
    x264 is loaded as a bundled GStreamer plugin. Its source is included in the
    release's third-party source archive.
 
-3. AAC encoders (libgstfdkaac.so or libgstvoaacenc.so)
-   FDK AAC: Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung
-   der angewandten Forschung e.V. License: FDK AAC Codec Library for Android.
-   See LICENSE-FDK-AAC.txt.
-   VisualOn AAC encoder: Copyright (C) 2010-2012 VisualOn, Inc.
-   License: Apache-2.0. See LICENSE-Apache-2.0.txt.
-   The application uses the AAC plugin bundled in the GStreamer 1.28.8 runtime.
+3. FDK AAC (libfdk-aac.so, libgstfdkaac.so / fdkaacenc)
+   Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung der
+   angewandten Forschung e.V.
+   License: FDK AAC Codec Library for Android. See LICENSE-FDK-AAC.txt.
+   The application uses the FDK AAC plugin bundled in the GStreamer 1.28.8
+   runtime. VisualOn AAC (libgstvoaacenc.so / voaacenc) may also be present
+   under Apache-2.0; see LICENSE-Apache-2.0.txt.
 
-4. Noto Sans JP
+4. GLib / GObject / GIO / GModule (bundled ELF dependencies)
+   Copyright (C) 1995-2026 The GLib team and contributors.
+   License: LGPL-2.1-or-later. See LICENSE-glib-LGPL-2.1.txt.
+   Project: https://gitlab.gnome.org/GNOME/glib
+   Source:  Ubuntu 24.04 archive package glib2.0; upstream source is available
+            from the Ubuntu source package and the project URL.
+
+5. PulseAudio client libraries (libpulse.so, libpulsecommon)
+   Copyright (C) 2004-2026 The PulseAudio authors.
+   License: LGPL-2.1-or-later. See LICENSE-libpulse-LGPL-2.1.txt.
+   Project: https://www.freedesktop.org/wiki/Software/PulseAudio/
+   Source:  Ubuntu 24.04 archive package pulseaudio; upstream source is
+            available from the Ubuntu source package and the project URL.
+
+6. PipeWire / libpipewire / libspa / gst-plugin-pipewire
+   Copyright (C) 2018-2026 PipeWire authors.
+   License: MIT. See LICENSE-PipeWire-MIT.txt.
+   Project: https://pipewire.org/
+   Source:  Ubuntu 24.04 archive package pipewire for the portable prefix;
+            Arch package pipewire for the Arch package. Upstream source is
+            available from the Ubuntu/Arch source packages and the project URL.
+   The bundled PipeWire GStreamer plugin provides pipewiresrc. The PipeWire
+   daemon itself is still a host service.
+
+7. libva (bundled when present)
+   Copyright (C) 2007-2026 Intel Corporation and contributors.
+   License: MIT. See the libva distribution for the complete text.
+   Project: https://github.com/intel/libva
+
+8. Noto Sans JP
    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
    'Source'. Noto is a trademark of Google Inc.
    License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
    Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
 
-5. PipeWire / libpipewire / gst-plugin-pipewire
-   Copyright (C) 2018-2026 PipeWire authors.
-   License: MIT. See LICENSE-PipeWire-MIT.txt.
-   Project: https://pipewire.org/
-   The bundled PipeWire GStreamer plugin provides pipewiresrc. The PipeWire
-   daemon itself is still a host service.
-
-6. libva (bundled when present)
-   Copyright (C) 2007-2026 Intel Corporation and contributors.
-   License: MIT. See the libva distribution for the complete text.
-   Project: https://github.com/intel/libva
+Source provenance: the release's third-party-source.tar.gz contains the
+GStreamer 1.28.8 and x264 upstream source tarballs plus the license texts
+above. The other bundled ELF libraries are unmodified binaries from the
+Ubuntu 24.04 archive (portable prefix) or the Arch Linux package repository
+(Arch package); their corresponding source is available from those
+distributions under the same package versions, and is not duplicated in the
+release source archive. See SOURCE-OFFER.txt for the exact offer.
 
 No warranty is provided by the copyright holders. See the license texts for
 the exact terms.

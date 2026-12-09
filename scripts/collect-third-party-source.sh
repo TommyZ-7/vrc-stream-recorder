@@ -195,11 +195,38 @@ cp "$root/LICENSE" "$stage/licenses/LICENSE"
 cp "$root/packaging/linux/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY_LICENSES-linux.txt"
 cp "$root/packaging/windows/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY_LICENSES-windows.txt"
 cp "$root/packaging/licenses/LGPL-2.1.txt" "$stage/licenses/LICENSE-GStreamer-LGPL-2.1.txt"
+cp "$root/packaging/licenses/LGPL-2.1-glib.txt" "$stage/licenses/LICENSE-glib-LGPL-2.1.txt"
+cp "$root/packaging/licenses/LGPL-2.1-libpulse.txt" "$stage/licenses/LICENSE-libpulse-LGPL-2.1.txt"
 cp "$root/packaging/licenses/GPL-2.0.txt" "$stage/licenses/LICENSE-x264-GPL-2.0.txt"
+cp "$root/packaging/licenses/GPL-2.0-libx264.txt" "$stage/licenses/LICENSE-libx264-GPL-2.0.txt"
+cp "$root/packaging/licenses/FDK-AAC.txt" "$stage/licenses/LICENSE-FDK-AAC.txt"
+cp "$root/packaging/licenses/Apache-2.0.txt" "$stage/licenses/LICENSE-Apache-2.0.txt"
 cp "$root/packaging/licenses/MIT-PipeWire.txt" "$stage/licenses/LICENSE-PipeWire-MIT.txt"
 cp "$root/packaging/licenses/BSD-2-Clause-Spout2.txt" "$stage/licenses/LICENSE-Spout2-BSD-2-Clause.txt"
 cp "$root/packaging/licenses/OFL-1.1-NotoSansJP.txt" "$stage/licenses/LICENSE-NotoSansJP-OFL-1.1.txt"
 cp "$root/crates/ui/assets/fonts/OFL.txt" "$stage/licenses/OFL.txt"
+
+cat > "$stage/DISTRO-SOURCE-PROVENANCE.txt" <<EOF
+VRC Stream Recorder ${app_version} - distro-provided bundled libraries
+======================================================================
+
+The portable Linux prefix (deb / AppImage / tar.gz) is built on Ubuntu 24.04.
+Its non-excluded ELF dependencies are copied from the Ubuntu 24.04 build host:
+glib/GObject/GIO/GModule, libpulse, libpipewire/libspa, libfdk-aac, libva,
+libdrm, and transitive dependencies (for example libffi, pcre2, zlib, mount).
+
+The Arch package is built natively in an Arch Linux container and stages the
+same kind of private runtime from Arch's GStreamer 1.28.8 and dependency
+packages.
+
+Those distro libraries are unmodified distribution binaries. Their
+corresponding source is available from the matching Ubuntu 24.04 archive or
+Arch Linux package repository package versions. It is not duplicated in
+third-party-source.tar.gz. The GStreamer 1.28.8 and x264 sources are included.
+
+This file is a provenance statement, not a claim that distro source tarballs
+are present in this archive.
+EOF
 
 cat > "$stage/README.txt" <<EOF
 VRC Stream Recorder ${app_version} - corresponding source
@@ -252,10 +279,20 @@ components distributed in its packages:
       GStreamer ${gstreamer_version} source (Windows and all Linux packages)
       x264 source
       License texts
+      DISTRO-SOURCE-PROVENANCE.txt (distro-provided bundled libraries)
 
 The application is GPL-3.0-or-later. GStreamer is LGPL-2.1-or-later unless a
 module states otherwise. x264 is GPL-2.0-or-later. The Linux packages bundle
 GStreamer and do not use a distribution GStreamer runtime.
+
+The archive includes the GStreamer and x264 corresponding source. Other
+bundled ELF libraries (glib, libpulse, libpipewire/libspa, libfdk-aac, libva,
+and transitive dependencies) are unmodified binaries from the Ubuntu 24.04
+archive for the portable prefix, or from the Arch Linux package repository for
+the Arch package. Their corresponding source is available from those
+distributions under the same package versions; it is not duplicated here.
+This is an explicit distro-source provenance statement, not a claim that those
+distro source tarballs are inside this archive.
 
 The archives are also available from this GitHub release. If you received a
 binary without the source archive, open an issue at

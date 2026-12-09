@@ -95,8 +95,14 @@ package() {
         "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
     install -Dm644 packaging/licenses/LGPL-2.1.txt \
         "$pkgdir/usr/share/licenses/$pkgname/LICENSE-GStreamer-LGPL-2.1.txt"
+    install -Dm644 packaging/licenses/LGPL-2.1-glib.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-glib-LGPL-2.1.txt"
+    install -Dm644 packaging/licenses/LGPL-2.1-libpulse.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-libpulse-LGPL-2.1.txt"
     install -Dm644 packaging/licenses/GPL-2.0.txt \
         "$pkgdir/usr/share/licenses/$pkgname/LICENSE-x264-GPL-2.0.txt"
+    install -Dm644 packaging/licenses/GPL-2.0-libx264.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-libx264-GPL-2.0.txt"
     install -Dm644 packaging/licenses/MIT-PipeWire.txt \
         "$pkgdir/usr/share/licenses/$pkgname/LICENSE-PipeWire-MIT.txt"
     install -Dm644 packaging/licenses/FDK-AAC.txt \

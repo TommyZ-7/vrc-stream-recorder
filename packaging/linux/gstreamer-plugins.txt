@@ -26,3 +26,5 @@ libgstvideoparsersbad.so
 libgstaudioparsers.so
 libgstpipewire.so
 libgstpulseaudio.so
+libgstva.so
+libgstfdkaac.so

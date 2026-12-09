@@ -22,6 +22,17 @@ _vrc_warn_dev_prefix() {
     fi
 }
 
+# Refuse to recursively delete obvious system roots. Used by prefix builds.
+vrc_assert_safe_rm_prefix() {
+    local prefix=$1
+    case "$prefix" in
+        ''|/|/usr|/usr/|/usr/local|/usr/local/|/opt|/opt/)
+            echo "error: refusing to remove unsafe prefix: '$prefix'" >&2
+            return 1
+            ;;
+    esac
+}
+
 # Print the GStreamer install prefix. Fails when no prefix is supplied.
 linux_gstreamer_prefix() {
     local prefix="${GSTREAMER_PREFIX:-}"
@@ -147,6 +158,7 @@ linux_gstreamer_scanner() {
     if prefix="$(linux_gstreamer_prefix 2>/dev/null)"; then
         for candidate in \
             "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner" \
+            "$prefix/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner" \
             "$prefix/lib/gstreamer-1.0/gst-plugin-scanner" \
             "$prefix/lib64/gstreamer-1.0/gst-plugin-scanner"; do
             if [[ -x "$candidate" ]]; then
@@ -176,7 +188,7 @@ vrc_is_excluded_library() {
         libXcursor.so*|libXrandr.so*|libXi.so*|libXfixes.so*|libXrender.so*|\
         libXinerama.so*|libXxf86vm.so*|libxkbcommon*|libwayland-*.so*|\
         libGL.so*|libGLX.so*|libGLdispatch.so*|libOpenGL.so*|libEGL.so*|\
-        libgbm.so*)
+        libgbm.so*|libfakeroot*.so*)
             return 0
             ;;
         *)
@@ -192,10 +204,11 @@ VRC_LIB_SEARCH_PATH=''
 _vrc_ldd() {
     local elf=$1
     if [[ -n "$VRC_LIB_SEARCH_PATH" ]]; then
-        LD_LIBRARY_PATH="$VRC_LIB_SEARCH_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        env -u LD_PRELOAD -u LD_AUDIT \
+            LD_LIBRARY_PATH="$VRC_LIB_SEARCH_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             ldd "$elf" 2>/dev/null
     else
-        ldd "$elf" 2>/dev/null
+        env -u LD_PRELOAD -u LD_AUDIT ldd "$elf" 2>/dev/null
     fi
 }
 
@@ -212,6 +225,11 @@ vrc_copy_elf_dependencies() {
             continue
         fi
         if [[ -n "${VRC_SEEN_LIBS[$name]:-}" ]]; then
+            continue
+        fi
+        if [[ "$library" == "$VRC_LIB_DEST/$name" ]]; then
+            VRC_SEEN_LIBS[$name]=1
+            vrc_copy_elf_dependencies "$library"
             continue
         fi
         VRC_SEEN_LIBS[$name]=1

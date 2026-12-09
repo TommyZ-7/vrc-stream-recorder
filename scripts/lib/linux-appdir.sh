@@ -99,6 +99,13 @@ stage_linux_appdir() {
     done
     vrc_copy_elf_dependencies "$dest_plugins/gst-plugin-scanner"
 
+    # SPA plugins can also carry non-system dependencies (for example ALSA or
+    # Bluetooth codec libraries); copy them into the same private lib dir.
+    local spa_plugin
+    while IFS= read -r -d '' spa_plugin; do
+        vrc_copy_elf_dependencies "$spa_plugin"
+    done < <(find "$appdir/usr/lib/spa-0.2" -type f -name '*.so*' -print0)
+
     copy_linux_licenses "$root" "$appdir/usr/share/doc/vrc-stream-recorder"
     install -m 0644 "$root/README.md" "$appdir/usr/share/doc/vrc-stream-recorder/README.md"
 

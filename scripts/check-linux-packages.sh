@@ -101,12 +101,55 @@ absolute_path() {
 check_no_gstreamer_dependency() {
     local label=$1
     local metadata=$2
-    if printf '%s\n' "$metadata" | grep -Eiq '(^|[ ,(])gstreamer[0-9.0-9-]*|gst-plugins-|gst-plugin-'; then
+    if printf '%s\n' "$metadata" | grep -Eiq '(^|[ ,(])(lib)?gstreamer[0-9.0-9-]*|gst-plugins-|gst-plugin-'; then
         fail "$label: metadata contains a GStreamer runtime dependency"
         printf '%s\n' "$metadata" | grep -Ei 'gstreamer|gst-plugins-|gst-plugin-' >&2 || true
         return 1
     fi
     pass "$label: no GStreamer runtime package dependency"
+}
+
+check_required_plugins() {
+    local label=$1
+    local plugindir=$2
+    local name
+    for name in libgstx264.so libgstva.so libgstfdkaac.so libgstpipewire.so libgstpulseaudio.so; do
+        if [[ -f "$plugindir/$name" ]]; then
+            continue
+        fi
+        fail "$label: required bundled plugin missing: $name"
+        return 1
+    done
+    pass "$label: required x264/VA/FDK AAC/PipeWire/PulseAudio plugins present"
+}
+
+check_plugin_ldd() {
+    local label=$1
+    local plugindir=$2
+    local libdir=$3
+    local plugin output rc=0
+    for plugin in "$plugindir"/*.so; do
+        [[ -e "$plugin" ]] || continue
+        output="$(env -u LD_PRELOAD -u LD_AUDIT \
+            LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ldd "$plugin" 2>&1)" || rc=$?
+        if [[ "$rc" != 0 ]] || printf '%s\n' "$output" | grep -q 'not found'; then
+            fail "$label: bundled plugin has unresolved dependencies: $(basename "$plugin")"
+            printf '%s\n' "$output" >&2
+            return 1
+        fi
+    done
+    pass "$label: bundled plugin ldd checks passed"
+}
+
+check_no_fakeroot() {
+    local label=$1
+    local libdir=$2
+    if find "$libdir" -maxdepth 1 -name 'libfakeroot*.so*' -print -quit | grep -q .; then
+        fail "$label: libfakeroot leaked into the private runtime"
+        return 1
+    fi
+    pass "$label: no libfakeroot in the private runtime"
 }
 
 check_private_files() {
@@ -122,6 +165,7 @@ check_private_files() {
         fail "$label: private runtime incomplete (libdir=$libdir plugindir=$plugindir scanner=$scanner spadir=$spadir)"
         return 1
     fi
+    check_required_plugins "$label" "$plugindir"
     if [[ -f "$plugindir/libgstx264.so" || -f "$plugindir/libgstx264.so.0" ]]; then
         pass "$label: bundled x264 plugin present"
     else
@@ -189,7 +233,15 @@ run_private_check() {
         fail "$label: --check reported missing required elements"
         return 1
     fi
-    pass "$label: --check reports GStreamer 1.28.8 and Missing: []"
+    if ! printf '%s\n' "$output" | grep -Eq '^Encoders: .*vah264enc'; then
+        fail "$label: --check did not report vah264enc"
+        return 1
+    fi
+    if ! printf '%s\n' "$output" | grep -Eq '^AAC: (fdkaacenc|aacenc)$'; then
+        fail "$label: --check did not report a required AAC encoder"
+        return 1
+    fi
+    pass "$label: --check reports GStreamer 1.28.8, Missing: [], VA and AAC"
 }
 
 extract_deb() {
@@ -241,6 +293,8 @@ verify_deb() {
     check_private_files "$name" "$prefix/lib" "$prefix/lib/gstreamer-1.0" \
         "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner" "$prefix/spa-0.2"
     check_private_ldd "$name" "$prefix/vrc-stream-recorder" "$prefix/lib"
+    check_plugin_ldd "$name" "$prefix/lib/gstreamer-1.0" "$prefix/lib"
+    check_no_fakeroot "$name" "$prefix/lib"
     if [[ ! -x "$dest/root/usr/bin/vrc-stream-recorder" ]]; then
         fail "$name: /usr/bin/vrc-stream-recorder wrapper missing"
         return 0
@@ -269,6 +323,9 @@ verify_appimage() {
         "$appdir/usr/lib/spa-0.2"
     check_private_ldd "$name" "$appdir/usr/bin/vrc-stream-recorder" \
         "$appdir/usr/lib/x86_64-linux-gnu"
+    check_plugin_ldd "$name" "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/x86_64-linux-gnu"
+    check_no_fakeroot "$name" "$appdir/usr/lib/x86_64-linux-gnu"
     run_private_check "$name" "$appdir/AppRun" "$appdir" 1
 }
 
@@ -292,6 +349,9 @@ verify_tar() {
         "$appdir/usr/lib/spa-0.2"
     check_private_ldd "$name" "$appdir/usr/bin/vrc-stream-recorder" \
         "$appdir/usr/lib/x86_64-linux-gnu"
+    check_plugin_ldd "$name" "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/x86_64-linux-gnu"
+    check_no_fakeroot "$name" "$appdir/usr/lib/x86_64-linux-gnu"
     run_private_check "$name" "$appdir/vrc-stream-recorder" "$appdir" 1
 }
 
@@ -317,6 +377,8 @@ verify_arch() {
     check_private_files "$name" "$prefix/lib" "$prefix/lib/gstreamer-1.0" \
         "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner" "$prefix/spa-0.2"
     check_private_ldd "$name" "$prefix/vrc-stream-recorder" "$prefix/lib"
+    check_plugin_ldd "$name" "$prefix/lib/gstreamer-1.0" "$prefix/lib"
+    check_no_fakeroot "$name" "$prefix/lib"
     if [[ ! -x "$dest/usr/bin/vrc-stream-recorder" ]]; then
         fail "$name: /usr/bin/vrc-stream-recorder wrapper missing"
         return 0

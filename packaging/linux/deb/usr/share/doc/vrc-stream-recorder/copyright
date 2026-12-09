@@ -28,23 +28,65 @@ License: OFL-1.1
  .
  The font is embedded in the application binary by the Rust build.
 
+Files: opt/vrc-stream-recorder/lib/libx264.so* opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstx264.so
+Copyright: 2003-2026 x264 project authors
+License: GPL-2.0-or-later
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-x264-GPL-2.0.txt and
+ LICENSE-libx264-GPL-2.0.txt.
+ .
+ x264 source is included in the release's third-party-source.tar.gz.
+
+Files: opt/vrc-stream-recorder/lib/libfdk-aac.so* opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstfdkaac.so
+Copyright: 1995-2020 Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.
+License: FDK-AAC
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-FDK-AAC.txt.
+ .
+ The FDK AAC library is an unmodified Ubuntu 24.04 archive binary. Its source
+ is available from the Ubuntu archive package libfdk-aac.
+
+Files: opt/vrc-stream-recorder/lib/libpipewire* opt/vrc-stream-recorder/lib/libspa* opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstpipewire.so opt/vrc-stream-recorder/spa-0.2/*
+Copyright: 2018-2026 PipeWire authors
+License: MIT
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-PipeWire-MIT.txt.
+ .
+ PipeWire/libspa are unmodified Ubuntu 24.04 or Arch package binaries. Their
+ source is available from the matching distribution source package.
+
+Files: opt/vrc-stream-recorder/lib/libglib-2.0.so* opt/vrc-stream-recorder/lib/libgobject-2.0.so* opt/vrc-stream-recorder/lib/libgio-2.0.so* opt/vrc-stream-recorder/lib/libgmodule-2.0.so*
+Copyright: 1995-2026 The GLib team and contributors
+License: LGPL-2.1-or-later
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-glib-LGPL-2.1.txt.
+ .
+ GLib is an unmodified Ubuntu 24.04 or Arch package binary. Its source is
+ available from the matching distribution source package.
+
+Files: opt/vrc-stream-recorder/lib/libpulse*.so* opt/vrc-stream-recorder/lib/libpulsecommon*.so*
+Copyright: 2004-2026 The PulseAudio authors
+License: LGPL-2.1-or-later
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-libpulse-LGPL-2.1.txt.
+ .
+ PulseAudio client libraries are unmodified Ubuntu 24.04 or Arch package
+ binaries. Their source is available from the matching distribution source
+ package.
+
+Files: opt/vrc-stream-recorder/lib/libva*.so*
+Copyright: 2007-2026 Intel Corporation and contributors
+License: MIT
+ libva is an unmodified Ubuntu 24.04 or Arch package binary. Its source is
+ available from the matching distribution source package.
+
 Files: opt/vrc-stream-recorder/lib/libgst* opt/vrc-stream-recorder/lib/gstreamer-1.0/* opt/vrc-stream-recorder/libexec/gstreamer-1.0/*
 Copyright: 1999-2026 The GStreamer team
 License: LGPL-2.1-or-later
  The complete license text is installed as
  /usr/share/doc/vrc-stream-recorder/LICENSE-GStreamer-LGPL-2.1.txt.
  .
- The package bundles a private GStreamer 1.28.8 runtime. The corresponding
- source is offered in the release's third-party-source.tar.gz.
-
-Files: opt/vrc-stream-recorder/lib/libgstx264.so opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstx264.so
-Copyright: 2003-2026 x264 project authors
-License: GPL-2.0-or-later
- The complete license text is installed as
- /usr/share/doc/vrc-stream-recorder/LICENSE-x264-GPL-2.0.txt.
-
-Files: opt/vrc-stream-recorder/lib/libpipewire* opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstpipewire.so opt/vrc-stream-recorder/spa-0.2/*
-Copyright: 2018-2026 PipeWire authors
-License: MIT
- The complete license text is installed as
- /usr/share/doc/vrc-stream-recorder/LICENSE-PipeWire-MIT.txt.
+ The package bundles a private GStreamer 1.28.8 runtime. The GStreamer source
+ is included in the release's third-party-source.tar.gz. Other bundled ELF
+ dependencies are distro binaries; see THIRD_PARTY_LICENSES.txt for the
+ explicit distro source provenance.

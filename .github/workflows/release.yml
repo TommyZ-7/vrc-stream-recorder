@@ -120,7 +120,6 @@ jobs:
             libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxv-dev \
             libwayland-dev wayland-protocols libdrm-dev libgbm-dev \
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
-            libvulkan-dev mesa-vulkan-drivers glslc glslang-tools \
             libva-dev libgudev-1.0-dev libpulse-dev \
             libpipewire-0.3-dev libspa-0.2-dev gstreamer1.0-pipewire \
             libx264-dev libfdk-aac-dev \
@@ -302,7 +301,7 @@ jobs:
 
   arch:
     name: Arch Linux package
-    needs: [version, gstreamer-linux]
+    needs: [version]
     runs-on: ubuntu-24.04
     container: archlinux:latest
     env:
@@ -311,20 +310,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download GStreamer prefix
-        uses: actions/download-artifact@v4
-        with:
-          name: gstreamer-linux-prefix
-          path: ${{ runner.temp }}/gstreamer-artifact
-
-      - name: Extract GStreamer prefix
-        run: |
-          mkdir -p "$RUNNER_TEMP/gstreamer"
-          tar -xJf "$RUNNER_TEMP/gstreamer-artifact/gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz" \
-            -C "$RUNNER_TEMP/gstreamer"
-          echo "GSTREAMER_PREFIX=$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" >> "$GITHUB_ENV"
-
-      - name: Install build dependencies
+      - name: Install native GStreamer build dependencies
+        shell: bash
         run: |
           pacman -Syu --noconfirm --needed base-devel git rust cargo pkgconf clang \
             gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
@@ -332,6 +319,12 @@ jobs:
             libpipewire libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
             libxcursor libxrandr libxi libxcb mesa libglvnd
           useradd -m builder
+          installed="$(gst-inspect-1.0 --version | sed -n 's/^GStreamer //p' | head -n 1)"
+          if [[ "$installed" != "$GSTREAMER_VERSION" ]]; then
+            echo "::error::Arch GStreamer is $installed; expected $GSTREAMER_VERSION"
+            exit 1
+          fi
+          echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"
 
       - name: Build package from the release commit
         shell: bash
@@ -431,8 +424,13 @@ jobs:
           cp packaging/linux/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-linux.txt
           cp packaging/windows/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-windows.txt
           cp packaging/licenses/LGPL-2.1.txt dist/LICENSE-GStreamer-LGPL-2.1.txt
+          cp packaging/licenses/LGPL-2.1-glib.txt dist/LICENSE-glib-LGPL-2.1.txt
+          cp packaging/licenses/LGPL-2.1-libpulse.txt dist/LICENSE-libpulse-LGPL-2.1.txt
+          cp packaging/licenses/GPL-2.0-libx264.txt dist/LICENSE-libx264-GPL-2.0.txt
           cp packaging/licenses/MIT-PipeWire.txt dist/LICENSE-PipeWire-MIT.txt
           cp packaging/licenses/GPL-2.0.txt dist/LICENSE-x264-GPL-2.0.txt
+          cp packaging/licenses/FDK-AAC.txt dist/LICENSE-FDK-AAC.txt
+          cp packaging/licenses/Apache-2.0.txt dist/LICENSE-Apache-2.0.txt
           cp packaging/licenses/BSD-2-Clause-Spout2.txt dist/LICENSE-Spout2-BSD-2-Clause.txt
           cp packaging/licenses/OFL-1.1-NotoSansJP.txt dist/LICENSE-NotoSansJP-OFL-1.1.txt
           cp crates/ui/assets/fonts/OFL.txt dist/OFL.txt

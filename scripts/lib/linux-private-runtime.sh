@@ -75,6 +75,11 @@ stage_linux_private_runtime() {
     done
     vrc_copy_elf_dependencies "$dest/libexec/gstreamer-1.0/gst-plugin-scanner"
 
+    local spa_plugin
+    while IFS= read -r -d '' spa_plugin; do
+        vrc_copy_elf_dependencies "$spa_plugin"
+    done < <(find "$dest/spa-0.2" -type f -name '*.so*' -print0)
+
     echo "    bundled plugins: $VRC_STAGED_REQUIRED_PLUGINS required, $VRC_STAGED_OPTIONAL_PLUGINS optional"
     echo "    bundled libraries: ${#VRC_SEEN_LIBS[@]}"
 }
