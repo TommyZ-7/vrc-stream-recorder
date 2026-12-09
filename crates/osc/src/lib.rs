@@ -202,6 +202,11 @@ pub struct OscService {
 impl OscService {
     /// Bind the listener and sender, then start the listener thread.
     ///
+    /// This is the app-only compatibility path. Production uses
+    /// [`OscService::start_with_source`] so the initial VRChat audio mode
+    /// matches the configuration; this keeps working for callers that want the
+    /// historical default and for tests.
+    ///
     /// A bind failure, including a port conflict, is returned as
     /// [`OscError::Bind`]. The listener socket is bound before the thread is
     /// spawned, so a successful return means the port is owned.

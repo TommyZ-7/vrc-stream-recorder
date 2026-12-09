@@ -216,6 +216,13 @@ impl SettingsModel {
             State::Recording(session) => Some(session.started_at),
             _ => None,
         };
+        // OSC can change the source while the settings window is open. Sync it
+        // when the user has not edited the source combo itself, even if other
+        // fields are dirty, so a save cannot clobber the OSC change.
+        if self.draft.audio.vrchat_system_audio == self.last_saved.audio.vrchat_system_audio {
+            self.draft.audio.vrchat_system_audio = snapshot.audio_vrchat_system_audio;
+            self.last_saved.audio.vrchat_system_audio = snapshot.audio_vrchat_system_audio;
+        }
         self.summary = build_diagnostics(snapshot);
         self.rebuild_diagnostics();
     }
@@ -310,6 +317,7 @@ mod tests {
             }),
             language: Language::Auto,
             pending_update: Some("0.2.0".into()),
+            audio_vrchat_system_audio: false,
         }
     }
 
@@ -541,5 +549,40 @@ mod tests {
         assert_eq!(m.draft, config);
         assert!(m.errors.is_empty());
         assert!(!m.can_save());
+    }
+
+    #[test]
+    fn snapshot_syncs_the_audio_source_only_when_the_source_field_is_clean() {
+        let mut m = SettingsModel::new(Config::default(), false);
+
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_system_audio: true,
+            ..AppSnapshot::default()
+        });
+        assert!(m.draft.audio.vrchat_system_audio);
+        assert!(m.last_saved.audio.vrchat_system_audio);
+        assert!(!m.can_save(), "syncing must not mark the model dirty");
+
+        // Other pending edits must not block the source sync.
+        m.draft.output.dir = "/tmp/pending-edit".into();
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_system_audio: false,
+            ..AppSnapshot::default()
+        });
+        assert!(!m.draft.audio.vrchat_system_audio);
+        assert!(!m.last_saved.audio.vrchat_system_audio);
+        assert_eq!(m.draft.output.dir, "/tmp/pending-edit");
+        assert!(m.can_save());
+
+        // An explicit source edit is preserved even when OSC reports another
+        // value.
+        m.draft.audio.vrchat_system_audio = true;
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_system_audio: false,
+            ..AppSnapshot::default()
+        });
+        assert!(m.draft.audio.vrchat_system_audio);
+        assert!(!m.last_saved.audio.vrchat_system_audio);
+        assert!(m.can_save());
     }
 }

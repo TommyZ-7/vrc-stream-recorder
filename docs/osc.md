@@ -57,8 +57,9 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 | VRChat 音声 | `/avatar/parameters/VRCStreamCam_VRChatAudio` | `osc.vrchat_audio_param` |
 | VRChat 音声の取得先 | `/avatar/parameters/VRCStreamCam_SystemAudio` | `osc.vrchat_audio_source_param` |
 
-パラメータ名は `[A-Za-z0-9_]` のみ使用できます。アバターの Modular Avatar
-パラメータなどと合わせる場合は、設定側の名前も同じにしてください。
+パラメータ名は `[A-Za-z0-9_]` のみ使用できます。4 つのパラメータ名は重複
+できません。アバターの Modular Avatar パラメータなどと合わせる場合は、
+設定側の名前も同じにしてください。
 
 ## 4. 録画 Bool の動作
 
@@ -106,7 +107,8 @@ UDP のため書き戻しはベストエフォートです。VRChat が起動し
 - マイク / VRChat 音声の Bool は各トラックの有効 / 無効を切り替えます。
 - VRChat 音声の取得先の Bool は、`false` でアプリ単体（VRChat のみ）、
   `true` でシステム全体を選びます。設定画面の「VRChat 音声の取得先」と同じ
-  設定を変更し、録画中の切り替えは次の録画から反映されます。
+  設定を変更し、録画中の切り替えは次の録画から反映されます。OSC からの変更は
+  `config.toml` に保存され、設定画面にも反映されます。
 
 ## 6. チャットボックス
 
