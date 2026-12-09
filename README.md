@@ -177,7 +177,7 @@ cargo run -p vrc-app --features test-source -- --test-source
 | Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は wrapper |
 | Windows 11 | `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` | 実行（ユーザー単位、管理者不要） |
 
-Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 30〜40 MB
+Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 約 35〜38 MB
 程度です（GStreamer 1.28.8 とプラグインを含む）。実際のサイズはリリース
 資産で確認してください。どの Linux パッケージも GStreamer のシステム
 パッケージを要求しません。PipeWire デーモン、GPU ドライバー、

@@ -75,7 +75,7 @@ sha256sum -c SHA256SUMS
 要求しません。deb / Arch は `/opt/vrc-stream-recorder/` の private runtime を
 `/usr/bin/vrc-stream-recorder` wrapper から起動します。PipeWire デーモン、
 GPU ドライバー、X11 / Wayland / GL はホスト提供です。パッケージサイズの目安は
-30〜40 MB です。
+約 35〜38 MB です。
 
 ### ソースからビルドする場合
 
@@ -159,8 +159,11 @@ sudo pacman -S --needed \
 
 `gst-plugin-pipewire` は `pipewiresrc` を提供します。VAAPI を使う場合は
 `gst-plugin-va` も追加してください（任意）。配布 Arch パッケージは
-Arch のネイティブ GStreamer 1.28.8 を private runtime として同梱します。
-Ubuntu portable prefix とは別のネイティブビルドです。
+Arch のネイティブ GStreamer 1.28.8 を private runtime として同梱します
+（`gst-plugin-va` の `libgstva.so`、`gst-plugin-pipewire` の
+`libgstpipewire.so`、`gst-plugins-good` の `libgstpulseaudio.so`、
+`gst-plugins-bad` の `libgstfdkaac.so` を含む）。Ubuntu portable prefix とは
+別のネイティブビルドです。
 
 Arch のネイティブ GStreamer 1.28.8 が Vulkan 対応でビルドされている場合、
 `vulkanh264enc` が利用できることがあります。ただし Vulkan Video はドライバと

@@ -893,6 +893,8 @@ system/bundled GStreamer matrix.
   enable PulseAudio, x264, FDK-AAC, VA-API, and the required plugins. Disable
   Vulkan: Ubuntu 24.04's Vulkan-Headers cannot build GStreamer 1.28.8 Vulkan
   Video, and the portable prefix does not claim `vulkanh264enc`.
+- Install Meson >= 1.7 in CI (Ubuntu 24.04 apt is 1.3.2); `--check-deps`
+  asserts Meson >= 1.4 before building.
 - Add the Ubuntu 24.04 `gstreamer1.0-pipewire` plugin and SPA client plugins to
   the prefix; upstream GStreamer 1.28 no longer ships `libgstpipewire.so`.
 - Copy the non-excluded ELF dependencies of the prefix libs/plugins/scanner/SPA
@@ -932,8 +934,9 @@ system/bundled GStreamer matrix.
 - One GStreamer 1.28.8 source set in `collect-third-party-source.sh` for all
   platforms; remove the old second source set.
 - Add DEP-5 sections and license texts for bundled libx264, FDK AAC, glib,
-  libpulse, libpipewire/libspa; state distro source provenance for non-GStreamer
-  distro binaries.
+  libpulse, libpipewire/libspa; add `BUNDLED_LIBRARIES.txt` with the complete
+  distro ELF inventory (package/source names, licenses, URLs) and state distro
+  source provenance for non-GStreamer binaries.
 - Update third-party license text and release/setup/README/acceptance docs:
   bundled runtime, package sizes, host-only PipeWire daemon / GPU driver /
   X11 / Wayland / GL, and the fact that Ubuntu 24.04 CI acceptance is still

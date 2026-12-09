@@ -239,7 +239,7 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 | 録画中の更新ガード | 録画開始 → 更新 → 停止後に適用 | — 未実施 | D8 の録画ガード。実機で未確認 |
 | GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
 | アプリの対応ソース | `git archive` で `VRCStreamRecorder-<version>-source.tar.gz` を生成 | ○ 定義済み・未実行 | `release.yml` の publish ジョブ。ローカルでは未生成 |
-| ライセンス添付 | `LICENSE`、GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、FDK AAC、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージと dev 成果物に同梱。リリース資産としての添付は CI 定義のみ |
+| ライセンス添付 | `LICENSE`、GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、FDK AAC、`BUNDLED_LIBRARIES.txt`、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージと dev 成果物に同梱。リリース資産としての添付は CI 定義のみ |
 | コード署名 | `signtool` は証明書 Secret がある場合だけ | — 対象外（逸脱） | 既定は未署名。署名済みとは記載しない |
 | ドライラン | `workflow_dispatch`、`publish=false`、成果物を取得 | — 未実施 | 実ワークフロー未実行 |
 | 実リリースからの更新 | 旧版 → 新版、確認ダイアログ、再起動 | — 未実施 | Windows / Linux 実機で未確認 |
@@ -250,8 +250,11 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 - Linux 開発ホスト（CachyOS / Arch Linux、GStreamer 1.28.8）で、deb /
   AppImage / tar.gz / Arch の dev build を作成し、private wrapper / AppRun の
   `--check` が `GStreamer: 1.28.8`・`Missing: []` で終了コード 0 になることを
-  確認しました。`ldd` は GStreamer を private runtime に解決し、deb / Arch の
-  メタデータに GStreamer ランタイム依存はありません。
+  確認しました。`ldd` は GStreamer への全非除外依存を private runtime に解決し、
+  deb / Arch のメタデータに GStreamer ランタイム依存はありません。
+  `scripts/check-linux-packages.sh --all dist` は 34 passed, 0 failed。
+  dev 成果物サイズは deb 37,949,162 / AppImage 36,350,456 / tar.gz
+  37,959,867 / Arch 34,611,837 bytes です。
 - `scripts/acceptance-linux.sh --check-only` が `--check` を実行して成功する
   ことを確認しました。
 - `scripts/make-latest-json.sh` の生成・照合と、`vrc-xtask` の一時鍵による
