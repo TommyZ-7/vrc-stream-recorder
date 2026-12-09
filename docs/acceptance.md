@@ -59,7 +59,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 12 | 入力消失から 5 秒で自動停止し、MP4 を確定する | ◐ | `controller_start_stop::input_loss_after_five_seconds_stops_and_writes_osc_false` が FakeClock / FakeVideoInput で確認。実映像断の試験はなし | Plan 2 |
 | 13 | 空き容量閾値で自動停止し、トレイ通知する | ◐ | `controller_start_stop::disk_below_threshold_stops_and_notifies` が FakeDisk で確認。実ファイルシステムを埋める試験はなし | Plan 2 |
 | 14 | 異常終了後、最後まで完了したフラグメントまで再生できる | ○ 実装済み・未検証 | `mp4mux` の fragmented MP4（5 秒）として実装。プロセス強制終了・クラッシュ注入試験は未実施 | Plan 2 |
-| 15 | 解像度変更時にファイルを分割し、録画を継続できる | ✅ | `crates/app/tests/controller_split.rs` の 4 テストが実 GStreamer / x264 / ffprobe で分割と継続を確認 | Plan 2 |
+| 15 | 解像度変更時にファイルを分割し、録画を継続できる | ✅ | `crates/app/tests/controller_split.rs` の 5 テストが実 GStreamer / x264 / ffprobe で分割と継続を確認 | Plan 2 |
 | 16 | OSC で録画開始 / 停止と状態返却ができる | ◐ | `crates/osc` のローカル UDP テストと `controller_osc` で開始・停止・書き戻しを確認。実 VRChat は未確認 | Plan 2 |
 | 17 | OSC の音声切替は次の録画から反映される | ◐ | `controller_osc::osc_audio_toggles_apply_to_the_next_recording_only` で確認。実 VRChat は未確認 | Plan 2 |
 | 18 | 第二インスタンス起動時に設定画面がフォーカスされる | ◐ | `crates/ipc` の `second_bind_reports_already_running` などと `app_shell` の IPC / フォーカスフラグテストで確認。実デスクトップのウィンドウフォーカスは未確認 | Plan 2 |
