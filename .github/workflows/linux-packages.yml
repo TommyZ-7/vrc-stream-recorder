@@ -53,6 +53,7 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
             libva-dev libgudev-1.0-dev libpulse-dev \
             libpipewire-0.3-dev libspa-0.2-dev gstreamer1.0-pipewire \
+            gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio \
             libx264-dev libfdk-aac-dev \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
             libswscale-dev libswresample-dev \
