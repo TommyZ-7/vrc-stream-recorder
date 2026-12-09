@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+<#
+.SYNOPSIS
+    Verify a staged Windows package without installing it.
+
+.DESCRIPTION
+    Runs dist/windows/vrc-stream-recorder.exe --check with only the bundled
+    GStreamer plugin directory visible, using a fresh registry so a developer
+    machine's GStreamer installation cannot influence the result.
+
+    The check fails unless:
+      - GStreamer 1.28 is loaded;
+      - every required element, including spout2src and wasapi2src, is present;
+      - the staged gst\plugins directory contains gstspout2.dll;
+      - no GStreamer command-line tools or documentation were staged.
+
+.EXAMPLE
+    .\scripts\stage-windows.ps1
+    .\scripts\check-windows-stage.ps1
+#>
+[CmdletBinding()]
+param(
+    [string]$DistDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $DistDir) {
+    $DistDir = Join-Path $repoRoot 'dist\windows'
+}
+$DistDir = (Resolve-Path -LiteralPath $DistDir).Path
+$exe = Join-Path $DistDir 'vrc-stream-recorder.exe'
+$plugins = Join-Path $DistDir 'gst\plugins'
+$runtime = Join-Path $DistDir 'gst\bin'
+
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    throw "staged application not found: $exe"
+}
+if (-not (Test-Path -LiteralPath $plugins -PathType Container)) {
+    throw "staged plugin directory not found: $plugins"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $plugins 'gstspout2.dll') -PathType Leaf)) {
+    throw "gstspout2.dll is missing from $plugins"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $runtime 'gstreamer-1.0-0.dll') -PathType Leaf)) {
+    throw "gstreamer-1.0-0.dll is missing from $runtime"
+}
+
+foreach ($forbidden in @(
+    'gst-inspect-1.0.exe',
+    'gst-launch-1.0.exe',
+    'gst-discoverer-1.0.exe',
+    'gst-play-1.0.exe'
+)) {
+    $path = Join-Path $DistDir $forbidden
+    if (Test-Path -LiteralPath $path) {
+        throw "development tool must not be staged: $path"
+    }
+}
+
+$saved = @{}
+foreach ($variable in @(
+    'GST_PLUGIN_PATH',
+    'GST_PLUGIN_PATH_1_0',
+    'GST_PLUGIN_SYSTEM_PATH',
+    'GST_PLUGIN_SYSTEM_PATH_1_0',
+    'GST_REGISTRY'
+)) {
+    $saved[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
+}
+
+$registry = Join-Path $env:TEMP ("vrc-stream-recorder-check-{0}.bin" -f $PID)
+$exitCode = 1
+$text = ''
+try {
+    # Isolate the check from any system GStreamer installation.
+    foreach ($variable in @('GST_PLUGIN_PATH', 'GST_PLUGIN_PATH_1_0', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0')) {
+        [Environment]::SetEnvironmentVariable($variable, $plugins, 'Process')
+    }
+    [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
+
+    $output = & $exe --check 2>&1
+    $exitCode = $LASTEXITCODE
+    $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
+    Write-Host $text
+} finally {
+    foreach ($variable in $saved.Keys) {
+        [Environment]::SetEnvironmentVariable($variable, $saved[$variable], 'Process')
+    }
+    if (Test-Path -LiteralPath $registry) {
+        Remove-Item -LiteralPath $registry -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($exitCode -ne 0) {
+    throw "staged --check failed with exit code $exitCode"
+}
+if ($text -notmatch 'GStreamer:\s+1\.28\.') {
+    throw 'staged --check did not report GStreamer 1.28'
+}
+if ($text -notmatch 'Missing:\s+\[\]') {
+    throw "staged --check reported missing required elements:`n$text"
+}
+if ($text -notmatch 'gstspout2\.dll:\s+yes') {
+    throw "staged --check did not find gstspout2.dll in the bundled plugin directory:`n$text"
+}
+
+$stagedPluginCount = (Get-ChildItem -LiteralPath $plugins -Filter '*.dll' -File).Count
+if ($stagedPluginCount -lt 2) {
+    throw "expected the bundled plugins plus gstspout2.dll in $plugins"
+}
+
+Write-Host ("Windows stage check passed: GStreamer 1.28, required elements present, {0} plugin DLLs." -f $stagedPluginCount)

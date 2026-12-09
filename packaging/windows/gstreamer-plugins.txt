@@ -1,0 +1,42 @@
+# GStreamer 1.28 plugin DLLs bundled with the Windows build.
+#
+# One file name per line, no path. Files are copied from
+# %GSTREAMER_1_0_ROOT_MSVC_X86_64%\lib\gstreamer-1.0 into dist/windows/gst/plugins.
+#
+# The list must satisfy vrc_gstpipe::check(Platform::Windows):
+#   spout2src, wasapi2src, d3d11convert, d3d11download, mfh264enc, x264enc,
+#   videoconvert, videoscale, videorate, audioconvert, audioresample,
+#   audiomixer, volume, audiodynamic, audiotestsrc, h264parse, aacparse,
+#   mp4mux, filesink, appsrc, appsink
+# gstspout2.dll is added separately from the Rust build output.
+#
+# Optional hardware paths stay present so AMF / NVENC / QSV / D3D11 can be
+# selected when the machine supports them.
+
+# Core / base / good
+gstcoreelements.dll
+gstapp.dll
+gstaudioconvert.dll
+gstaudioresample.dll
+gstaudiomixer.dll
+gstaudiotestsrc.dll
+gstvideotestsrc.dll
+gstvolume.dll
+gstaudiofx.dll
+gstvideoconvertscale.dll
+gstvideorate.dll
+gstisomp4.dll
+gstvideoparsersbad.dll
+gstaudioparsers.dll
+
+# Windows audio/video and hardware acceleration
+gstwasapi2.dll
+gstmediafoundation.dll
+gstd3d11.dll
+gstamfcodec.dll
+gstnvcodec.dll
+gstqsv.dll
+
+# H.264 / AAC encoders. x264 is GPL; fdkaac supplies AAC-LC on Windows.
+gstx264.dll
+gstfdkaac.dll

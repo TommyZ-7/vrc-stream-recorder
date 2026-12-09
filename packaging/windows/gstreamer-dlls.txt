@@ -1,0 +1,32 @@
+# GStreamer 1.28 core runtime DLLs bundled with the Windows build.
+#
+# One file name per line, no path. Files are copied from
+# %GSTREAMER_1_0_ROOT_MSVC_X86_64%\bin into dist/windows/gst/bin.
+#
+# These are the minimum GStreamer/GLib libraries linked by the application and
+# the selected plugins. stage-windows.ps1 also walks PE dependencies with
+# dumpbin when it is available and copies every additional DLL found in the
+# GStreamer bin directory. When dumpbin is unavailable it copies the remaining
+# GStreamer bin DLLs so a missing transitive dependency cannot break the
+# package. Executables (gst-inspect-1.0.exe, gst-launch-1.0.exe) and docs are
+# never copied.
+
+gstreamer-1.0-0.dll
+gstbase-1.0-0.dll
+gstapp-1.0-0.dll
+gstaudio-1.0-0.dll
+gstvideo-1.0-0.dll
+gstpbutils-1.0-0.dll
+gsttag-1.0-0.dll
+gstallocators-1.0-0.dll
+
+glib-2.0-0.dll
+gobject-2.0-0.dll
+gio-2.0-0.dll
+gmodule-2.0-0.dll
+
+intl.dll
+ffi-8.dll
+pcre2-8.dll
+z-1.dll
+orc-0.4-0.dll

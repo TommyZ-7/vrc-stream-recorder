@@ -1,0 +1,52 @@
+VRC Stream Recorder - third-party licenses (Windows package)
+=============================================================
+
+VRC Stream Recorder itself is licensed under GPL-3.0-or-later. The complete
+license text is in LICENSE next to this file.
+
+The Windows package bundles the following third-party components. The full
+license texts are shipped in the gst\ directory of the installed application.
+
+1. GStreamer 1.28 (MSVC x86_64)
+   Copyright (C) 1999-2026 The GStreamer team.
+   License: LGPL-2.1-or-later for the core and the bundled plugins, except
+   where a plugin states otherwise. See LICENSE-GStreamer-LGPL-2.1.txt.
+   Project: https://gstreamer.freedesktop.org/
+   Source:  https://gstreamer.freedesktop.org/src/
+            https://gitlab.freedesktop.org/gstreamer/gstreamer
+
+2. x264 (gstx264.dll / x264enc)
+   Copyright (C) 2003-2026 x264 project authors.
+   License: GPL-2.0-or-later. See LICENSE-x264-GPL-2.0.txt.
+   Project: https://www.videolan.org/developers/x264.html
+   Source:  https://code.videolan.org/videolan/x264
+
+   x264 is loaded as a GStreamer plugin and is not linked into the application
+   binary. The GPL source is available from the x264 project and is included in
+   the release's third-party source archive.
+
+3. FDK AAC (gstfdkaac.dll / fdkaacenc)
+   Copyright (C) 1995-2026 Fraunhofer IIS.
+   License: FDK AAC License (see the GStreamer fdkaac plugin documentation).
+   Project: https://github.com/mstorsjo/fdk-aac
+   The plugin is distributed by the official GStreamer Windows package.
+
+4. Spout2 SDK
+   Copyright (c) 2020 Lynn Jarvis.
+   License: BSD-2-Clause. See LICENSE-Spout2-BSD-2-Clause.txt.
+   Project: https://github.com/leadedge/Spout2
+
+5. gstspout2.dll (the Spout2 source element built by this project)
+   Copyright (C) 2026 TommyZ-7 and contributors.
+   License: LGPL-2.1-or-later. See LICENSE-spout2src-LGPL-2.1.txt.
+   Source:  https://github.com/TommyZ-7/vrc-stream-recorder
+            (crates/spout2src)
+
+6. Noto Sans JP
+   Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
+   'Source'. Noto is a trademark of Google Inc.
+   License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
+   Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
+
+No warranty is provided by the copyright holders. See the license texts for
+the exact terms.
