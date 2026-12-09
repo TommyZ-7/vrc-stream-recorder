@@ -177,7 +177,7 @@ cargo run -p vrc-app --features test-source -- --test-source
 | Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は wrapper |
 | Windows 11 | `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` | 実行（ユーザー単位、管理者不要） |
 
-Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 30〜35 MB
+Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 30〜40 MB
 程度です（GStreamer 1.28.8 とプラグインを含む）。実際のサイズはリリース
 資産で確認してください。どの Linux パッケージも GStreamer のシステム
 パッケージを要求しません。PipeWire デーモン、GPU ドライバー、
@@ -196,9 +196,10 @@ X11 / Wayland / GL はホストに必要です。
 
 - **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
   ません（要件 §15 からの逸脱）。
-- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Vulkan Video
-  (`vulkanh264enc`) は同梱されますが、実際に使えるかは GPU とドライバーに
-  依存します。利用できない場合は `x264` または `va` を明示してください。
+- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Ubuntu 24.04
+  portable prefix には Vulkan Video (`vulkanh264enc`) を含めません。Arch の
+  ネイティブ GStreamer 1.28.8 が Vulkan を提供する場合だけ候補になります。
+  VAAPI (`vah264enc`) または CPU (`x264enc`) を使ってください。
 - ハードウェア encoder の実録画は GPU / ドライバ依存です。自動モードで
   失敗する場合は `x264` を明示してください。
 - ログファイルは作成しません。診断情報はメモリ上に保持し、設定画面から

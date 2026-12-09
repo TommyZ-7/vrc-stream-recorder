@@ -16,7 +16,7 @@
 - Windows 11 build 22000 以降、Linux x86_64。
 - Windows はユーザー単位インストーラ（`%LOCALAPPDATA%\Programs\VRCStreamRecorder`、管理者権限不要）。
 - Linux は Ubuntu 24.04 LTS の deb、AppImage、tar.gz、Arch pkg。
-- Windows と全 Linux パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を必要プラグインだけ同梱する。Linux の GStreamer ランタイムパッケージへの依存は持たない。PipeWire デーモン、GPU ドライバー、X11 / Wayland / GL はホスト提供。
+- Windows と全 Linux パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を必要プラグインだけ同梱する。Linux の GStreamer ランタイムパッケージへの依存は持たない。Ubuntu 24.04 portable prefix は Vulkan Video を無効化し、Arch はネイティブ GStreamer 1.28.8 を使う。PipeWire デーモン、GPU ドライバー、X11 / Wayland / GL はホスト提供。
 - x264enc (GPL) を同梱する。アプリ本体は GPL-3.0-or-later。対応ソースをリリース資産とリポジトリタグで提供する。
 - コード署名は実施しない。CI に証明書 Secret がある場合だけ `signtool` を実行するフックを残す。
 - 自動更新は既定で有効。更新確認は 24 時間ごと＋起動 10 秒後。適用前にユーザー確認。録画中は適用しない。
@@ -348,7 +348,8 @@ docker run --rm -v "$PWD/dist:/dist" ubuntu:24.04 bash -lc '
 '
 ```
 Expected: both `--check` exit 0 with bundled GStreamer 1.28.8 and required
-elements, including Vulkan Video when the prefix provides it.
+elements. The Ubuntu portable prefix does not include Vulkan Video; `vah264enc`
+and `x264enc` are required.
 
 - [ ] **Step 3: Commit**
 
@@ -374,6 +375,9 @@ git commit -m "build: bundle GStreamer 1.28 in AppImage and tar.gz"
   build and stage the private runtime.
 - Installs the app and GStreamer 1.28.8 under `/opt/vrc-stream-recorder/` and
   the wrapper at `/usr/bin/vrc-stream-recorder`.
+- The Arch package uses Arch's native GStreamer 1.28.8 (`GSTREAMER_PREFIX=/usr`),
+  not the Ubuntu portable prefix. The build fails if the native version is not
+  1.28.8. Vulkan Video is optional and depends on Arch's GStreamer build.
 
 - [ ] **Step 1: Write PKGBUILD**
 
@@ -391,7 +395,7 @@ sha256sums=('SKIP')
 package() {
   install -Dm755 target/release/vrc-stream-recorder \
     "$pkgdir/opt/vrc-stream-recorder/vrc-stream-recorder"
-  # stage the supplied GSTREAMER_PREFIX under /opt, install the wrapper
+  # stage Arch's native GSTREAMER_PREFIX=/usr under /opt, install the wrapper
   install -Dm755 packaging/linux/vrc-stream-recorder-private.sh \
     "$pkgdir/usr/bin/vrc-stream-recorder"
 }
@@ -402,7 +406,8 @@ package() {
 ```bash
 docker run --rm -v "$PWD:/src" archlinux:latest bash -lc '
   pacman -Syu --noconfirm base-devel rust gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-plugin-pipewire pipewire libva vulkan-icd-loader
-  cd /src && GSTREAMER_PREFIX=/opt/gstreamer-1.28.8 makepkg -f --nocheck
+  test "$(gst-inspect-1.0 --version | sed -n "s/^GStreamer //p" | head -n 1)" = 1.28.8
+  cd /src && GSTREAMER_PREFIX=/usr makepkg -f --nocheck
   pacman -U --noconfirm vrc-stream-recorder-*.pkg.tar.zst
   vrc-stream-recorder --check
   ldd /opt/vrc-stream-recorder/vrc-stream-recorder | grep -E "libgstreamer|libgst"
@@ -675,7 +680,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - checkout
-      - install GStreamer build deps (meson, ninja, libva, Vulkan, x264, fdk-aac, PipeWire, PulseAudio, FFmpeg)
+      - install GStreamer build deps (meson, ninja, libva, x264, fdk-aac, PipeWire, PulseAudio, FFmpeg)
       - ./scripts/build-gstreamer-linux.sh --prefix "$RUNNER_TEMP/gstreamer/gstreamer-1.28.8" --output "$RUNNER_TEMP"
       - upload gstreamer-1.28.8-linux-x86_64.tar.xz
   windows:
@@ -699,14 +704,14 @@ jobs:
       - ./scripts/check-linux-packages.sh ...
       - upload artifact
   arch:
-    needs: [version, gstreamer-linux]
+    needs: [version]
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
       - checkout
-      - download and extract the gstreamer-linux prefix
-      - pacman build deps (GStreamer makedepends only)
-      - GSTREAMER_PREFIX=... makepkg
+      - pacman native GStreamer 1.28.8 build deps
+      - verify gst-inspect-1.0 reports 1.28.8
+      - GSTREAMER_PREFIX=/usr makepkg
       - ./scripts/check-linux-packages.sh --arch ...
       - upload artifact
   publish:
@@ -759,7 +764,7 @@ git commit -m "ci: add signed multi-platform release workflow"
 **Interfaces:**
 - Produces: acceptance table mapping every requirement §15 item to method, expected result, status, and notes.
 - Produces: Linux acceptance script using `--test-source` / `pw-play`; Windows script from Plan 2.
-- Produces: known limitations section: SDR only, no code signing, Windows 11 only, Vulkan Video driver-dependent (bundled 1.28.8 provides the element), real VRChat not available in dev.
+- Produces: known limitations section: SDR only, no code signing, Windows 11 only, Ubuntu portable prefix has no Vulkan Video (Arch native may provide it), real VRChat not available in dev.
 
 - [ ] **Step 1: Write the acceptance checklist**
 
@@ -808,8 +813,8 @@ Include:
 - Save folder, encoder paths, diagnostics copy.
 - All Linux packages bundle GStreamer 1.28.8; no system GStreamer runtime
   dependency. Host services: PipeWire daemon, GPU driver, X11/Wayland/GL.
-- Limitations: SDR only, no code signing, Windows 11 only, Vulkan Video is
-  driver-dependent, no real VRChat in dev.
+- Limitations: SDR only, no code signing, Windows 11 only, Ubuntu portable
+  prefix has no Vulkan Video (Arch native may provide it), no real VRChat in dev.
 
 - [ ] **Step 4: Run final checks**
 
@@ -885,15 +890,21 @@ system/bundled GStreamer matrix.
 - Build `gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
   `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav` 1.28.8 from pinned upstream
   tarballs with SHA-256 checks. Disable docs/tests/examples/introspection;
-  enable PulseAudio, x264, FDK-AAC, VA-API, Vulkan, and the required plugins.
+  enable PulseAudio, x264, FDK-AAC, VA-API, and the required plugins. Disable
+  Vulkan: Ubuntu 24.04's Vulkan-Headers cannot build GStreamer 1.28.8 Vulkan
+  Video, and the portable prefix does not claim `vulkanh264enc`.
 - Add the Ubuntu 24.04 `gstreamer1.0-pipewire` plugin and SPA client plugins to
   the prefix; upstream GStreamer 1.28 no longer ships `libgstpipewire.so`.
+- Copy the non-excluded ELF dependencies of the prefix libs/plugins/scanner/SPA
+  into the prefix so it is self-contained and package jobs need no runtime
+  GStreamer/plugin packages.
 - Verify `gst-inspect-1.0` for `x264enc`, `fdkaacenc`/`aacenc`,
-  `pipewiresrc`, `pulsesrc`, `mp4mux`, `vah264enc`, `vulkanh264enc`, `appsrc`,
+  `pipewiresrc`, `pulsesrc`, `mp4mux`, `vah264enc`, `appsrc`,
   `appsink`; fail clearly with the missing element/package list.
-- Add the `gstreamer-linux` job and make all Linux package jobs download and
-  extract the prefix, exporting `GSTREAMER_PREFIX`. Windows stays on its
-  existing 1.28.8 runtime.
+- Add the `gstreamer-linux` job and make deb/AppImage/tar jobs download and
+  extract the Ubuntu prefix, exporting `GSTREAMER_PREFIX`. The Arch job builds
+  natively against Arch's GStreamer 1.28.8 and uses `GSTREAMER_PREFIX=/usr`.
+  Windows stays on its existing 1.28.8 runtime.
 
 - [ ] **Step 2: Stage the private runtime for AppImage/tar/deb/Arch**
 
@@ -920,6 +931,9 @@ system/bundled GStreamer matrix.
 
 - One GStreamer 1.28.8 source set in `collect-third-party-source.sh` for all
   platforms; remove the old second source set.
+- Add DEP-5 sections and license texts for bundled libx264, FDK AAC, glib,
+  libpulse, libpipewire/libspa; state distro source provenance for non-GStreamer
+  distro binaries.
 - Update third-party license text and release/setup/README/acceptance docs:
   bundled runtime, package sizes, host-only PipeWire daemon / GPU driver /
   X11 / Wayland / GL, and the fact that Ubuntu 24.04 CI acceptance is still

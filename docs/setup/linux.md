@@ -32,7 +32,8 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 - 音声: `audioconvert`, `audioresample`, `audiomixer`, `volume`,
   `audiodynamic`, `audiotestsrc`, `aacparse`, `appsrc`, `appsink`,
   AAC エンコーダ (`aacenc` または `fdkaacenc`)
-- ハードウェア encode (任意): `vah264enc`, `nvh264enc`, `vulkanh264enc`
+- ハードウェア encode (任意): `vah264enc`, `nvh264enc`
+  (`vulkanh264enc` は Arch のネイティブ GStreamer が提供する場合のみ)
 
 CPU フォールバックの `x264enc` は必須です。ハードウェア encoder がなくても
 録画できます。QSV (`qsvh264enc`) は Windows 版の対象で、Linux 版では使いません。
@@ -74,7 +75,7 @@ sha256sum -c SHA256SUMS
 要求しません。deb / Arch は `/opt/vrc-stream-recorder/` の private runtime を
 `/usr/bin/vrc-stream-recorder` wrapper から起動します。PipeWire デーモン、
 GPU ドライバー、X11 / Wayland / GL はホスト提供です。パッケージサイズの目安は
-30〜35 MB です。
+30〜40 MB です。
 
 ### ソースからビルドする場合
 
@@ -157,12 +158,15 @@ sudo pacman -S --needed \
 ```
 
 `gst-plugin-pipewire` は `pipewiresrc` を提供します。VAAPI を使う場合は
-`gst-plugin-va` も追加してください（任意）。
+`gst-plugin-va` も追加してください（任意）。配布 Arch パッケージは
+Arch のネイティブ GStreamer 1.28.8 を private runtime として同梱します。
+Ubuntu portable prefix とは別のネイティブビルドです。
 
-Arch では GStreamer 1.28 の `vulkanh264enc` が利用できる場合があります。
-ただし Vulkan Video はドライバと GPU の対応に依存し、自動選択された場合も
-実際に録画できるとは限りません。動作しない場合は設定で `x264` または
-`va` を明示してください。
+Arch のネイティブ GStreamer 1.28.8 が Vulkan 対応でビルドされている場合、
+`vulkanh264enc` が利用できることがあります。ただし Vulkan Video はドライバと
+GPU の対応に依存し、自動選択された場合も実際に録画できるとは限りません。
+動作しない場合は設定で `x264` または `va` を明示してください。Ubuntu 24.04
+portable prefix には Vulkan Video を含めません。
 
 ## 4. PipeWire
 
@@ -298,10 +302,11 @@ chmod +x VRCStreamRecorder-*.AppImage
 ./VRCStreamRecorder-*.AppImage --appimage-extract-and-run
 ```
 
-GStreamer 1.28.8 には **Vulkan Video (`vulkanh264enc`)** が含まれますが、
-実際に利用できるかは GPU とドライバーに依存します。Ubuntu 24.04 でも
-VAAPI (`vah264enc`) または CPU (`x264enc`) を使えます。Vulkan Video が
-動作しない場合は設定で `x264` または `va` を明示してください。
+GStreamer 1.28.8 の Ubuntu 24.04 portable prefix には **Vulkan Video
+(`vulkanh264enc`) を含めません**。Ubuntu 24.04 の Vulkan-Headers が
+GStreamer 1.28.8 の Vulkan Video 要件を満たさないためです。VAAPI
+(`vah264enc`) または CPU (`x264enc`) を使えます。Arch のネイティブ
+GStreamer が Vulkan 対応の場合は `vulkanh264enc` が候補になります。
 
 ## 10. `--check` で環境を確認する
 
@@ -319,7 +324,7 @@ cargo run -p vrc-app -- --check
 GStreamer: 1.28.8
 Missing: []
 Optional: ["nvh264enc"]
-Encoders: ["vah264enc", "vulkanh264enc", "x264enc"]
+Encoders: ["vah264enc", "x264enc"]
 AAC: fdkaacenc
 PipeWire video: spout2pw-VRCSender1 (Spout2PW VRCSender1)
 PulseAudio mic: Ryzen HD Audio Controller Digital Microphone
@@ -331,7 +336,9 @@ PulseAudio mic: Ryzen HD Audio Controller Digital Microphone
   応じて開発パッケージを確認してください。
 - `Optional` はハードウェア encoder など任意の要素です。空でなくても
   録画できます。
-- `Encoders` に `x264enc` があれば CPU フォールバックできます。
+- `Encoders` に `x264enc` があれば CPU フォールバックできます。リリース
+  パッケージでは `vah264enc` も必須です。Ubuntu portable prefix には
+  `vulkanh264enc` がありません。
 - `AAC` が `none` の場合は AAC encoder がありません。パッケージ版では
   同梱 runtime の破損を疑い、再インストールしてください。ソース実行では
   `gstreamer1.0-plugins-bad` などを確認してください。
@@ -369,10 +376,11 @@ cargo test -p vrc-app --test end_to_end_linux -- --test-threads=1
 ## 12. 制限事項
 
 - **SDR のみ**です。HDR 入力は録画開始に失敗し、トーンマッピングは行いません。
-- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Vulkan Video は
-  要素として含まれますが、GPU / ドライバーが対応しない場合は利用できません。
-- ハードウェア encoder の実録画は環境依存です。自動モードで失敗する場合は
-  `x264` を明示してください。PipeWire デーモン、GPU ドライバー、
+- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Ubuntu 24.04
+  portable prefix では Vulkan Video を無効化しています。Arch のネイティブ
+  GStreamer が Vulkan を提供する場合だけ候補になります。ハードウェア
+  encoder の実録画は環境依存です。自動モードで失敗する場合は `x264` を
+  明示してください。PipeWire デーモン、GPU ドライバー、
   X11 / Wayland / GL はホスト提供です。
 - ログファイルは作成しません。診断情報はメモリ上のリングバッファに保持され、
   設定画面から確認・コピーできます。`--debug` を付けると stderr にも出力します。

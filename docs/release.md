@@ -29,7 +29,7 @@
 | マニフェスト署名 | `latest.json.sig` |
 | 全資産の SHA-256 | `SHA256SUMS` |
 | 更新署名の公開鍵 | `update-public-key.txt` |
-| ライセンス | `LICENSE`, `THIRD_PARTY_LICENSES-linux.txt`, `THIRD_PARTY_LICENSES-windows.txt`, `LICENSE-GStreamer-LGPL-2.1.txt`, `LICENSE-x264-GPL-2.0.txt`, `LICENSE-PipeWire-MIT.txt`, `LICENSE-Spout2-BSD-2-Clause.txt`, `LICENSE-NotoSansJP-OFL-1.1.txt`, `OFL.txt` |
+| ライセンス | `LICENSE`, `THIRD_PARTY_LICENSES-linux.txt`, `THIRD_PARTY_LICENSES-windows.txt`, `LICENSE-GStreamer-LGPL-2.1.txt`, `LICENSE-glib-LGPL-2.1.txt`, `LICENSE-libpulse-LGPL-2.1.txt`, `LICENSE-x264-GPL-2.0.txt`, `LICENSE-libx264-GPL-2.0.txt`, `LICENSE-PipeWire-MIT.txt`, `LICENSE-FDK-AAC.txt`, `LICENSE-Apache-2.0.txt`, `LICENSE-Spout2-BSD-2-Clause.txt`, `LICENSE-NotoSansJP-OFL-1.1.txt`, `OFL.txt` |
 
 Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` のような
 プレリリース版はパッケージ名だけ `0.1.1_test` になります。`latest.json` の
@@ -115,8 +115,9 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
    - `linux`: prefix を展開して `GSTREAMER_PREFIX` を設定し、deb / AppImage /
      tar.gz をビルド。private wrapper の `--check`、`ldd`、パッケージ
      メタデータを検証
-   - `arch`: prefix を展開して `GSTREAMER_PREFIX` を設定し、チェックアウトした
-     コミットから `makepkg`。private wrapper の `--check` とメタデータを検証
+   - `arch`: Arch コンテナでネイティブ GStreamer 1.28.8 を検証し
+     (`GSTREAMER_PREFIX=/usr`)、チェックアウトしたコミットから `makepkg`。
+     private wrapper の `--check` とメタデータを検証
    - `publish`: 資産の検証、アプリ / 第三者ソースの収集、`latest.json` の
      生成、Ed25519 署名、SHA-256、下書きリリースへのアップロード、
      アップロード結果の照合、公開
@@ -128,11 +129,14 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
 
 `gstreamer-linux` ジョブは Ubuntu 24.04 で
 `scripts/build-gstreamer-linux.sh` を実行し、GStreamer 1.28.8 prefix を
-`gstreamer-1.28.8-linux-x86_64.tar.xz` として保存します。Linux の
-deb / AppImage / tar.gz / Arch ジョブはこの artifact を展開して
-`GSTREAMER_PREFIX` に設定します。ローカル開発でホストの 1.28.8 を使う場合は
-明示的に `GSTREAMER_PREFIX=/usr` を設定できますが、それは dev build であり
-Ubuntu 24.04 の受け入れではありません。
+`gstreamer-1.28.8-linux-x86_64.tar.xz` として保存します。deb / AppImage /
+tar.gz ジョブはこの artifact を展開して `GSTREAMER_PREFIX` に設定します。
+Arch ジョブは artifact を使わず、Arch コンテナのネイティブ GStreamer 1.28.8
+を検証して `GSTREAMER_PREFIX=/usr` でパッケージします（Ubuntu の
+libx264/libfdk-aac とは ABI が異なるため）。ローカル開発でホストの 1.28.8 を
+使う場合は明示的に `GSTREAMER_PREFIX=/usr` を設定できますが、それは dev
+build であり Ubuntu 24.04 の受け入れではありません。Ubuntu portable prefix は
+Vulkan Video を無効化しています。
 
 5. 公開後、リリースページで次を確認します。
 
@@ -287,7 +291,10 @@ x264 は `x264enc` として使います。Linux パッケージは GStreamer �
 - GStreamer 1.28.8 の `gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
   `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav`
 - x264 の stable ソース
-- ライセンス全文（GStreamer LGPL、x264 GPL、PipeWire MIT、FDK AAC など）
+- ライセンス全文（GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、
+  FDK AAC、libva など）
+- `DISTRO-SOURCE-PROVENANCE.txt`（glib / libpulse / libpipewire / libfdk-aac
+  など distro 提供バイナリの source provenance）
 
 ```bash
 # ダウンロードせずに対象 URL を確認する

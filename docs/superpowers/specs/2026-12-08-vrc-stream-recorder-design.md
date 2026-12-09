@@ -32,7 +32,7 @@ VRChat の Stream Camera 映像（Spout2）と VRChat 音声・マイク音声�
 3. **§5.3 / §15 HDR**: SDR のみ対応。HDR 入力は開始失敗＋通知。BT.709 SDR へのトーンマッピングは行わない。
 4. **§14.1 / §15 コード署名**: 今回はコード署名を実施しない。Windows SmartScreen の警告が出る可能性がある。Plan 3 の CI 署名フックは証明書 Secret が設定された場合のみ動く。
 5. **§6 音声の既定**: 要件書に明記漏れ。VRChat 音声・マイクの両方を既定で有効とする。
-6. **GStreamer バージョン**: アプリは GStreamer 1.24 の API でビルドし、1.28 ランタイムで動作する。Windows と全 Linux パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を必要プラグインだけ同梱し、Linux の GStreamer ランタイムパッケージには依存しない。`vulkanh264enc` は 1.28.8 に含まれるが、実際の利用はドライバーと GPU の対応に依存する。
+6. **GStreamer バージョン**: アプリは GStreamer 1.24 の API でビルドし、1.28 ランタイムで動作する。Windows と全 Linux パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を必要プラグインだけ同梱し、Linux の GStreamer ランタイムパッケージには依存しない。Ubuntu 24.04 portable prefix は Vulkan-Headers の制約から Vulkan Video を無効化する。Arch はネイティブ GStreamer 1.28.8 を使うため、Arch のビルドが Vulkan 対応なら `vulkanh264enc` が候補になる。
 7. **§2.3 Linux Intel QSV**: 要件書は Linux の Intel ゼロコピー経路として `qsvh264enc` を挙げるが、本設計では Linux の Intel / AMD ゼロコピー経路を VAAPI (`vah264enc`) とし、QSV は Windows 専用とする（§8.3 の表）。Linux 向け `qsvh264enc` は Plan 1 では実装しない。この相違は承認済みの設計判断として扱う。
 
 ### 2.2 検証上の制約
@@ -185,7 +185,7 @@ trait Clock { fn now(&self) -> Instant; }              // テスト用
 
 | 方式 | 内容 | 評価 |
 |---|---|---|
-| **A. 全 OS に GStreamer 1.28.8 を同梱（採用）** | Windows: 公式 1.28.8 ランタイムを必要プラグインだけ同梱。Linux: Ubuntu 24.04 CI で 1.28.8 の portable prefix をビルドし、deb / AppImage / tar.gz / Arch のすべてが同じ prefix を同梱する。deb / Arch は `/opt/vrc-stream-recorder/` に private runtime を置き、`/usr/bin` wrapper から起動する。 | 全 Linux で機能と挙動が揃い、利用者の GStreamer 導入が不要。Vulkan Video も 1.28.8 の要素として利用可能（ドライバー依存）。パッケージサイズと GPL/LGPL 対応ソースの管理は増える。 |
+| **A. 全 OS に GStreamer 1.28.8 を同梱（採用）** | Windows: 公式 1.28.8 ランタイムを必要プラグインだけ同梱。Linux: Ubuntu 24.04 CI で 1.28.8 の portable prefix をビルドし、deb / AppImage / tar.gz が同梱する。Arch は Arch のネイティブ GStreamer 1.28.8 を private runtime として同梱する。deb / Arch は `/opt/vrc-stream-recorder/` に置き、`/usr/bin` wrapper から起動する。 | 全 Linux で機能と挙動が揃い、利用者の GStreamer 導入が不要。Ubuntu portable prefix は Vulkan Video を含めない（Vulkan-Headers 制約）。Arch はネイティブビルドが Vulkan 対応なら利用可能。パッケージサイズと GPL/LGPL 対応ソースの管理は増える。 |
 | B. OS ごとに最適化 | システム提供と同梱を混在させる。 | Ubuntu の標準と互換だが、利用者ごとに挙動が変わり、Vulkan Video の有無も環境で分かれる。2026-12-09 のユーザー判断で不採用。 |
 | C. 全てシステム依存 | GStreamer を利用者に導入してもらう。 | 要件違反。 |
 
@@ -330,11 +330,11 @@ trait Clock { fn now(&self) -> Instant; }              // テスト用
 | 形式 | 内容 |
 |---|---|
 | deb | Ubuntu 24.04 LTS。`/usr/bin/vrc-stream-recorder` wrapper、`/opt/vrc-stream-recorder/` の private GStreamer 1.28.8 runtime、`/usr/share/applications/...desktop`、アイコン。`Depends` は libva / libdrm / X11 / Wayland / GL / libnotify などホスト ABI のみ。`gstreamer*` / `gst-plugins-*` / `gst-plugin-*` への依存は持たない。PipeWire デーモンは `Recommends`。 |
-| AppImage | Ubuntu 24.04 ビルド。CI でビルドした GStreamer 1.28.8 prefix と必要プラグインを同梱。`GST_PLUGIN_SYSTEM_PATH` を同梱先に固定し、`GST_REGISTRY` はユーザーのキャッシュに置く。 |
+| AppImage | Ubuntu 24.04 ビルド。CI でビルドした GStreamer 1.28.8 prefix（Vulkan Video なし）と必要プラグインを同梱。`GST_PLUGIN_SYSTEM_PATH` を同梱先に固定し、`GST_REGISTRY` はユーザーのキャッシュに置く。 |
 | tar.gz | AppImage 相当のファイル構成を展開する portable 版。同じ GStreamer 1.28.8 runtime を同梱。 |
-| Arch pkg | `PKGBUILD`。runtime `depends` から GStreamer を削除し、`/opt/vrc-stream-recorder/` に private 1.28.8 runtime と `/usr/bin` wrapper を置く。GStreamer の開発/プラグインパッケージは `makedepends` のみ。 |
+| Arch pkg | `PKGBUILD`。runtime `depends` から GStreamer を削除し、Arch のネイティブ GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に private runtime として置く。GStreamer の開発/プラグインパッケージは `makedepends` のみ。Vulkan Video は Arch のネイティブビルドが提供する場合だけ候補。 |
 
-- 全 Linux パッケージが GStreamer 1.28.8 を同梱する。`vulkanh264enc` は要素として存在するが、利用可否は GPU / ドライバーに依存する。README に明記する。
+- 全 Linux パッケージが GStreamer 1.28.8 を同梱する。Ubuntu portable prefix は Vulkan Video を無効化し、`vulkanh264enc` は含めない。Arch はネイティブ GStreamer が Vulkan 対応なら候補になる。README に明記する。
 - x264enc は GStreamer 1.28.8 のプラグインとして同梱。GPL 表示と対応ソース提供を同梱する。
 - PipeWire デーモン、GPU ドライバー、X11 / Wayland / GL はホスト提供。private runtime は glibc / X11 / Wayland / GL を除く ELF 依存を同梱する。
 
@@ -391,7 +391,7 @@ Mic source ────┘                                                      
 | Windows | 5 | `x264enc` | CPU | フォールバック |
 | Linux | 1 | `vah264enc` | DMABuf/VA | Intel / AMD |
 | Linux | 2 | `nvh264enc` | CPU コピー | NVIDIA |
-| Linux | 3 | `vulkanh264enc` | Vulkan | 1.28+ / 対応ドライバ |
+| Linux (Arch native only) | 3 | `vulkanh264enc` | Vulkan | Arch GStreamer が Vulkan 対応の場合のみ |
 | Linux | 4 | `x264enc` | CPU | フォールバック |
 
 - 自動モード:
