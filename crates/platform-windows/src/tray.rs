@@ -19,8 +19,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
+use vrc_core::i18n::I18n;
 use vrc_platform::PlatformError;
-use vrc_platform::tray::{TrayBackend, TrayCommand, TrayModel, TrayState, icon_argb};
+use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel, TrayState, icon_argb};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -228,6 +229,18 @@ fn lock(model: &Mutex<TrayModel>) -> MutexGuard<'_, TrayModel> {
     model
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Localized menu labels for the active UI language.
+pub fn tray_labels(i18n: &I18n) -> TrayLabels {
+    TrayLabels {
+        start: i18n.t("tray.start").to_owned(),
+        stop: i18n.t("tray.stop").to_owned(),
+        settings: i18n.t("tray.settings").to_owned(),
+        open_folder: i18n.t("tray.open_folder").to_owned(),
+        check_update: i18n.t("tray.check_update").to_owned(),
+        quit: i18n.t("tray.quit").to_owned(),
+    }
 }
 
 /// Post a message to the tray window. A missing window means the tray has
@@ -925,6 +938,7 @@ unsafe fn create_hidden_window() -> Result<HWND, PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vrc_core::config::Language;
     use vrc_platform::tray::{TrayLabels, TrayModel};
 
     fn action(label: &str, enabled: bool, command: TrayCommand) -> MenuEntry {
@@ -954,6 +968,25 @@ mod tests {
         assert!(idle.can_start && !idle.can_stop);
         let rec = TrayModel::recording("Recording", "00:00:10");
         assert!(!rec.can_start && rec.can_stop);
+    }
+
+    #[test]
+    fn tray_labels_follow_the_locale() {
+        assert_eq!(
+            tray_labels(&I18n::new(Language::Ja)),
+            TrayLabels {
+                start: "録画を開始".to_owned(),
+                stop: "録画を停止".to_owned(),
+                settings: "設定...".to_owned(),
+                open_folder: "録画フォルダーを開く".to_owned(),
+                check_update: "アップデートを確認...".to_owned(),
+                quit: "終了".to_owned(),
+            }
+        );
+        assert_eq!(
+            tray_labels(&I18n::new(Language::En)).start,
+            "Start Recording"
+        );
     }
 
     #[test]

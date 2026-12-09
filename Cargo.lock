@@ -3991,10 +3991,12 @@ dependencies = [
 name = "vrc-ipc"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -4041,11 +4043,13 @@ name = "vrc-platform-windows"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "directories",
  "gstreamer",
  "gstreamer-video",
  "sysinfo",
  "vrc-core",
  "vrc-gstpipe",
+ "vrc-ipc",
  "vrc-platform",
  "windows 0.61.3",
 ]
