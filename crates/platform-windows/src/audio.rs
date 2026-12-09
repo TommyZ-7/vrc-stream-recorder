@@ -14,7 +14,7 @@ use std::io;
 
 use gst::prelude::*;
 use gstreamer as gst;
-use sysinfo::System;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use vrc_core::error::StartError;
 use vrc_platform::PlatformError;
 use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
@@ -31,8 +31,23 @@ use windows::core::Interface;
 /// Executable name reported by sysinfo for VRChat.
 const VRC_PROCESS_NAME: &str = "VRChat.exe";
 
-/// Selector that makes discovery pick the first VRChat process automatically.
+/// Selector that makes discovery pick an active VRChat process automatically.
 const AUTO_SOURCE: &str = "auto";
+
+/// Trim a source selector and treat an empty value as automatic.
+fn normalize_source(source: &str) -> &str {
+    let source = source.trim();
+    if source.is_empty() {
+        AUTO_SOURCE
+    } else {
+        source
+    }
+}
+
+/// Whether `source` selects automatic discovery, ignoring case.
+fn is_auto(source: &str) -> bool {
+    normalize_source(source).eq_ignore_ascii_case(AUTO_SOURCE)
+}
 
 /// A running VRChat process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +60,10 @@ pub struct VrchatProcess {
 
 /// Lists running `VRChat.exe` processes, ordered by process id.
 pub fn find_vrchat_processes() -> Vec<VrchatProcess> {
-    let system = System::new_all();
+    let mut system = System::new();
+    // Names and pids are enough for discovery; avoid refreshing every system
+    // table and every process's memory/CPU details.
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
     let mut processes: Vec<VrchatProcess> = system
         .processes()
@@ -178,19 +196,73 @@ impl Drop for ComApartment {
 
 /// Builds `wasapi2src` for `pid` and its child processes.
 ///
-/// `loopback-mode=include-process-tree` is set by enum nick so the builder
-/// does not depend on the numeric enum value. Missing factories or properties
-/// are reported as [`StartError::AudioUnavailable`].
+/// The element is created first and every required property is checked before
+/// it is set. `ElementBuilder` can panic on missing or wrongly typed
+/// properties, and old GStreamer/Windows combinations do not expose process
+/// loopback at all, so all failures are reported as
+/// [`StartError::AudioUnavailable`] instead.
 pub fn build_wasapi2_process_source(pid: u32) -> Result<gst::Element, StartError> {
+    if pid == 0 {
+        return Err(unavailable(
+            "wasapi2src process loopback: target PID must be nonzero",
+        ));
+    }
     ensure_gst()?;
 
-    gst::ElementFactory::make("wasapi2src")
-        .property("loopback", true)
-        .property("loopback-target-pid", pid)
-        .property_from_str("loopback-mode", "include-process-tree")
-        .property("low-latency", false)
+    let element = gst::ElementFactory::make("wasapi2src")
         .build()
-        .map_err(|err| unavailable(format!("wasapi2src process loopback: {err}")))
+        .map_err(|err| unavailable(format!("wasapi2src: {err}")))?;
+    validate_process_loopback_properties(&element)?;
+
+    element.set_property("loopback", true);
+    element.set_property("loopback-target-pid", pid);
+    set_include_process_tree(&element)?;
+    element.set_property("low-latency", false);
+
+    Ok(element)
+}
+
+/// Verify the process-loopback property surface before setting anything.
+fn validate_process_loopback_properties(element: &gst::Element) -> Result<(), StartError> {
+    for property in [
+        "loopback",
+        "loopback-target-pid",
+        "loopback-mode",
+        "low-latency",
+    ] {
+        if !element.has_property(property) {
+            return Err(unavailable(format!(
+                "wasapi2src is missing the `{property}` property; process loopback requires GStreamer 1.22+ and Windows 10 build 20348+"
+            )));
+        }
+    }
+
+    if !element.has_property_with_type("loopback", gst::glib::Type::BOOL)
+        || !element.has_property_with_type("loopback-target-pid", gst::glib::Type::U32)
+        || !element.has_property_with_type("low-latency", gst::glib::Type::BOOL)
+    {
+        return Err(unavailable(
+            "wasapi2src loopback properties have unexpected types",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Set `loopback-mode` to the include-process-tree enum value.
+///
+/// Resolving the nick through the element's enum class avoids both a
+/// hard-coded numeric value and a panicking `set_property_from_str`.
+fn set_include_process_tree(element: &gst::Element) -> Result<(), StartError> {
+    let value = element.property_value("loopback-mode");
+    let (class, _) = gst::glib::EnumValue::from_value(&value)
+        .ok_or_else(|| unavailable("wasapi2src loopback-mode is not an enum"))?;
+    let mode = class.value_by_nick("include-process-tree").ok_or_else(|| {
+        unavailable("wasapi2src does not support loopback-mode=include-process-tree")
+    })?;
+
+    element.set_property("loopback-mode", mode.to_value(&class));
+    Ok(())
 }
 
 /// WASAPI process-loopback input for VRChat.
@@ -207,7 +279,6 @@ impl WindowsVrchatAudio {
 impl AudioInput for WindowsVrchatAudio {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
         let process = running_process(&cfg.source)?;
-        require_active_session(&process)?;
 
         Ok(AudioProbe {
             available: true,
@@ -217,7 +288,6 @@ impl AudioInput for WindowsVrchatAudio {
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
         let process = running_process(&cfg.source)?;
-        require_active_session(&process)?;
         let element = build_wasapi2_process_source(process.pid)?;
 
         Ok(AudioSourceSpec {
@@ -230,44 +300,76 @@ impl AudioInput for WindowsVrchatAudio {
     }
 }
 
-/// Selects the configured VRChat process or the first running one.
+/// Selects the configured VRChat process with an active render session.
 fn running_process(source: &str) -> Result<VrchatProcess, StartError> {
     let processes = find_vrchat_processes();
-    select_process(&processes, source)
-        .cloned()
-        .ok_or_else(|| match requested_pid(source) {
-            Some(pid) => unavailable(format!("VRChat process (PID {pid})")),
-            None => unavailable(format!("VRChat process ({VRC_PROCESS_NAME})")),
+    select_process(&processes, source, has_active_render_stream).cloned()
+}
+
+/// Parse a configured selector.
+///
+/// Empty and `auto` (case-insensitive) mean automatic discovery. Any other
+/// non-numeric value is rejected instead of silently falling back to auto.
+fn requested_pid(source: &str) -> Result<Option<u32>, StartError> {
+    let source = normalize_source(source);
+    if is_auto(source) {
+        Ok(None)
+    } else {
+        source.parse().map(Some).map_err(|_| {
+            unavailable(format!(
+                "VRChat process selector `{source}` is neither `auto` nor a PID"
+            ))
         })
-}
-
-/// Parse a configured numeric pid; any other selector means automatic.
-fn requested_pid(source: &str) -> Option<u32> {
-    let source = source.trim();
-    if source.is_empty() || source.eq_ignore_ascii_case(AUTO_SOURCE) {
-        None
-    } else {
-        source.parse().ok()
     }
 }
 
-/// Pick the process matching `source`, or the first one for automatic mode.
-fn select_process<'a>(processes: &'a [VrchatProcess], source: &str) -> Option<&'a VrchatProcess> {
-    match requested_pid(source) {
-        Some(pid) => processes.iter().find(|process| process.pid == pid),
-        None => processes.first(),
-    }
-}
+/// Pick the exact pid, or the first process with an active render session.
+///
+/// Automatic selection keeps checking every running VRChat process and only
+/// fails after all of them are inactive. Per-process probe errors do not stop
+/// the scan; the first error is returned only when no process is active.
+fn select_process<'a>(
+    processes: &'a [VrchatProcess],
+    source: &str,
+    mut has_active_session: impl FnMut(u32) -> Result<bool, StartError>,
+) -> Result<&'a VrchatProcess, StartError> {
+    match requested_pid(source)? {
+        Some(pid) => {
+            let process = processes
+                .iter()
+                .find(|process| process.pid == pid)
+                .ok_or_else(|| unavailable(format!("VRChat process (PID {pid})")))?;
 
-/// Require an active render session before a recording can use the process.
-fn require_active_session(process: &VrchatProcess) -> Result<(), StartError> {
-    if has_active_render_stream(process.pid)? {
-        Ok(())
-    } else {
-        Err(unavailable(format!(
-            "VRChat audio session (PID {})",
-            process.pid
-        )))
+            if has_active_session(pid)? {
+                Ok(process)
+            } else {
+                Err(unavailable(format!("VRChat audio session (PID {pid})")))
+            }
+        }
+        None => {
+            let mut inactive = 0usize;
+            let mut first_error = None;
+
+            for process in processes {
+                match has_active_session(process.pid) {
+                    Ok(true) => return Ok(process),
+                    Ok(false) => inactive += 1,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+
+            if let Some(error) = first_error {
+                Err(error)
+            } else if inactive > 0 {
+                Err(unavailable(
+                    "VRChat audio session (all running VRChat processes are inactive)",
+                ))
+            } else {
+                Err(unavailable(format!("VRChat process ({VRC_PROCESS_NAME})")))
+            }
+        }
     }
 }
 
@@ -275,9 +377,6 @@ fn require_active_session(process: &VrchatProcess) -> Result<(), StartError> {
 fn describe_process(process: &VrchatProcess) -> String {
     format!("{} (PID {})", process.name, process.pid)
 }
-
-/// Selector that keeps `wasapi2src` on the system default microphone.
-const AUTO_DEVICE: &str = "auto";
 
 /// Device class reported for capture-capable audio sources.
 const AUDIO_SOURCE_CLASS: &str = "Audio/Source";
@@ -293,14 +392,15 @@ pub struct AudioDevice {
     pub is_default: bool,
 }
 
-/// Lists WASAPI capture devices, defaults first.
+/// Lists WASAPI2 capture devices, defaults first.
 ///
-/// The WASAPI device provider also exposes render endpoints as
-/// `Audio/Source` so they can be used for endpoint loopback. Those entries
-/// are excluded here: a microphone list must not offer speakers as capture
-/// devices. The returned ids prefer the device's `node.name`, then the
-/// Windows `device.id` endpoint id that `wasapi2src device=` accepts, and
-/// finally the display name.
+/// Only devices from the `wasapi2` provider with a non-empty `device.id` are
+/// returned; that endpoint id is the value `wasapi2src device=` accepts.
+/// Devices from other providers (for example `directsound`) and entries
+/// without an endpoint id cannot be opened by `wasapi2src` and are skipped.
+/// The WASAPI provider also exposes render endpoints as `Audio/Source` for
+/// endpoint loopback; those are excluded so speakers are not offered as
+/// microphones.
 pub fn list_input_devices() -> Result<Vec<AudioDevice>, PlatformError> {
     init_discovery()?;
 
@@ -327,21 +427,28 @@ pub fn list_input_devices() -> Result<Vec<AudioDevice>, PlatformError> {
 
 /// Builds the `wasapi2src` element for `device`.
 ///
-/// `auto` leaves the `device` property untouched so `wasapi2src` follows the
-/// system default capture endpoint.
+/// Empty and `auto` (case-insensitive, surrounding whitespace ignored) leave
+/// the `device` property untouched so `wasapi2src` follows the system default
+/// capture endpoint. A named value is trimmed and passed through as the
+/// endpoint id.
 pub fn build_mic_source(device: &str) -> Result<gst::Element, StartError> {
     ensure_gst()?;
 
-    let builder = gst::ElementFactory::make("wasapi2src");
-    let builder = if device == AUTO_DEVICE {
-        builder
-    } else {
-        builder.property("device", device)
-    };
-
-    builder
+    let element = gst::ElementFactory::make("wasapi2src")
         .build()
-        .map_err(|err| unavailable(format!("wasapi2src: {err}")))
+        .map_err(|err| unavailable(format!("wasapi2src: {err}")))?;
+    if !element.has_property_with_type("device", gst::glib::Type::STRING) {
+        return Err(unavailable(
+            "wasapi2src is missing the `device` property or it has the wrong type",
+        ));
+    }
+
+    let device = normalize_source(device);
+    if !is_auto(device) {
+        element.set_property("device", device);
+    }
+
+    Ok(element)
 }
 
 /// WASAPI microphone input.
@@ -350,10 +457,12 @@ pub struct WindowsMicInput;
 
 impl AudioInput for WindowsMicInput {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
-        if cfg.source == AUTO_DEVICE {
+        let source = normalize_source(&cfg.source);
+
+        if is_auto(source) {
             probe_auto()
         } else {
-            probe_named(&cfg.source)
+            probe_named(source)
         }
     }
 
@@ -370,15 +479,16 @@ impl AudioInput for WindowsMicInput {
     }
 }
 
-/// Proves that the system has at least one capture endpoint.
+/// Selects the default capture endpoint, or any capture endpoint if the
+/// provider does not mark one as default.
 fn probe_auto() -> Result<AudioProbe, StartError> {
     let devices = list_input_devices()
-        .map_err(|err| unavailable(format!("Windows microphone enumeration: {err}")))?;
+        .map_err(|err| unavailable(format!("WASAPI2 microphone enumeration: {err}")))?;
     let selected = devices
         .iter()
         .find(|device| device.is_default)
         .or_else(|| devices.first())
-        .ok_or_else(|| unavailable("Windows default microphone input"))?;
+        .ok_or_else(|| unavailable("WASAPI2 microphone input (no capture devices)"))?;
 
     Ok(AudioProbe {
         available: true,
@@ -415,36 +525,38 @@ fn select_device<'a>(devices: &'a [AudioDevice], id: &str) -> Option<&'a AudioDe
 
 /// Maps one GStreamer device to the UI-facing record.
 fn audio_device(device: &gst::Device) -> Option<AudioDevice> {
-    let properties = device.properties();
-    let properties = properties.as_ref();
+    let properties = device.properties()?;
 
-    // Render endpoints are announced for endpoint loopback, not for use as a
-    // microphone.
-    if properties.is_some_and(is_loopback_device) {
+    audio_device_from_properties(&properties, device.display_name().as_str())
+}
+
+/// Maps WASAPI2 device properties to the UI-facing record.
+///
+/// Only `device.api=wasapi2` devices with a non-empty `device.id` are
+/// accepted. The endpoint id is preferred over any `node.name` because it is
+/// the value `wasapi2src device=` opens.
+fn audio_device_from_properties(properties: &gst::Structure, name: &str) -> Option<AudioDevice> {
+    if !is_wasapi2_device(properties) || is_loopback_device(properties) {
         return None;
     }
 
-    let name = device.display_name().to_string();
-    let id = properties
-        .map(|properties| device_id(properties, &name))
-        .unwrap_or_else(|| name.clone());
-    let is_default = properties.is_some_and(device_is_default);
+    let id = properties.get::<&str>("device.id").ok()?.trim();
+    if id.is_empty() {
+        return None;
+    }
 
     Some(AudioDevice {
-        id,
-        name,
-        is_default,
+        id: id.to_owned(),
+        name: name.to_owned(),
+        is_default: device_is_default(properties),
     })
 }
 
-/// Resolve the id accepted by `wasapi2src device=`.
-fn device_id(properties: &gst::Structure, name: &str) -> String {
-    ["node.name", "device.id"]
-        .into_iter()
-        .filter_map(|key| properties.get::<&str>(key).ok())
-        .find(|id| !id.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| name.to_owned())
+/// Whether the device is published by the WASAPI2 provider.
+fn is_wasapi2_device(properties: &gst::Structure) -> bool {
+    properties
+        .get::<&str>("device.api")
+        .is_ok_and(|api| api.eq_ignore_ascii_case("wasapi2"))
 }
 
 /// Read the default flag from the WASAPI or generic device property.
@@ -521,30 +633,107 @@ mod tests {
     }
 
     #[test]
-    fn auto_source_selects_the_first_process() {
-        let processes = vec![process(10), process(20)];
+    fn auto_source_selects_the_first_process_with_an_active_session() {
+        let processes = vec![process(10), process(20), process(30)];
+        let mut checked = Vec::new();
 
-        assert_eq!(select_process(&processes, "auto").map(|p| p.pid), Some(10));
-        assert_eq!(select_process(&processes, "AUTO").map(|p| p.pid), Some(10));
+        let selected = select_process(&processes, "auto", |pid| {
+            checked.push(pid);
+            Ok(pid == 20)
+        })
+        .unwrap();
+
+        assert_eq!(selected.pid, 20);
+        assert_eq!(checked, [10, 20]);
     }
 
     #[test]
-    fn numeric_source_requires_the_exact_pid() {
+    fn auto_source_only_fails_after_all_processes_are_inactive() {
         let processes = vec![process(10), process(20)];
+        let mut checked = Vec::new();
 
-        assert_eq!(select_process(&processes, "20").map(|p| p.pid), Some(20));
-        assert!(select_process(&processes, "30").is_none());
+        let error = select_process(&processes, "auto", |pid| {
+            checked.push(pid);
+            Ok(false)
+        })
+        .unwrap_err();
+
+        assert_eq!(checked, [10, 20]);
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("audio session")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
-    fn unknown_source_falls_back_to_automatic_selection() {
+    fn auto_source_skips_session_check_errors_until_a_process_is_active() {
+        let processes = vec![process(10), process(20), process(30)];
+
+        let selected = select_process(&processes, "auto", |pid| {
+            if pid == 10 {
+                Err(unavailable("session probe failed"))
+            } else {
+                Ok(pid == 30)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(selected.pid, 30);
+    }
+
+    #[test]
+    fn auto_source_surfaces_the_first_session_error_when_none_are_active() {
+        let processes = vec![process(10), process(20)];
+
+        let error = select_process(&processes, "auto", |_| {
+            Err(unavailable("session probe failed"))
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("probe failed")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn numeric_source_requires_the_exact_active_pid() {
+        let processes = vec![process(10), process(20)];
+        let mut checked = Vec::new();
+
+        let selected = select_process(&processes, "20", |pid| {
+            checked.push(pid);
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(selected.pid, 20);
+        assert_eq!(checked, [20]);
+        assert!(select_process(&processes, "30", |_| Ok(true)).is_err());
+        assert!(
+            select_process(&processes, "10", |_| Ok(false)).is_err(),
+            "an exact pid still needs an active session"
+        );
+    }
+
+    #[test]
+    fn empty_and_case_insensitive_auto_selectors_are_normalized() {
+        assert_eq!(normalize_source("  AUTO  "), "AUTO");
+        assert!(is_auto(""));
+        assert!(is_auto("  aUtO  "));
+        assert!(!is_auto("VRChat.exe"));
+    }
+
+    #[test]
+    fn non_numeric_non_auto_selector_is_rejected() {
         let processes = vec![process(10)];
 
-        assert_eq!(
-            select_process(&processes, "VRChat.exe").map(|p| p.pid),
-            Some(10)
+        assert!(requested_pid("VRChat.exe").is_err());
+        let error = select_process(&processes, "VRChat.exe", |_| Ok(true)).unwrap_err();
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("VRChat.exe")),
+            "unexpected error: {error:?}"
         );
-        assert_eq!(requested_pid("VRChat.exe"), None);
     }
 
     #[test]
@@ -575,6 +764,33 @@ mod tests {
         let value = el.property_value("loopback-mode");
         let (_, mode) = gst::glib::EnumValue::from_value(&value).expect("loopback-mode is an enum");
         assert_eq!(mode.nick(), "include-process-tree");
+    }
+
+    #[test]
+    fn zero_process_id_is_rejected_without_touching_gstreamer() {
+        let error = build_wasapi2_process_source(0).unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("nonzero")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn process_loopback_validation_rejects_a_plain_element() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("fakesink").is_none() {
+            eprintln!("skipping: fakesink is not installed");
+            return;
+        }
+
+        let element = gst::ElementFactory::make("fakesink").build().unwrap();
+        let error = validate_process_loopback_properties(&element).unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("loopback")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -609,6 +825,20 @@ mod tests {
         let el = build_mic_source(r"\device\...").unwrap();
 
         assert_eq!(el.property::<String>("device"), r"\device\...");
+    }
+
+    #[test]
+    fn mic_selectors_are_trimmed_and_auto_is_case_insensitive() {
+        if !wasapi2_available() {
+            eprintln!("skipping: wasapi2src is not installed");
+            return;
+        }
+
+        let auto = build_mic_source("  aUtO  ").unwrap();
+        assert_eq!(auto.property::<Option<String>>("device"), None);
+
+        let named = build_mic_source("  \\device\\trimmed  ").unwrap();
+        assert_eq!(named.property::<String>("device"), r"\device\trimmed");
     }
 
     #[test]
@@ -694,22 +924,61 @@ mod tests {
     }
 
     #[test]
-    fn device_id_prefers_node_name_then_wasapi_id_then_display_name() {
+    fn audio_device_requires_the_wasapi2_provider_and_device_id() {
         gst::init().unwrap();
 
-        let with_node_name = gst::Structure::builder("wasapi2-proplist")
-            .field("node.name", "node-1")
-            .field("device.id", "device-1")
+        let wasapi = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("device.id", r"\\?\device\endpoint")
+            .field("device.default", true)
             .build();
-        assert_eq!(device_id(&with_node_name, "Display"), "node-1");
+        let device = audio_device_from_properties(&wasapi, "Mic").unwrap();
+        assert_eq!(device.id, r"\\?\device\endpoint");
+        assert_eq!(device.name, "Mic");
+        assert!(device.is_default);
 
-        let with_wasapi_id = gst::Structure::builder("wasapi2-proplist")
-            .field("device.id", "device-1")
+        let directsound = gst::Structure::builder("directsound-proplist")
+            .field("device.api", "directsound")
+            .field("device.id", "directsound-id")
             .build();
-        assert_eq!(device_id(&with_wasapi_id, "Display"), "device-1");
+        assert!(audio_device_from_properties(&directsound, "Mic").is_none());
 
-        let empty = gst::Structure::new_empty("wasapi2-proplist");
-        assert_eq!(device_id(&empty, "Display"), "Display");
+        let missing_id = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .build();
+        assert!(audio_device_from_properties(&missing_id, "Mic").is_none());
+
+        let empty_id = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("device.id", "")
+            .build();
+        assert!(audio_device_from_properties(&empty_id, "Mic").is_none());
+    }
+
+    #[test]
+    fn audio_device_prefers_the_wasapi_endpoint_id_over_node_name() {
+        gst::init().unwrap();
+
+        let properties = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("device.id", "endpoint-id")
+            .field("node.name", "node-name")
+            .build();
+        let device = audio_device_from_properties(&properties, "Display").unwrap();
+
+        assert_eq!(device.id, "endpoint-id");
+    }
+
+    #[test]
+    fn audio_device_without_device_id_does_not_fall_back_to_display_name() {
+        gst::init().unwrap();
+
+        let node_name_only = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("node.name", "node-name")
+            .build();
+
+        assert!(audio_device_from_properties(&node_name_only, "Display").is_none());
     }
 
     #[test]
@@ -731,18 +1000,24 @@ mod tests {
     }
 
     #[test]
-    fn loopback_endpoints_are_excluded() {
+    fn loopback_render_endpoints_are_excluded_from_microphones() {
         gst::init().unwrap();
 
         let speaker = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("device.id", "speaker-endpoint")
             .field("wasapi2.device.loopback", true)
             .build();
         assert!(is_loopback_device(&speaker));
+        assert!(audio_device_from_properties(&speaker, "Speakers").is_none());
 
         let microphone = gst::Structure::builder("wasapi2-proplist")
+            .field("device.api", "wasapi2")
+            .field("device.id", "mic-endpoint")
             .field("wasapi2.device.loopback", false)
             .build();
         assert!(!is_loopback_device(&microphone));
+        assert!(audio_device_from_properties(&microphone, "Mic").is_some());
 
         let unknown = gst::Structure::new_empty("wasapi2-proplist");
         assert!(!is_loopback_device(&unknown));

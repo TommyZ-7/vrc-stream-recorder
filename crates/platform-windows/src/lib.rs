@@ -12,8 +12,9 @@ pub mod audio;
 pub mod spout;
 
 pub use audio::{
-    VrchatProcess, WindowsVrchatAudio, build_wasapi2_process_source, find_vrchat_processes,
-    has_active_render_stream,
+    AudioDevice, VrchatProcess, WindowsMicInput, WindowsVrchatAudio, build_mic_source,
+    build_wasapi2_process_source, find_vrchat_processes, has_active_render_stream,
+    list_input_devices,
 };
 pub use spout::{
     SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender, validate_sender,
