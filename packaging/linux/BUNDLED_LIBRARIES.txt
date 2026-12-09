@@ -43,6 +43,8 @@ libopus.so.0                          opus                         opus         
 liborc-0.4.so.0                       orc                          orc                      BSD-3-Clause                       https://gstreamer.freedesktop.org/modules/orc.html
 libpcre2-8.so.0                       pcre2                        pcre2                    BSD-2/3-Clause                     https://github.com/PCRE2Project/pcre2
 libpipewire-0.3.so.0                  libpipewire                  pipewire                 MIT                                https://pipewire.org
+libgstpipewire.so (plugin)            gst-plugin-pipewire          pipewire                 MIT                                https://pipewire.org
+spa-0.2/**/*.so (SPA modules)         libpipewire/pipewire         pipewire                 MIT                                https://pipewire.org
 libpulse.so.0, libpulsecommon        libpulse                     pulseaudio               LGPL-2.1-or-later                  https://www.freedesktop.org/wiki/Software/PulseAudio/
 libsbc.so.1                           sbc                          sbc                      GPL-2.0-or-later OR LGPL-2.1       https://git.kernel.org/pub/scm/bluetooth/sbc.git
 libserd-0.so.0                        serd                         serd                     ISC/BSD/0BSD                       https://drobilla.net/software/serd.html
@@ -58,7 +60,7 @@ libusb-1.0.so.0                       libusb                       libusb-1.0   
 libva.so.2, libva-drm.so.2            libva                        libva                    MIT                                https://intel.github.io/libva/
 libvorbis.so.0, libvorbisenc.so.2     libvorbis                    libvorbis                BSD-3-Clause                       https://www.xiph.org/vorbis/
 libwebrtc-audio-processing-1.so.3     webrtc-audio-processing-1    webrtc-audio-processing  BSD-3-Clause                       https://freedesktop.org/software/pulseaudio/webrtc-audio-processing/
-libx264.so.165                        x264                         x264 (multiverse)        GPL-2.0-only                       https://www.videolan.org/developers/x264.html
+libx264.so.165                        x264                         x264 (multiverse)        GPL-2.0-or-later                   https://www.videolan.org/developers/x264.html
 libz.so.1                             zlib-ng-compat               zlib                     Zlib                               https://github.com/zlib-ng/zlib-ng
 libzix-0.so.0                         zix                          zix                      0BSD OR ISC                        https://gitlab.com/drobilla/zix
 libzstd.so.1                          zstd                         libzstd                  BSD-3-Clause/GPL-2.0               https://facebook.github.io/zstd/

@@ -277,8 +277,8 @@ cat > "$output/SOURCE-OFFER.txt" <<EOF
 VRC Stream Recorder ${app_version} - source code offer
 =====================================================
 
-This release includes the complete corresponding source for the GPL/LGPL
-components distributed in its packages:
+This release provides the source offer for the GPL/LGPL components distributed
+in its packages. The following source is included:
 
   VRCStreamRecorder-${app_version}-source.tar.gz
       The application source at the release tag.
@@ -287,6 +287,7 @@ components distributed in its packages:
       GStreamer ${gstreamer_version} source (Windows and all Linux packages)
       x264 source
       License texts
+      BUNDLED_LIBRARIES-linux.txt (distro library inventory)
       DISTRO-SOURCE-PROVENANCE.txt (distro-provided bundled libraries)
 
 The application is GPL-3.0-or-later. GStreamer is LGPL-2.1-or-later unless a
@@ -294,16 +295,17 @@ module states otherwise. x264 is GPL-2.0-or-later. The Linux packages bundle
 GStreamer and do not use a distribution GStreamer runtime.
 
 The archive includes the GStreamer and x264 corresponding source. Other
-bundled ELF libraries (glib, libpulse, libpipewire/libspa, libfdk-aac,
-libx264, systemd/libudev, libdrm, libsndfile, lame, mpg123, opus, vorbis, FLAC,
+bundled LGPL libraries (glib, libpulse, libpipewire/libspa, libfdk-aac,
+systemd/libudev, libdrm, libsndfile, lame, mpg123, opus, vorbis, FLAC,
 libasyncns, and the rest of the linked distro libraries) are unmodified
 binaries from the matching Ubuntu 24.04 archive (portable prefix) or Arch
-Linux package repository (Arch package). Their complete package/source
-inventory is in licenses/BUNDLED_LIBRARIES-linux.txt, with package names,
-licenses, and upstream URLs. Their exact distro source packages are available
-from Ubuntu/Arch under the listed package names and are not duplicated here.
-This is a concrete distro-source provenance offer, not a claim that those
-source tarballs are inside this archive.
+Linux package repository (Arch package). Their exact package/source
+inventory is in licenses/BUNDLED_LIBRARIES-linux.txt and
+DISTRO-SOURCE-PROVENANCE.txt, with package names, licenses, and upstream URLs.
+Their source is covered by the distro source locations for those package
+versions; it is not duplicated in this archive. GStreamer 1.28.8 and x264
+source are included here. This is an explicit distro-source provenance offer,
+not a claim that every distro source tarball is present in this archive.
 
 The archives are also available from this GitHub release. If you received a
 binary without the source archive, open an issue at

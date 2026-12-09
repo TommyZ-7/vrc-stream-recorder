@@ -238,7 +238,9 @@ check_private_ldd() {
     local binary=$2
     local libdir=$3
     local output
-    output="$(LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$binary" 2>&1)"
+    output="$(env -u LD_PRELOAD -u LD_AUDIT \
+        LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        ldd "$binary" 2>&1)"
     if printf '%s\n' "$output" | grep -q 'not found'; then
         fail "$label: unresolved ELF dependencies"
         printf '%s\n' "$output" >&2
@@ -392,6 +394,7 @@ verify_appimage() {
     check_private_elf_closure "$name" "$appdir/usr/lib/x86_64-linux-gnu" \
         "$appdir/usr/bin/vrc-stream-recorder" \
         "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner" \
         "$appdir/usr/lib/spa-0.2"
     run_private_check "$name" "$appdir/AppRun" "$appdir" 1
 }
@@ -422,6 +425,7 @@ verify_tar() {
     check_private_elf_closure "$name" "$appdir/usr/lib/x86_64-linux-gnu" \
         "$appdir/usr/bin/vrc-stream-recorder" \
         "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0/gst-plugin-scanner" \
         "$appdir/usr/lib/spa-0.2"
     run_private_check "$name" "$appdir/vrc-stream-recorder" "$appdir" 1
 }
