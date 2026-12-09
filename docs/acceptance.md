@@ -1,9 +1,11 @@
 # 受け入れ基準と検証状況
 
-要件書 §15 の受け入れ基準に対する、Plan 1（Linux）時点の検証状況です。
-Windows の実装・実機受け入れは Plan 2、配布パッケージと自動更新は Plan 3 の
-対象です。この文書は、実装済みであることと実機で確認済みであることを区別して
-記録します。
+要件書 §15 の受け入れ基準に対する、Plan 1（Linux）と Plan 2（Windows）の
+検証状況です。配布パッケージと自動更新は Plan 3 の対象です。この文書は、
+実装済みであることと実機で確認済みであることを区別して記録します。
+
+- Plan 1（Linux）の受け入れ状況: [3. 要件 §15 対応表](#plan1-acceptance)
+- Windows の CI / 実機の区別と実機受け入れ: [7. Windows 11 / AMD 実機](#windows-acceptance)
 
 ## 1. 状態の見方
 
@@ -24,6 +26,7 @@ Windows の実装・実機受け入れは Plan 2、配布パッケージと自�
 - 実 VRChat の OSC 送受信は未確認。OSC はローカル UDP とコントローラの
   自動テストで確認
 
+<a id="plan1-acceptance"></a>
 ## 3. 要件 §15 対応表
 
 | # | 要件 | Linux 状態 | Linux の検証方法・根拠 | Windows |
@@ -107,7 +110,77 @@ fMP4、開始・停止・確定、解像度分割、OSC のアプリ内動作）
 - auto 選択から `x264enc` 録画へのフォールバック実経路
 - コントローラ開始経路での手動 encoder 不在
 - 実 VRChat / Spout2PW / 実デスクトップでの確認
-- Windows 実装・実機受け入れ
+- Windows 実機の受け入れ（Windows 実装は Plan 2、実機確認は未実施）
 - 配布パッケージと自動更新
 
 これらは Plan 2 / Plan 3 または利用者環境での最終受け入れで確認します。
+
+<a id="windows-acceptance"></a>
+## 7. Windows 11 / AMD 実機の受け入れ（Plan 2）
+
+Windows 版はソース実装が完了した段階です。次の 3 種類を混同しないように
+記録します。
+
+| 区分 | 意味 |
+|---|---|
+| CI コンパイル | GitHub Actions の `windows-latest` で Rust のビルドとテストのコンパイルを確認する。実 GPU、Spout2 の共有テクスチャ、WASAPI の実音声は不要 |
+| CI ランタイム | CI 上で GStreamer の要素登録や `gst-inspect-1.0 spout2src` を確認する。WARP では Spout2 の共有テクスチャが動かない場合がある |
+| AMD 実機 | 利用者の AMD GPU / Windows 11 で、VRChat、Spout2、AMF、WASAPI、トレイ、OSC、自動起動、配置を手動確認する |
+
+CI の `continue-on-error` は、WARP で共有テクスチャを保証できない手順にだけ
+付けています。ハードウェア受け入れの成功としては扱いません。
+
+### 7.1 検証状況
+
+| 項目 | CI / 自動 | ローカル確認 | AMD 実機 | 根拠・手順 |
+|---|---|---|---|---|
+| Windows ワークスペースのコンパイル | ○ ワークフロー定義済み・未実行 | ◐ `x86_64-pc-windows-gnu` で check（GStreamer はホスト pkg-config の代替） | — | `.github/workflows/windows.yml` |
+| Windows アプリ / 統合テストのコンパイル | ○ 定義済み・未実行 | ◐ 同上（`--all-targets`） | — | `cargo test -p vrc-app --no-run` |
+| `--check` の必須要素 (`spout2src`, `wasapi2src`, `d3d11convert`, `mfh264enc`, `x264enc`) | ○ テスト定義済み | — 実行不可 | — 未検証 | `crates/app/tests/windows_platform.rs` |
+| 同梱 `gstspout2.dll` の登録と D3D11 caps | ○ CI 手順あり | — 実行不可 | — 未検証 | `gst-inspect-1.0 spout2src` |
+| Spout2 `VRCSender1` の受信（テスト送信ツール） | — 実 GPU 待ち | — | — 未検証 | `scripts/acceptance-windows.ps1` |
+| Spout2 実 VRChat カメラの受信 | — | — | — 未検証 | 手動 |
+| adapter LUID の一致（VRChat と AMF） | — | — | — 未検証 | Windows グラフィックス設定、`--check` |
+| AMF (`amfh264enc`) で H.264 High 1920x1080 60 fps | — | — | — 未検証 | ffprobe、`--debug` の encoder ログ |
+| VRChat 音声の WASAPI プロセスループバック | — | — | — 未検証 | 実 VRChat で録画、ffprobe |
+| マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
+| AAC 48 kHz ステレオ / fMP4 確定 | — | — | — 未検証 | `scripts/acceptance-windows.ps1` |
+| トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |
+| OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1` |
+| 自動起動（`HKCU\...\Run`）とログイン時起動 | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/platform-windows/src/autostart.rs` |
+| 名前付きパイプの単一インスタンスと設定画面フォーカス | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/ipc/src/windows.rs` |
+| 配置（`gst\plugins` 同梱）と起動 | — | — | — 未検証 | `docs/setup/windows.md` |
+| コード署名なし / SmartScreen | — 対象外（逸脱） | — | — 未検証 | 手動 |
+| インストーラー / 自動更新 | — Plan 3 | — | — 対象外 | Plan 3 |
+
+凡例: ✅ 検証済み、◐ 一部検証、○ 実装済み・CI 定義済みだが未実行、
+— 未実施 / 対象外。
+
+### 7.2 AMD 実機の受け入れ手順
+
+1. [Windows セットアップ](../setup/windows.md) に従って GStreamer 1.28、
+   `gstspout2.dll`、実行ファイルを配置します。
+2. 次を実行します。
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\check-windows.ps1
+   powershell -ExecutionPolicy Bypass -File scripts\acceptance-windows.ps1
+   ```
+
+3. `acceptance-windows.ps1` は `--check`、テスト送信ツール（または実 VRChat
+   カメラ）、OSC による開始 / 30 秒録画 / 停止、最新 `VRChat_*.mp4` の
+   ffprobe、AMF encoder ログを確認します。VRChat 音声を録る場合は VRChat を
+   起動し、音声セッションを有効にしておきます。
+4. 次の手動項目を確認します。スクリプトはトレイ操作を自動化しません。
+   - トレイの左クリックで設定画面が開く
+   - 右クリックメニューの開始 / 停止 / フォルダー / 終了
+   - 録画開始・停止・失敗のバルーン通知
+   - 2 つ目の起動で既存インスタンスの設定画面が前面に出る
+   - 設定画面で自動起動をオンにし、ログイン後にトレイ常駐する
+   - 配置フォルダから起動し、SmartScreen の警告を「詳細情報」→「実行」で
+     通過できる
+5. 結果をこの表の「AMD 実機」列に反映します。実機で確認するまでは
+   「未検証」のままにします。
+
+ハードウェア依存のテストは `#[ignore]` で定義されています。CI では
+コンパイルのみを行い、実機の成功としては扱いません。

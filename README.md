@@ -4,8 +4,9 @@ VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 
 録画するタスクトレイ常駐アプリです。OBS + Spout2 プラグイン構成の置き換えを
 目的とし、配信・プレビュー表示は行いません。
 
-- 対応: Linux x86_64（Plan 1）
-- 予定: Windows 11 x86_64（Plan 2）、配布パッケージと自動更新（Plan 3）
+- 対応: Linux x86_64（Plan 1）、Windows 11 x86_64（Plan 2、ソース実装済み・
+  実機受け入れ待ち）
+- 予定: 配布パッケージと自動更新（Plan 3）
 - ライセンス: GPL-3.0-or-later
 
 ## 主な機能
@@ -107,6 +108,52 @@ VRChat、Spout2PW、PipeWire のアプリノードは不要です。トレイま
 実際の VRChat 録画には、GE-Proton 11 + Spout2PW + PipeWire のセットアップが
 必要です。[Linux セットアップ](docs/setup/linux.md) の手順に従ってください。
 
+## クイックスタート（Windows 11）
+
+Windows 11 x86_64（build 22000 以降）と AMD GPU を対象に、Spout2 の
+`VRCSender1` 映像、WASAPI プロセスループバック音声、AMF / Media Foundation /
+x264 の H.264、AAC、Win32 トレイで録画します。Windows 10 と ARM64 は非対応
+です。
+
+必要なもの:
+
+- Windows 11 x86_64、最新の AMD Adrenalin ドライバー
+- Steam 版 VRChat と Stream Camera / Spout2 の有効化
+- GStreamer 1.28 MSVC x86_64（配布フォルダに同梱。利用者の別途導入は不要）
+
+ビルドと配置の例:
+
+```powershell
+$env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = "C:\gstreamer\1.0\msvc_x86_64"
+$env:PKG_CONFIG_PATH = "C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig"
+
+cargo build --release -p vrc-app -p vrc-spout2src
+# vrc-stream-recorder.exe の隣に gst\plugins\gstspout2.dll と
+# GStreamer のプラグイン / コア DLL を配置する
+```
+
+配置の詳細、AMD ドライバー、VRChat カメラ、OSC、GPU の割り当て、自動起動、
+トラブルシューティングは [Windows セットアップ](docs/setup/windows.md) を
+参照してください。
+
+環境チェックと合成ソースでの確認:
+
+```powershell
+.\vrc-stream-recorder.exe --check
+cargo run -p vrc-app --features test-source -- --test-source
+```
+
+`--check` は `spout2src`、`wasapi2src`、`d3d11convert`、`mfh264enc`、
+`x264enc`、同梱プラグイン、Spout 送信元の LUID、VRChat の音声セッションを
+表示します。`--test-source` は VRChat / Spout2 / WASAPI なしで 1920x1080 /
+60 fps の合成映像・音声を録画します。
+
+> **実機受け入れは未実施です。** ソースは Plan 2 で実装済みですが、AMD GPU の
+> Windows 11 実機での Spout2 / AMF / WASAPI / トレイ / OSC / 自動起動 /
+> 配置の確認はこれからです。CI はコンパイルと要素登録の証拠であり、実機の
+> 成功を意味しません。詳細は [受け入れ基準](docs/acceptance.md) を参照して
+> ください。
+
 ## 制限事項
 
 - **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
@@ -119,13 +166,17 @@ VRChat、Spout2PW、PipeWire のアプリノードは不要です。トレイま
 - ログファイルは作成しません。診断情報はメモリ上に保持し、設定画面から
   確認・コピーできます。`--debug` で stderr にも出力できます。
 - Proton-RTSP は非対応です。Spout2PW + PipeWire の構成を使ってください。
-- Windows 11 対応と実機受け入れは Plan 2、配布パッケージと自動更新は Plan 3
-  です。Windows のコード署名は実施しません。
+- **Windows 11 x86_64 のみ**対応です。Windows 10 と ARM64 は非対応です。
+  Windows のソースは Plan 2 で実装済みですが、AMD GPU 実機での受け入れは
+  未実施です。コード署名も行わないため SmartScreen の警告が出る可能性が
+  あります。
+- Windows のインストーラー、配布パッケージ、自動更新は Plan 3 です。
 - 配信、プレビュー、macOS / ARM は対象外です。
 
 ## ドキュメント
 
 - [Linux セットアップ](docs/setup/linux.md)
+- [Windows セットアップ](docs/setup/windows.md)
 - [OSC 制御](docs/osc.md)
 - [受け入れ基準と検証状況](docs/acceptance.md)
 - [要件書](docs/vrc-stream-recorder-requirements.md)

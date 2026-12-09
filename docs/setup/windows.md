@@ -1,0 +1,302 @@
+# Windows セットアップ
+
+VRC Stream Recorder を Windows 11 で使うためのセットアップ手順です。対象は
+**Windows 11 x86_64 (build 22000 以降)** と AMD GPU です。Windows 10 と
+ARM64 は起動時またはビルド時に対象外となります。
+
+> **現在の状態:** Plan 2 の Windows 実装（Spout2 受信、D3D11 / AMF、WASAPI、
+> Win32 トレイ、Windows 11 チェック、自動起動、名前付きパイプ）はソースとして
+> 実装済みです。AMD GPU の Windows 11 実機での受け入れはまだ実施しておらず、
+> 配布用インストーラー、コード署名、自動更新は Plan 3 の対象です。実機の
+> 検証状況は [受け入れ基準](../acceptance.md) を参照してください。
+
+## 1. 必要なもの
+
+| 項目 | 内容 |
+|---|---|
+| OS | Windows 11 x86_64、build 22000 (21H2) 以降。Windows 10 は非対応 |
+| GPU | AMD Radeon（AMF を利用）。実機受け入れは AMD GPU を対象とする |
+| GPU ドライバー | AMD Software: Adrenalin Edition の最新版 |
+| VRChat | Steam 版 VRChat（Windows ネイティブ） |
+| 映像 | VRChat の Stream Camera を Spout2 で出力（送信名 `VRCSender1`） |
+| GStreamer | 1.28 系 MSVC x86_64 をアプリに同梱（利用者の別途導入は不要） |
+| 確認用 (任意) | `gst-inspect-1.0.exe`、`ffprobe.exe`（FFmpeg） |
+
+このアプリは Windows 11 の API（WASAPI プロセスループバック、D3D11、Win32
+トレイ、名前付きパイプ）を使います。Windows 10 では起動時にメッセージボックス
+を表示し、終了コード 3 で終了します。
+
+## 2. 配布フォルダと GStreamer の同梱
+
+利用者向けのフォルダは、実行ファイルの隣に `gst\plugins` を置く構成です。
+
+```text
+VRCStreamRecorder\
+  vrc-stream-recorder.exe
+  gst\
+    plugins\
+      gstspout2.dll          # このアプリの Spout2 入力プラグイン
+      gstwasapi2.dll         # 例: GStreamer 同梱プラグイン
+      gstd3d11.dll
+      ...
+  gstreamer-1.0-0.dll        # GStreamer 本体と依存 DLL
+  gstbase-1.0-0.dll
+  ...
+```
+
+アプリは起動時に、実行ファイルと同じ場所の `gst\plugins` を検出すると、
+`gst::init` より前に `GST_PLUGIN_PATH` と `GST_PLUGIN_SYSTEM_PATH` をその
+フォルダへ設定します。これにより、システムに別の GStreamer が入っていても
+同梱版のプラグインだけを使います。`gst\plugins` が見つからない開発実行では
+環境変数を変更せず、インストール済みの GStreamer を使います。
+
+### ソースからビルドして配置する場合
+
+GStreamer 1.28 の MSVC x86_64 版（devel）を
+`C:\gstreamer\1.0\msvc_x86_64` に導入し、PowerShell で次を実行します。
+
+```powershell
+$env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = "C:\gstreamer\1.0\msvc_x86_64"
+$env:PKG_CONFIG_PATH = "C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig"
+
+cargo build --release -p vrc-app -p vrc-spout2src
+```
+
+`vrc-spout2src` は MSVC 専用です。GNU ツールチェーンではビルドできません。
+続いて配置用フォルダを作ります（例: `dist`）。
+
+```powershell
+$dist = "dist"
+$gst = "C:\gstreamer\1.0\msvc_x86_64"
+New-Item -ItemType Directory -Force "$dist\gst\plugins" | Out-Null
+Copy-Item target\release\vrc-stream-recorder.exe $dist\
+Copy-Item target\release\gstspout2.dll "$dist\gst\plugins\"
+Copy-Item "$gst\lib\gstreamer-1.0\*.dll" "$dist\gst\plugins\"
+Copy-Item "$gst\bin\*.dll" $dist\
+```
+
+`gstspout2.dll` は `cargo build` の出力先（`target\release`）にできます。
+`gst\plugins` には GStreamer のプラグイン DLL をすべてコピーし、コア DLL は
+実行ファイルと同じ階層に置きます。プラグインの依存 DLL が不足する場合は
+`gst-inspect-1.0.exe` で確認してください。
+
+> Plan 2 では配布用のステージングスクリプトをまだ提供していません。上記は
+> 手動配置の例です。インストーラーと配布物の作成は Plan 3 の対象です。
+
+## 3. AMD ドライバーと AMF
+
+1. AMD Software: Adrenalin Edition を最新版に更新します。
+2. `gst-inspect-1.0.exe amfh264enc` が成功することを確認します。
+3. アプリは自動選択で `amfh264enc` を優先します。AMF が利用できない場合は
+   `mfh264enc`、`x264enc` の順にフォールバックします。
+4. AMD GPU で録画するには、VRChat とこのアプリの両方を同じ AMD GPU で
+   実行してください。
+
+### GPU の割り当て（アダプターの一致）
+
+ノート PC の内蔵 GPU と dGPU、デスクトップの複数 GPU 環境では、Spout2 の
+送信元と録画側の D3D11 デバイスが別アダプターになると共有テクスチャを
+受け取れません。
+
+- Windows の **設定 → システム → ディスプレイ → グラフィックス** で
+  `VRChat.exe` と `vrc-stream-recorder.exe` の両方を「高パフォーマンス」の
+  AMD GPU に設定します。
+- VRChat のカメラとアプリの両方を再起動します。
+- `vrc-stream-recorder.exe --check` の `Spout sender` に表示される
+  `adapter LUID` が 0 以外であることを確認します。LUID が 0 の場合は
+  録画開始に失敗します。
+
+`--check` の LUID は送信元とエンコーダーが同じアダプターであることまでは
+証明しません。実機では AMF 録画の成功と ffprobe の結果を確認してください。
+
+NVIDIA / Intel GPU の経路は実装されていますが、Plan 2 の実機受け入れ対象は
+AMD GPU のみです。
+
+## 4. VRChat の Stream Camera / Spout2
+
+1. VRChat を起動し、カメラを開きます。
+2. **Stream Camera** を有効にし、出力先を **Spout2** にします。
+3. 送信名が `VRCSender1` であることを確認します。VRChat の既定の送信名です。
+4. 解像度と fps を VRChat 側で設定します。受け入れは 1920x1080 / 60 fps を
+   前提とします。
+5. カメラを閉じると Spout2 送信が止まり、録画中の場合は入力消失として
+   5 秒後に自動停止します。
+
+アプリは Spout2 の送信名 `VRCSender1` を固定で探します。OBS の Spout2
+プラグインは不要です。
+
+### Spout2 テスト送信ツール
+
+実機受け入れでは、VRChat のカメラの代わりにリポジトリ同梱の
+`spout2-test-sender.exe` を使えます。
+
+```powershell
+.\spout2-test-sender.exe --sender VRCSender1 --width 1920 --height 1080 --fps 60 --seconds 35
+```
+
+テスト送信ツールは映像だけを送ります。VRChat の音声を録音する受け入れでは、
+VRChat を起動して音声セッションを有効にしておく必要があります。
+
+## 5. VRChat の OSC を有効にする
+
+VRChat の Action Menu → Options → **OSC → Enabled** を有効にします。起動
+オプションで指定する場合は、VRChat の受信 9000 / 送信 9001 に合わせます。
+
+```text
+--osc=9000:127.0.0.1:9001
+```
+
+アプリは既定で **9001 で受信し、9000 へ送信**します。VRChat の既定が
+9000 受信 / 9001 送信のため、アプリ側と向きが逆に見えます。録画開始 /
+停止のアドレスは `/avatar/parameters/VRCStreamCam_Record` です。
+
+```powershell
+# PowerShell から UDP で OSC Bool を送る例は scripts\acceptance-windows.ps1 を参照
+```
+
+詳細と `oscsend` の例は [OSC 制御](../osc.md) を参照してください。
+
+## 6. 保存先と設定ファイル
+
+| 種類 | 既定の場所 |
+|---|---|
+| 録画 | `%USERPROFILE%\Videos\VRChat` |
+| 設定 | `%APPDATA%\VRCStreamRecorder\config.toml` |
+| キャッシュ | `%LOCALAPPDATA%\VRCStreamRecorder\cache` |
+| 実行時データ | `%LOCALAPPDATA%\VRCStreamRecorder\runtime` |
+| 単一インスタンス | `\\.\pipe\vrc-stream-recorder` |
+
+保存先は設定画面で変更できます。録画開始時には「空き容量の停止閾値 + 1 GB」
+以上の空きが必要です。録画中も定期的に空き容量を確認し、閾値を下回ると
+自動停止します。
+
+## 7. トレイと通知
+
+起動すると通知領域（タスクトレイ）にアイコンが常駐します。左クリックで設定
+画面、右クリックでメニューを開きます。メニューは Linux 版と同じ
+「録画開始 / 録画停止 / 設定 / 録画フォルダーを開く / アップデートを確認 /
+終了」です。
+
+録画の開始・停止・失敗・入力消失・空き容量不足は、トレイのバルーン通知で
+表示します。Windows の通知設定でバルーンが無効になっている場合は表示され
+ません。トレイの作成に失敗しても録画自体は継続でき、OSC または設定画面から
+操作できます。
+
+## 8. 自動起動
+
+設定画面の「自動起動」を有効にすると、ユーザー単位の
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に値
+`VRCStreamRecorder` を書き込みます。管理者権限は不要です。既定はオフです。
+
+自動起動で起動した場合は `--autostart` が付き、初回でも設定画面を開かず
+トレイに常駐します。無効にするとレジストリ値は削除されます。
+
+## 9. 単一インスタンス（名前付きパイプ）
+
+2 つ目の `vrc-stream-recorder.exe` を起動すると、名前付きパイプ
+`\\.\pipe\vrc-stream-recorder` で既存インスタンスに `ShowSettings` を送り、
+設定画面を前面に出して終了します。パイプは現在のユーザーだけが接続できる
+設定です。
+
+## 10. `--check` で環境を確認する
+
+```powershell
+.\vrc-stream-recorder.exe --check
+```
+
+出力例（値は環境により異なります）:
+
+```text
+Platform: Windows
+GStreamer: 1.28.8
+Missing: []
+Optional: ["qsvh264enc"]
+Encoders: ["amfh264enc", "mfh264enc", "x264enc"]
+AAC: aacenc
+Bundled plugins: C:\VRCStreamRecorder\gst\plugins (gstspout2.dll: yes)
+Plugin search paths:
+  C:\VRCStreamRecorder\gst\plugins (exists: True, gstspout2.dll: yes)
+Spout sender: VRCSender1 1920x1080 Bgra adapter LUID 0x1a2b3c
+Spout sender validation: ok
+VRChat: VRChat.exe (PID 1234) audio session active
+```
+
+- `Missing` が空なら必須要素（`spout2src`, `wasapi2src`, `d3d11convert`,
+  `mfh264enc`, `x264enc`, 音声・mux 系）が揃っています。空でない場合は
+  同梱プラグインまたは GStreamer の配置を確認してください。
+- `Optional` は任意のハードウェア要素です。`amfh264enc` が `Encoders` に
+  出ていれば AMF を利用できます。
+- `Bundled plugins` は実行ファイル隣の `gst\plugins` の検出結果です。
+- `Spout sender: unavailable` は VRChat のカメラが起動していない場合にも
+  表示されます。この状態でも `--check` は成功しますが、録画開始には送信元が
+  必要です。送信元が存在するのに検証に失敗した場合は終了コード 1 です。
+- `VRChat: not running` はプロセスが見つからない状態です。VRChat 音声を
+  使う録画では起動と音声セッションが必要です。
+
+必須要素が欠けている、または既存の送信元が HDR / 非対応形式の場合は終了
+コード 1、それ以外は 0 です。`--check` はトレイ、設定画面、単一インスタンス
+のパイプを使いません。
+
+## 11. `--test-source` で録画を確認する
+
+VRChat、Spout2、WASAPI なしで、合成映像・合成音声による録画を確認できます。
+`test-source` Cargo feature を有効にしたビルドでのみ使えます。
+
+```powershell
+cargo build -p vrc-app --features test-source --release
+.\target\release\vrc-stream-recorder.exe --test-source
+```
+
+`--test-source` は 1920x1080 / 60 fps の `videotestsrc` と `audiotestsrc` を
+使い、通常の設定・保存先・トレイ・OSC で録画します。VRChat、Spout2、
+WASAPI の入力は不要です。トレイまたは OSC から開始・停止し、MP4 が確定する
+ことを確認してください。`test-source` なしのバイナリで実行すると、エラーを
+表示して終了コード 2 で終了します。
+
+`--test-source` は Spout2 の受信、AMF、WASAPI の実機経路を検証しません。
+それらは実機受け入れで確認します。
+
+## 12. 初回起動と SmartScreen
+
+配布物にコード署名は行いません。初回起動時に Windows SmartScreen の
+「Windows によって PC が保護されました」が表示される場合があります。
+
+1. 「詳細情報」をクリックします。
+2. 表示されたアプリ名と発行元を確認します。
+3. 「実行」をクリックします。
+
+SmartScreen をシステム全体で無効化しないでください。配布物のハッシュや
+入手元を確認できない場合は実行しないでください。
+
+インストーラーはまだ提供していません。フォルダを任意の場所に展開して
+`vrc-stream-recorder.exe` を実行してください。
+
+## 13. トラブルシューティング
+
+| 症状 | 確認する内容 |
+|---|---|
+| SmartScreen が表示される | 署名なしのため想定どおり。「詳細情報」→「実行」。無効化はしない |
+| `Spout sender: unavailable` | VRChat のカメラと Stream Camera / Spout2 が有効か、送信名が `VRCSender1` か確認 |
+| 録画開始時に adapter エラー | VRChat とアプリを同じ AMD GPU に割り当てる。`--check` の LUID を確認 |
+| `VRChat audio session inactive` / 音声が無い | VRChat を起動し、実際に音声を再生しているか確認。既定の出力デバイスと音声セッションを見直す |
+| マイクが見つからない | Windows の入力デバイスとプライバシー設定を確認。設定画面で既定以外のデバイスを選ぶ |
+| HDR / 10-bit で開始失敗 | SDR のみ対応。VRChat のカメラ出力を SDR にする |
+| `Missing` に要素がある | `gst\plugins` とコア DLL の配置、GStreamer 1.28 の同梱を確認 |
+| `amfh264enc` が無い | AMD ドライバーと GStreamer の AMF プラグインを確認。`gst-inspect-1.0 amfh264enc` |
+| トレイが出ない | Explorer の通知領域設定を確認。録画は OSC / 設定画面から操作できる |
+| OSC が届かない | VRChat の OSC 有効化、受信 9001、送信 9000、ファイアウォールを確認 |
+| 2 つ目が起動しない | 単一インスタンスの仕様。既存インスタンスの設定画面が前面に出る |
+| 自動起動しない | 設定画面の自動起動、`HKCU\...\Run` の `VRCStreamRecorder` を確認 |
+
+## 14. 制限事項
+
+- **SDR のみ**です。HDR / 10-bit 入力は録画開始に失敗し、トーンマッピングは
+  行いません。
+- **Windows 11 x86_64 のみ**です。Windows 10 と ARM64 は非対応です。
+- コード署名は行いません。SmartScreen の警告が出る可能性があります。
+- ログファイルは作成しません。診断情報はメモリ上のリングバッファに保持され、
+  設定画面から確認・コピーできます。`--debug` を付けると stderr にも出力します。
+- AMD GPU の Windows 11 実機受け入れは未実施です。NVIDIA / Intel の実機
+  経路も未検証です。
+- 2160p60 / H.264 level 5.2 の実機確認は未実施です。
+- インストーラー、配布パッケージ、自動更新、コード署名は Plan 3 の対象です。

@@ -26,16 +26,15 @@ jobs:
           echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" >> $env:GITHUB_ENV
           echo "PKG_CONFIG_PATH=C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
           echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
-      # Plan 1's app_shell test imports the Linux-only LinuxPaths. Windows
-      # tests arrive with task W11, so W1 compiles the workspace only.
-      - run: cargo check --workspace
+      # Compile every target so Windows-only test code cannot rot. Linux-only
+      # tests are cfg-gated and compile as empty crates on Windows.
+      - run: cargo check --workspace --all-targets
       - name: Compile Windows integration tests
         shell: pwsh
         run: |
-          # `cargo check` does not build integration-test targets. Compile the
+          # `cargo check` does not link integration-test binaries. Compile the
           # gstpipe Windows tests (including the ignored AMD acceptance tests)
-          # so Windows-only test code cannot rot. Runtime tests stay off until
-          # W11 provides the app-level Windows harness.
+          # so Windows-only test code cannot rot.
           cargo test -p vrc-gstpipe --no-run -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "gstpipe Windows integration tests did not compile: $LASTEXITCODE"
@@ -83,6 +82,40 @@ jobs:
           cargo test -p vrc-platform-windows --lib
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-platform-windows unit tests failed with exit code $LASTEXITCODE"
+          }
+      - name: Compile app Windows tests
+        shell: pwsh
+        run: |
+          # Compile every app integration test, including the Windows-only
+          # platform checks. Running them is a separate step below.
+          cargo test -p vrc-app --no-run
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-app Windows tests did not compile: $LASTEXITCODE"
+          }
+      - name: Run app Windows platform checks
+        shell: pwsh
+        run: |
+          # These checks only need the element factories and the freshly built
+          # plugin; they do not claim Spout shared-texture or AMF success.
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $env:GST_PLUGIN_PATH_1_0 = $pluginDir
+          cargo test -p vrc-app --test windows_platform -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-app Windows platform checks failed with exit code $LASTEXITCODE"
+          }
+      - name: Run Windows --check
+        shell: pwsh
+        run: |
+          # `--check` requires spout2src plus the GStreamer Windows elements.
+          # A missing Spout sender is reported but is not a failure because no
+          # VRChat or test sender is running on this runner.
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $env:GST_PLUGIN_PATH_1_0 = $pluginDir
+          cargo run -p vrc-app -- --check
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows --check failed with exit code $LASTEXITCODE"
           }
       - name: Compile spout2src receive test
         shell: pwsh
