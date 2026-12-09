@@ -145,21 +145,50 @@ pub fn check(platform: Platform) -> CheckReport {
             .filter(|spec| gst::ElementFactory::find(spec.factory).is_some())
             .map(|spec| spec.factory.to_string())
             .collect(),
-        aac: aac_factory().map(str::to_string),
+        aac: aac_factory_for(platform).map(str::to_string),
     }
 }
 
-/// Preferred AAC encoder factory name.
+/// AAC encoder factories in preference order on Linux.
+const LINUX_AAC_FACTORIES: &[&str] = &["aacenc", "fdkaacenc", "voaacenc", "avenc_aac"];
+
+/// AAC encoder factories in preference order on Windows.
 ///
-/// The order keeps the best available encoder per platform: `aacenc` and
-/// `fdkaacenc` when the distribution ships them, `voaacenc` on Ubuntu 24.04,
-/// `avenc_aac` from gst-libav, and Media Foundation's `mfaacenc` on Windows.
-/// Call [`init`] first.
-pub fn aac_factory() -> Option<&'static str> {
-    ["aacenc", "fdkaacenc", "voaacenc", "avenc_aac", "mfaacenc"]
+/// The official Windows GStreamer build provides Media Foundation
+/// (`mfaacenc`) rather than `fdkaacenc`, so it is the preferred Windows
+/// fallback after `aacenc`.
+const WINDOWS_AAC_FACTORIES: &[&str] =
+    &["aacenc", "mfaacenc", "fdkaacenc", "voaacenc", "avenc_aac"];
+
+/// AAC encoder candidates for `platform`.
+///
+/// [`Platform::All`] uses the Linux order because it is the platform-neutral
+/// software list.
+fn aac_candidates(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::Windows => WINDOWS_AAC_FACTORIES,
+        Platform::Linux | Platform::All => LINUX_AAC_FACTORIES,
+    }
+}
+
+/// Preferred AAC encoder factory name for `platform`.
+///
+/// Factories are considered in [`aac_candidates`] order. Call [`init`] first.
+pub fn aac_factory_for(platform: Platform) -> Option<&'static str> {
+    aac_candidates(platform)
         .iter()
         .copied()
         .find(|factory| gst::ElementFactory::find(factory).is_some())
+}
+
+/// Preferred AAC encoder factory name for the host platform.
+pub fn aac_factory() -> Option<&'static str> {
+    let platform = if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else {
+        Platform::Linux
+    };
+    aac_factory_for(platform)
 }
 
 #[cfg(test)]
@@ -189,17 +218,37 @@ mod tests {
     }
 
     #[test]
+    fn aac_candidates_prefer_media_foundation_on_windows() {
+        assert_eq!(
+            aac_candidates(Platform::Windows),
+            ["aacenc", "mfaacenc", "fdkaacenc", "voaacenc", "avenc_aac"].as_slice()
+        );
+        assert_eq!(
+            aac_candidates(Platform::Linux),
+            ["aacenc", "fdkaacenc", "voaacenc", "avenc_aac"].as_slice()
+        );
+    }
+
+    #[test]
     fn aac_factory_uses_the_documented_priority() {
         crate::init().unwrap();
         let aac = aac_factory();
         assert!(matches!(
             aac,
             Some("aacenc")
+                | Some("mfaacenc")
                 | Some("fdkaacenc")
                 | Some("voaacenc")
                 | Some("avenc_aac")
-                | Some("mfaacenc")
         ));
+        for platform in [Platform::Linux, Platform::Windows] {
+            if let Some(factory) = aac_factory_for(platform) {
+                assert!(
+                    aac_candidates(platform).contains(&factory),
+                    "{factory} is not a candidate for {platform:?}"
+                );
+            }
+        }
         if gst::ElementFactory::find("aacenc").is_some() {
             assert_eq!(aac, Some("aacenc"));
         }

@@ -471,15 +471,47 @@ fn make_limiter() -> Result<gst::Element, StartError> {
     Ok(limiter)
 }
 
+/// AAC target bitrate in bits per second.
+const AAC_BITRATE_BPS: u32 = 192_000;
+
 /// Apply the AAC encoder properties required by the recording plan.
 fn configure_aac_encoder(element: &gst::Element, factory: &str) -> Result<(), StartError> {
-    set_encoder_property_if_present(element, "bitrate", 192_000i32)?;
+    set_aac_bitrate(element)?;
 
     match factory {
         "aacenc" => set_encoder_property_from_str_if_present(element, "profile", "lc"),
         "fdkaacenc" => set_encoder_property_from_str_if_present(element, "rate-control", "cbr"),
         "avenc_aac" => set_encoder_property_from_str_if_present(element, "base-profile", "lc"),
+        // Media Foundation's mfaacenc and VisualOn's voaacenc have no profile
+        // property; their output caps are already AAC-LC and the bitrate
+        // property above is the only required control.
+        "mfaacenc" | "voaacenc" => Ok(()),
         _ => Ok(()),
+    }
+}
+
+/// Set the AAC bitrate using the property's declared integer type.
+///
+/// `mfaacenc` declares `bitrate` as a `guint` (bits/sec), while `fdkaacenc`,
+/// `voaacenc`, and `avenc_aac` use a signed integer. Setting an `i32` value on
+/// a `guint` property can fail or be transformed unexpectedly, so the property
+/// spec decides the value type. A missing bitrate property is an encoder
+/// initialization failure rather than a silent constant-quality fallback.
+fn set_aac_bitrate(element: &gst::Element) -> Result<(), StartError> {
+    let pspec = element.find_property("bitrate").ok_or_else(|| {
+        StartError::EncoderInitFailed(format!(
+            "AAC encoder `{}` has no bitrate property",
+            element.name()
+        ))
+    })?;
+
+    match pspec.value_type() {
+        gst::glib::Type::U32 => set_encoder_property(element, "bitrate", AAC_BITRATE_BPS),
+        gst::glib::Type::I32 => set_encoder_property(element, "bitrate", AAC_BITRATE_BPS as i32),
+        other => Err(StartError::EncoderInitFailed(format!(
+            "AAC encoder `{}` bitrate property has unsupported type {other}",
+            element.name()
+        ))),
     }
 }
 
@@ -515,18 +547,6 @@ fn make_element(factory: &str) -> Result<gst::Element, StartError> {
     gst::ElementFactory::make(factory)
         .build()
         .map_err(|err| pipeline_error(format!("failed to create `{factory}`: {err}")))
-}
-
-/// Set an AAC encoder `property` when the element exposes it.
-fn set_encoder_property_if_present<V: Into<gst::glib::Value>>(
-    element: &gst::Element,
-    property: &str,
-    value: V,
-) -> Result<(), StartError> {
-    if element.find_property(property).is_none() {
-        return Ok(());
-    }
-    set_encoder_property(element, property, value)
 }
 
 /// Set an AAC encoder string/enum `property` when the element exposes it.
@@ -615,4 +635,90 @@ fn set_property_from_str(
 
 fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
     StartError::PipelineError(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_bitrate_is_192k(element: &gst::Element) {
+        let pspec = element
+            .find_property("bitrate")
+            .expect("AAC encoder has a bitrate property");
+        match pspec.value_type() {
+            gst::glib::Type::U32 => assert_eq!(element.property::<u32>("bitrate"), 192_000),
+            gst::glib::Type::I32 => assert_eq!(element.property::<i32>("bitrate"), 192_000),
+            other => panic!("unexpected bitrate property type: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn available_aac_factory_gets_192k() {
+        crate::init().unwrap();
+        let Some(factory) = aac_factory() else {
+            eprintln!("skipping: no AAC encoder is installed");
+            return;
+        };
+
+        let element = make_element(factory).unwrap();
+        configure_aac_encoder(&element, factory).unwrap();
+        assert_bitrate_is_192k(&element);
+    }
+
+    #[test]
+    fn missing_bitrate_property_is_an_error() {
+        crate::init().unwrap();
+        if gst::ElementFactory::find("fakesink").is_none() {
+            eprintln!("skipping: fakesink is not installed");
+            return;
+        }
+
+        let element = make_element("fakesink").unwrap();
+        assert!(set_aac_bitrate(&element).is_err());
+    }
+
+    #[test]
+    fn mfaacenc_uses_bps_bitrate_and_aac_lc_caps() {
+        crate::init().unwrap();
+        if gst::ElementFactory::find("mfaacenc").is_none() {
+            eprintln!("skipping: mfaacenc is not installed");
+            return;
+        }
+
+        let element = make_element("mfaacenc").unwrap();
+        assert_eq!(
+            element.find_property("bitrate").unwrap().value_type(),
+            gst::glib::Type::U32
+        );
+        configure_aac_encoder(&element, "mfaacenc").unwrap();
+        assert_eq!(element.property::<u32>("bitrate"), 192_000);
+
+        let caps = element
+            .static_pad("src")
+            .expect("mfaacenc has a src pad")
+            .pad_template_caps()
+            .to_string();
+        assert!(
+            caps.contains("base-profile"),
+            "unexpected mfaacenc caps: {caps}"
+        );
+        assert!(caps.contains("lc"), "mfaacenc is not AAC-LC: {caps}");
+    }
+
+    #[test]
+    fn voaacenc_uses_integer_bitrate() {
+        crate::init().unwrap();
+        if gst::ElementFactory::find("voaacenc").is_none() {
+            eprintln!("skipping: voaacenc is not installed");
+            return;
+        }
+
+        let element = make_element("voaacenc").unwrap();
+        assert_eq!(
+            element.find_property("bitrate").unwrap().value_type(),
+            gst::glib::Type::I32
+        );
+        configure_aac_encoder(&element, "voaacenc").unwrap();
+        assert_eq!(element.property::<i32>("bitrate"), 192_000);
+    }
 }

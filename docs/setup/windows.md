@@ -230,7 +230,7 @@ GStreamer: 1.28.8
 Missing: []
 Optional: ["qsvh264enc"]
 Encoders: ["amfh264enc", "mfh264enc", "x264enc"]
-AAC: aacenc
+AAC: mfaacenc
 Bundled plugins: C:\VRCStreamRecorder\gst\plugins (gstspout2.dll: yes)
 Plugin search paths:
   C:\VRCStreamRecorder\gst\plugins (exists: true, gstspout2.dll: yes)
@@ -244,6 +244,12 @@ VRChat: VRChat.exe (PID 1234) audio session active
   同梱プラグインまたは GStreamer の配置を確認してください。
 - `Optional` は任意のハードウェア要素です。`amfh264enc` が `Encoders` に
   出ていれば AMF を利用できます。
+- `AAC` は利用可能な AAC encoder を `aacenc` → `mfaacenc` → `fdkaacenc` →
+  `voaacenc` → `avenc_aac` の優先順で表示します。Windows の公式 GStreamer
+  では通常 `mfaacenc` です。アプリは 192 kbps / 48 kHz ステレオ / AAC-LC を
+  設定します。`mfaacenc` では `bitrate` (guint, bits/sec) に 192000 を設定し、
+  AAC-LC は出力 caps の `base-profile=lc` で固定されます。`none` の場合は
+  AAC encoder がありません。
 - `Bundled plugins` は実行ファイル隣の `gst\plugins` の検出結果です。
 - `Spout sender: unavailable` は `VRCSender1` がまだ存在しない既知の
   ケースだけに表示されます。VRChat のカメラが起動していない場合もこの

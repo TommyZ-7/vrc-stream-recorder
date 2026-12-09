@@ -13,12 +13,14 @@ From the repository root, in a Visual Studio developer shell (or any shell
 where `cmake` can find the MSVC toolchain):
 
 ```powershell
-cmake -S tools/spout2-test-sender -B build-spout2-sender -G "Visual Studio 17 2022" -A x64
+cmake -S tools/spout2-test-sender -B build-spout2-sender -A x64
 cmake --build build-spout2-sender --config Release
 ```
 
 The CMake project adds `third_party/spout2` as a static library. It does not
-download or fetch anything at configure/build time. The Spout2 SDK is pinned in
+download or fetch anything at configure/build time. CMake uses the installed
+Visual Studio generator; only `-A x64` fixes the target architecture. The
+Spout2 SDK is pinned in
 [`third_party/spout2/README.md`](../../third_party/spout2/README.md) (BSD-2,
 tag `2.007h`).
 

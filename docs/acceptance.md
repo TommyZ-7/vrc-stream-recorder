@@ -65,9 +65,8 @@
    - HDR 検出は単体テストで確認済み。実 HDR 入力での開始失敗は未確認。
 
 2. **Windows コード署名なし**
-   - Windows のコード署名は実装していない。SmartScreen の警告が出る可能性がある。
-   - 証明書を使う署名フックも実装していない。配布時の署名は Plan 3 の
-     配布計画で扱う。
+   - W11/W12 の Windows 実装にはコード署名を含めない。SmartScreen の警告が出る可能性がある。
+   - Plan 3 の installer は証明書 Secret が設定された場合のみ署名し、未設定なら未署名のままにする。
    - 自動更新の Ed25519 署名は Plan 3 の必須要件。
 
 3. **Linux GStreamer 1.24 に Vulkan Video なし**
@@ -145,7 +144,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | AMF (`amfh264enc`) で H.264 High 1920x1080 60 fps | — | — | — 未検証 | ffprobe、`--debug` の encoder ログ |
 | VRChat 音声の WASAPI プロセスループバック | — | — | — 未検証 | 実 VRChat で録画、ffprobe |
 | マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
-| AAC 48 kHz ステレオ / fMP4 確定 | — | — | — 未検証 | `scripts/acceptance-windows.ps1` |
+| AAC 48 kHz ステレオ / fMP4 確定 | ○ `aac_factory` / 192 kbps property の単体テスト定義済み | — | — 未検証 | `crates/gstpipe/src/audio.rs` の tests、`scripts/acceptance-windows.ps1`。Windows は `mfaacenc` / `voaacenc` を候補に含む |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |
 | OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1`。手動停止のみチャットボックス、自動停止は `false` 書き戻しのみ |
 | 自動起動（`HKCU\...\Run`）とログイン時起動 | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/platform-windows/src/autostart.rs` |

@@ -94,7 +94,8 @@ try {
     Invoke-Checked 'cargo clippy --workspace --all-targets' {
         cargo clippy --workspace --all-targets -- -D warnings
     }
-    # This compiles the Windows `--test-source` branch without running it.
+    # Compile the Windows `--test-source` branch; the feature-gated test is
+    # run below once the Spout2 plugin is on GST_PLUGIN_PATH.
     Invoke-Checked 'cargo check -p vrc-app --features test-source --all-targets' {
         cargo check -p vrc-app --features test-source --all-targets
     }
@@ -116,6 +117,9 @@ try {
         # the rest of the workspace suite here and compile that test below.
         Invoke-Checked 'cargo test (workspace, excluding vrc-spout2src)' {
             cargo test --workspace --exclude vrc-spout2src -- --test-threads=1
+        }
+        Invoke-Checked 'cargo test -p vrc-app --test windows_platform --features test-source' {
+            cargo test -p vrc-app --test windows_platform --features test-source -- --test-threads=1
         }
         Invoke-Checked 'cargo test -p vrc-spout2src --no-run' {
             cargo test -p vrc-spout2src --no-run

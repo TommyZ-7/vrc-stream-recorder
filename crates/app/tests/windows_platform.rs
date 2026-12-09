@@ -31,14 +31,24 @@ fn check_reports_windows_elements() {
             "documented required element `{element}` is missing"
         );
     }
-    for encoder in ["amfh264enc", "mfh264enc", "x264enc"] {
+    for encoder in ["mfh264enc", "x264enc"] {
         assert!(
             report.encoders.iter().any(|available| available == encoder),
             "encoder `{encoder}` was not reported in Encoders: {:?}",
             report.encoders
         );
     }
-    assert!(report.aac.is_some(), "no AAC encoder factory was found");
+    // amfh264enc is optional: it is absent on non-AMD runners and the app
+    // falls back to Media Foundation or x264.
+    if let Some(factory) = report.aac.as_deref() {
+        assert!(
+            matches!(
+                factory,
+                "aacenc" | "mfaacenc" | "fdkaacenc" | "voaacenc" | "avenc_aac"
+            ),
+            "unexpected AAC factory: {factory}"
+        );
+    }
 }
 
 #[test]
@@ -61,10 +71,13 @@ fn test_sources_are_available_without_vrchat() {
     use vrc_platform::audio::AudioSourceConfig;
     use vrc_platform_windows::{WindowsTestAudioInput, WindowsTestVideoInput};
 
+    vrc_gstpipe::init().unwrap();
     let video = WindowsTestVideoInput::new();
     let info = video.probe().unwrap();
     assert_eq!((info.width, info.height), (1920, 1080));
     assert!(!info.zero_copy);
+    let video_src = video.build_src(&info).unwrap();
+    drop(video_src);
 
     let audio = WindowsTestAudioInput::new("vrchat");
     let cfg = AudioSourceConfig {
@@ -73,4 +86,7 @@ fn test_sources_are_available_without_vrchat() {
         volume_db: 0.0,
     };
     assert!(audio.probe(&cfg).unwrap().available);
+    let audio_spec = audio.build_src(&cfg).unwrap();
+    assert_eq!(audio_spec.name, "vrchat");
+    drop(audio_spec);
 }

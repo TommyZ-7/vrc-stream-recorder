@@ -21,7 +21,7 @@ VRChat の Stream Camera 映像（Spout2）と VRChat 音声・マイク音声�
 | アプリのライセンス | **GPL-3.0**。アプリ本体のソースをリポジトリとリリースタグで提供する。 |
 | アプリ名 / UI | 表示名は **VRC Stream Recorder**。設定画面・トレイ・通知は**日本語 / 英語切替**。既定は OS ロケール。 |
 | リポジトリ | `TommyZ-7/vrc-stream-recorder` を CI・自動更新の更新元にする。 |
-| 署名 | Ed25519 の自動更新署名キーを生成する。**Windows コード署名は実施しない**（証明書導入用の CI フックだけ用意する）。 |
+| 署名 | Ed25519 の自動更新署名キーを生成する。**Windows コード署名は未実装**（W11/W12）。Plan 3 の CI 署名フックは証明書 Secret が設定された場合のみ動き、未設定なら未署名のままにする。 |
 | 音声の既定 | **VRChat 音声・マイクの両方を有効**。トラック構成は既定 1 系列ミックス。 |
 | Modular Avatar | 対象外。 |
 
@@ -30,7 +30,7 @@ VRChat の Stream Camera 映像（Spout2）と VRChat 音声・マイク音声�
 1. **§2.1 Windows 10 build 20348**: 通常の Windows 10 クライアントに存在しないビルド番号であり、プロセス別ループバック API も Windows 11 以降でしか使えない。Windows 11 build 22000 以降に読み替える。
 2. **§10.1 OSC ポート**: 要件書の「受信 9000 / 送信 9001」は VRChat の既定（VRChat が 9000 で受信、9001 へ送信）と逆。アプリは 9001 で受信し 9000 へ送信する。設定画面のラベルで方向を明示する。
 3. **§5.3 / §15 HDR**: SDR のみ対応。HDR 入力は開始失敗＋通知。BT.709 SDR へのトーンマッピングは行わない。
-4. **§14.1 / §15 コード署名**: 今回はコード署名を実施しない。Windows SmartScreen の警告が出る可能性がある。CI に証明書 Secret を追加すれば署名できるフックを残す。
+4. **§14.1 / §15 コード署名**: 今回はコード署名を実施しない。Windows SmartScreen の警告が出る可能性がある。Plan 3 の CI 署名フックは証明書 Secret が設定された場合のみ動く。
 5. **§6 音声の既定**: 要件書に明記漏れ。VRChat 音声・マイクの両方を既定で有効とする。
 6. **GStreamer バージョン**: アプリは GStreamer 1.24 の API でビルドし、1.24 以降のランタイムで動作する。Windows は 1.28 を同梱、Arch はシステムの 1.28、Ubuntu 24.04 の deb / AppImage は 1.24 を利用する。`vulkanh264enc` はランタイムが 1.28 以降かつ対応ドライバのときだけ自動選択候補に加わる。
 7. **§2.3 Linux Intel QSV**: 要件書は Linux の Intel ゼロコピー経路として `qsvh264enc` を挙げるが、本設計では Linux の Intel / AMD ゼロコピー経路を VAAPI (`vah264enc`) とし、QSV は Windows 専用とする（§8.3 の表）。Linux 向け `qsvh264enc` は Plan 1 では実装しない。この相違は承認済みの設計判断として扱う。
@@ -271,7 +271,7 @@ trait Clock { fn now(&self) -> Instant; }              // テスト用
 - 管理者権限不要。ユーザー単位。
 - スタートメニューのショートカット、任意のデスクトップショートカット、任意の自動起動タスク。
 - アンインストーラは `HKCU` の Run キーとインストールファイルを削除。設定ファイルは残す（再インストール時に引き継ぐ）。
-- コード署名は今回行わない。CI に `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD` がある場合だけ `signtool` を実行する。
+- コード署名は今回行わない。W11/W12 のアプリ配布物は未署名であり、Plan 3 の installer は `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD` が設定された場合のみ `signtool` を実行する。
 - GStreamer 1.28 ランタイムを `gst/` に同梱し、必要プラグインだけ残す。`GST_PLUGIN_SYSTEM_PATH` を同梱パスに固定し、システムの GStreamer を読み込まない。
 - `gstspout2.dll` を `gst/plugins/` に配置。
 - ライセンスファイル（GStreamer LGPL、x264 GPL、Spout2 BSD、フォント OFL）と GPL 対応ソースの提供方法を同梱。
@@ -726,7 +726,7 @@ third-party-source/                             (GStreamer, x264 などの対応
 ### 13.4 コード署名
 
 - 今回のリリースでは Windows コード署名を実施しない。SmartScreen の警告が出る可能性を README に明記する。
-- CI には `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD` が設定された場合だけ `signtool sign` を実行するステップを用意する。
+- Plan 3 の installer は `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD` が設定された場合のみ `signtool` で署名し、未設定なら未署名のままにする。
 - 更新署名（Ed25519）は必須で実施する。
 
 ## 14. テスト / 受け入れ
