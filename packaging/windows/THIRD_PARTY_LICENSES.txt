@@ -26,8 +26,10 @@ license texts are shipped in the gst\ directory of the installed application.
    the release's third-party source archive.
 
 3. FDK AAC (gstfdkaac.dll / fdkaacenc)
-   Copyright (C) 1995-2026 Fraunhofer IIS.
-   License: FDK AAC License (see the GStreamer fdkaac plugin documentation).
+   Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung der
+   angewandten Forschung e.V.
+   License: Fraunhofer FDK AAC Codec Library for Android license.
+   See LICENSE-FDK-AAC.txt.
    Project: https://github.com/mstorsjo/fdk-aac
    The plugin is distributed by the official GStreamer Windows package.
 

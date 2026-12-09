@@ -26,18 +26,26 @@ components are relevant to those packages.
    x264 is loaded at runtime as a GStreamer plugin. Its source is included in
    the release's third-party source archive.
 
-3. Noto Sans JP
+3. AAC encoders (libgstfdkaac.so or libgstvoaacenc.so, when bundled)
+   FDK AAC: Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung
+   der angewandten Forschung e.V. License: FDK AAC Codec Library for Android.
+   See LICENSE-FDK-AAC.txt.
+   VisualOn AAC encoder: Copyright (C) 2010-2012 VisualOn, Inc.
+   License: Apache-2.0. See LICENSE-Apache-2.0.txt.
+   The application uses whichever AAC plugin the distribution provides.
+
+4. Noto Sans JP
    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
    'Source'. Noto is a trademark of Google Inc.
    License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
    Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
 
-4. PipeWire / libpipewire (AppImage and tar.gz bundles)
+5. PipeWire / libpipewire (AppImage and tar.gz bundles)
    Copyright (C) 2018-2026 PipeWire authors.
    License: MIT. See the PipeWire distribution for the complete text.
    Project: https://pipewire.org/
 
-5. libva (AppImage and tar.gz bundles, when present)
+6. libva (AppImage and tar.gz bundles, when present)
    Copyright (C) 2007-2026 Intel Corporation and contributors.
    License: MIT. See the libva distribution for the complete text.
    Project: https://github.com/intel/libva

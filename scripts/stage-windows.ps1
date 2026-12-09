@@ -189,6 +189,7 @@ Copy-RequiredFile -Source (Join-Path $repoRoot 'packaging\windows\THIRD_PARTY_LI
 $licenseFiles = @{
     'LICENSE-GStreamer-LGPL-2.1.txt'    = 'packaging\licenses\LGPL-2.1.txt'
     'LICENSE-x264-GPL-2.0.txt'          = 'packaging\licenses\GPL-2.0.txt'
+    'LICENSE-FDK-AAC.txt'               = 'packaging\licenses\FDK-AAC.txt'
     'LICENSE-Spout2-BSD-2-Clause.txt'   = 'packaging\licenses\BSD-2-Clause-Spout2.txt'
     'LICENSE-NotoSansJP-OFL-1.1.txt'    = 'packaging\licenses\OFL-1.1-NotoSansJP.txt'
     'LICENSE-spout2src-LGPL-2.1.txt'    = 'crates\spout2src\LICENSE.LGPL-2.1'
