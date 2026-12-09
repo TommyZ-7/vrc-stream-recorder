@@ -5,24 +5,77 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  GSTREAMER_VERSION: "1.28.8"
+
 jobs:
+  gstreamer:
+    name: GStreamer 1.28.8 Linux prefix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GStreamer build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential meson ninja-build pkg-config python3 curl xz-utils \
+            libglib2.0-dev liborc-0.4-dev libcap-dev libunwind-dev libdw-dev \
+            libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxv-dev \
+            libwayland-dev wayland-protocols libdrm-dev libgbm-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev \
+            libvulkan-dev mesa-vulkan-drivers glslc glslang-tools \
+            libva-dev libgudev-1.0-dev libpulse-dev \
+            libpipewire-0.3-dev libspa-0.2-dev gstreamer1.0-pipewire \
+            libx264-dev libfdk-aac-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
+            libswscale-dev libswresample-dev \
+            libjpeg-dev libpng-dev libvpx-dev libflac-dev libspeex-dev \
+            libmpg123-dev libtag1-dev libwavpack-dev libsoup-3.0-dev \
+            libv4l-dev libudev-dev libjson-glib-dev libxml2-dev libssl-dev
+
+      - name: Build portable prefix
+        run: |
+          ./scripts/build-gstreamer-linux.sh \
+            --prefix "$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" \
+            --output "$RUNNER_TEMP" \
+            --work "$RUNNER_TEMP/gstreamer-build"
+
+      - name: Upload prefix
+        uses: actions/upload-artifact@v4
+        with:
+          name: gstreamer-linux-prefix
+          path: ${{ runner.temp }}/gstreamer-${{ env.GSTREAMER_VERSION }}-linux-x86_64.tar.xz
+          if-no-files-found: error
+
   deb:
     name: Ubuntu 24.04 deb
+    needs: gstreamer
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install build and runtime dependencies
+      - name: Download GStreamer prefix
+        uses: actions/download-artifact@v4
+        with:
+          name: gstreamer-linux-prefix
+          path: ${{ runner.temp }}/gstreamer-artifact
+
+      - name: Extract GStreamer prefix
+        run: |
+          mkdir -p "$RUNNER_TEMP/gstreamer"
+          tar -xJf "$RUNNER_TEMP/gstreamer-artifact/gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz" \
+            -C "$RUNNER_TEMP/gstreamer"
+          echo "GSTREAMER_PREFIX=$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config clang libclang-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
             libpipewire-0.3-dev libdbus-1-dev libnotify-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
             libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
@@ -32,21 +85,21 @@ jobs:
       - name: Build deb
         run: ./scripts/build-deb.sh
 
-      - name: Inspect package
+      - name: Verify private runtime and metadata
+        run: ./scripts/check-linux-packages.sh --deb dist/*.deb
+
+      - name: Install and check package
         run: |
-          dpkg-deb -I dist/*.deb
-          dpkg-deb -c dist/*.deb
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          vrc-stream-recorder --check
+          dpkg-query -W -f='${Depends}\n' vrc-stream-recorder \
+            | grep -Eiq 'gstreamer|gst-plugins-|gst-plugin-' && exit 1 || true
+          sudo apt-get remove -y vrc-stream-recorder
 
       - name: Lint package
         run: |
           sudo apt-get install -y lintian
           lintian --fail-on error dist/*.deb
-
-      - name: Install and check package
-        run: |
-          sudo apt-get install -y ./dist/*.deb
-          vrc-stream-recorder --check
-          sudo apt-get remove -y vrc-stream-recorder
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
@@ -57,21 +110,32 @@ jobs:
 
   portable:
     name: AppImage and tar.gz
+    needs: gstreamer
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install build and runtime dependencies
+      - name: Download GStreamer prefix
+        uses: actions/download-artifact@v4
+        with:
+          name: gstreamer-linux-prefix
+          path: ${{ runner.temp }}/gstreamer-artifact
+
+      - name: Extract GStreamer prefix
+        run: |
+          mkdir -p "$RUNNER_TEMP/gstreamer"
+          tar -xJf "$RUNNER_TEMP/gstreamer-artifact/gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz" \
+            -C "$RUNNER_TEMP/gstreamer"
+          echo "GSTREAMER_PREFIX=$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential pkg-config clang libclang-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
             libpipewire-0.3-dev libdbus-1-dev libnotify-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
             libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
@@ -86,14 +150,11 @@ jobs:
           VRC_SKIP_BUILD: "1"
         run: ./scripts/build-tarball.sh
 
-      - name: Check AppImage
-        run: ./dist/VRCStreamRecorder-*-linux-x86_64.AppImage --check
-
-      - name: Check portable tar.gz
+      - name: Verify private runtime
         run: |
-          mkdir -p /tmp/vrc-tar
-          tar -xzf dist/VRCStreamRecorder-*-linux-x86_64.tar.gz -C /tmp/vrc-tar
-          /tmp/vrc-tar/VRCStreamRecorder/vrc-stream-recorder --check
+          ./scripts/check-linux-packages.sh \
+            --appimage dist/*.AppImage \
+            --tar dist/*.tar.gz
 
       - name: Upload AppImage and tar.gz
         uses: actions/upload-artifact@v4
@@ -106,17 +167,31 @@ jobs:
 
   arch:
     name: Arch Linux package
+    needs: gstreamer
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build and runtime dependencies
+      - name: Download GStreamer prefix
+        uses: actions/download-artifact@v4
+        with:
+          name: gstreamer-linux-prefix
+          path: ${{ runner.temp }}/gstreamer-artifact
+
+      - name: Extract GStreamer prefix
+        run: |
+          mkdir -p "$RUNNER_TEMP/gstreamer"
+          tar -xJf "$RUNNER_TEMP/gstreamer-artifact/gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz" \
+            -C "$RUNNER_TEMP/gstreamer"
+          echo "GSTREAMER_PREFIX=$RUNNER_TEMP/gstreamer/gstreamer-${GSTREAMER_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm base-devel git rust cargo pkgconf clang \
             gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
             gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
-            libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
+            libpipewire libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
             libxcursor libxrandr libxi libxcb mesa libglvnd namcap
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
@@ -127,3 +202,43 @@ jobs:
           su builder -c 'makepkg --printsrcinfo' > /tmp/srcinfo
           diff -u .SRCINFO /tmp/srcinfo
           namcap PKGBUILD
+
+      - name: Build package from the checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=/tmp/archpkg
+          rm -rf "$work"
+          mkdir -p "$work"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git archive --format=tar.gz \
+            --prefix="vrc-stream-recorder-0.1.0/" \
+            -o "$work/vrc-stream-recorder-0.1.0.tar.gz" HEAD
+          cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
+          sed -i "s|^source=.*|source=(\"vrc-stream-recorder-0.1.0.tar.gz\")|" "$work/PKGBUILD"
+          sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
+          chown -R builder:builder "$work"
+          su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' makepkg -f --nocheck"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          install -m 0644 "$work"/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst \
+            "$GITHUB_WORKSPACE/dist/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst"
+
+      - name: Verify private runtime and metadata
+        shell: bash
+        run: |
+          ./scripts/check-linux-packages.sh --arch dist/*.pkg.tar.zst
+          pacman -U --noconfirm dist/*.pkg.tar.zst
+          vrc-stream-recorder --check
+          if pacman -Qi vrc-stream-recorder | sed -n 's/^Depends On *: //p' \
+            | grep -Eq '(^| )(gstreamer|gst-plugins-|gst-plugin-)'; then
+            echo "error: Arch package has a GStreamer runtime dependency" >&2
+            exit 1
+          fi
+
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: dist/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst
+          if-no-files-found: error

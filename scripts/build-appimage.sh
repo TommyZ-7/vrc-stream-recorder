@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Build the self-contained AppImage from the Ubuntu 24.04 (or compatible)
-# build host. The bundled GStreamer runtime is trimmed to the plugins used by
-# the application; see packaging/linux/gstreamer-plugins.txt.
+# Build the self-contained AppImage from the supplied GStreamer 1.28.8
+# prefix. The bundled runtime is trimmed to the plugins used by the
+# application; see packaging/linux/gstreamer-plugins.txt. Release builds
+# require GSTREAMER_PREFIX and never stage the host GStreamer.
 
 set -euo pipefail
 

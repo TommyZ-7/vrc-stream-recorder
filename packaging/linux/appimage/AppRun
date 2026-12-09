@@ -1,7 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# AppImage entry point (also reused as the portable tar.gz launcher).
+# AppImage entry point (also reused as the portable tar.gz launcher). The
+# GStreamer 1.28.8 runtime is private to this tree; system plugins are not
+# loaded.
 set -eu
 
 if [ -n "${APPDIR:-}" ]; then
@@ -12,8 +14,10 @@ fi
 
 LIBDIR="$HERE/usr/lib/x86_64-linux-gnu"
 PLUGINS="$LIBDIR/gstreamer-1.0"
+SCANNER="$PLUGINS/gst-plugin-scanner"
+SPA="$HERE/usr/lib/spa-0.2"
 
-export LD_LIBRARY_PATH="$LIBDIR:$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # Use only the bundled plugin set. GStreamer checks the versioned variables
 # first, so set both names.
@@ -22,11 +26,27 @@ export GST_PLUGIN_SYSTEM_PATH_1_0="$PLUGINS"
 export GST_PLUGIN_PATH="$PLUGINS"
 export GST_PLUGIN_PATH_1_0="$PLUGINS"
 
-if [ -x "$PLUGINS/gst-plugin-scanner" ]; then
-    export GST_PLUGIN_SCANNER="$PLUGINS/gst-plugin-scanner"
+if [ -x "$SCANNER" ]; then
+    export GST_PLUGIN_SCANNER="$SCANNER"
 fi
-if [ -d "$HERE/usr/lib/spa-0.2" ]; then
-    export SPA_PLUGIN_DIR="$HERE/usr/lib/spa-0.2"
+if [ -d "$SPA" ]; then
+    export SPA_PLUGIN_DIR="$SPA"
 fi
+
+# Keep the plugin registry per user. The AppImage may be read-only.
+if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    CACHE_ROOT="$XDG_CACHE_HOME"
+elif [ -n "${HOME:-}" ]; then
+    CACHE_ROOT="$HOME/.cache"
+else
+    CACHE_ROOT="${TMPDIR:-/tmp}/vrc-stream-recorder-$(id -u)"
+fi
+REGISTRY_DIR="$CACHE_ROOT/vrc-stream-recorder"
+mkdir -p "$REGISTRY_DIR" 2>/dev/null || {
+    REGISTRY_DIR="${TMPDIR:-/tmp}/vrc-stream-recorder-$(id -u)"
+    mkdir -p "$REGISTRY_DIR"
+}
+export GST_REGISTRY="$REGISTRY_DIR/gst-registry.bin"
+export GST_REGISTRY_1_0="$GST_REGISTRY"
 
 exec "$HERE/usr/bin/vrc-stream-recorder" "$@"

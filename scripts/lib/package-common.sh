@@ -41,6 +41,7 @@ copy_linux_licenses() {
     install -m 0644 "$root/packaging/linux/THIRD_PARTY_LICENSES.txt" "$dest/THIRD_PARTY_LICENSES.txt"
     install -m 0644 "$root/packaging/licenses/LGPL-2.1.txt" "$dest/LICENSE-GStreamer-LGPL-2.1.txt"
     install -m 0644 "$root/packaging/licenses/GPL-2.0.txt" "$dest/LICENSE-x264-GPL-2.0.txt"
+    install -m 0644 "$root/packaging/licenses/MIT-PipeWire.txt" "$dest/LICENSE-PipeWire-MIT.txt"
     install -m 0644 "$root/packaging/licenses/FDK-AAC.txt" "$dest/LICENSE-FDK-AAC.txt"
     install -m 0644 "$root/packaging/licenses/Apache-2.0.txt" "$dest/LICENSE-Apache-2.0.txt"
     install -m 0644 "$root/packaging/licenses/OFL-1.1-NotoSansJP.txt" "$dest/LICENSE-NotoSansJP-OFL-1.1.txt"

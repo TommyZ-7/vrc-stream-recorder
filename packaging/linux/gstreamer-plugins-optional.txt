@@ -1,8 +1,9 @@
-# Optional Linux GStreamer plugins bundled when the build host provides them.
+# Optional GStreamer 1.28.8 plugins bundled when the supplied prefix
+# provides them.
 #
 # Hardware encoders are selected only after a probe, so a missing plugin is
 # harmless. At least one AAC plugin (fdkaac or voaac) must be present for the
-# recording pipeline; build-appimage.sh enforces that separately.
+# recording pipeline; the staging helper enforces that separately.
 libgstva.so
 libgstvulkan.so
 libgstnvcodec.so

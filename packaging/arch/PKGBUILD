@@ -1,5 +1,9 @@
 # Maintainer: TommyZ-7 <tommyz7@users.noreply.github.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The application and a private GStreamer 1.28.8 runtime are installed under
+# /opt/vrc-stream-recorder. GStreamer packages are build-time dependencies only;
+# the installed package has no GStreamer runtime dependency.
 
 pkgname=vrc-stream-recorder
 pkgver=0.1.0
@@ -7,14 +11,8 @@ pkgrel=1
 pkgdesc="VRChat Stream Camera recorder"
 arch=('x86_64')
 url="https://github.com/TommyZ-7/vrc-stream-recorder"
-license=('GPL-3.0-or-later' 'OFL-1.1')
+license=('GPL-3.0-or-later' 'OFL-1.1' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT')
 depends=(
-    'gstreamer'
-    'gst-plugins-base'
-    'gst-plugins-good'
-    'gst-plugins-bad'
-    'gst-plugins-ugly'
-    'gst-plugin-pipewire'
     'pipewire'
     'pipewire-pulse'
     'libnotify'
@@ -30,13 +28,36 @@ depends=(
     'mesa'
     'libglvnd'
 )
-makedepends=('cargo' 'rust' 'pkgconf' 'clang')
+makedepends=(
+    'cargo'
+    'rust'
+    'pkgconf'
+    'clang'
+    'gstreamer'
+    'gst-plugins-base'
+    'gst-plugins-good'
+    'gst-plugins-bad'
+    'gst-plugins-ugly'
+    'gst-plugin-pipewire'
+    'libpipewire'
+    'libva'
+    'vulkan-icd-loader'
+    'libnotify'
+    'libxkbcommon'
+    'wayland'
+    'libx11'
+    'libxcursor'
+    'libxrandr'
+    'libxi'
+    'libxcb'
+    'mesa'
+    'libglvnd'
+)
 # makepkg's -flto=auto flags are applied to the C shim and archive produced by
 # libspa-sys; the Rust release profile is not LTO-enabled. Keep the package
 # build deterministic and linkable by disabling makepkg LTO for this package.
 options=('!lto')
 optdepends=(
-    'gst-plugin-va: VA-API H.264 encoder and post-processing'
     'nvidia-utils: NVENC H.264 encoder'
     'intel-media-driver: Intel QSV / VA-API backend'
 )
@@ -52,8 +73,15 @@ build() {
 package() {
     cd "$pkgname-$pkgver"
 
+    # shellcheck source=scripts/lib/linux-private-runtime.sh
+    source scripts/lib/linux-private-runtime.sh
+
+    stage_linux_private_runtime "$PWD" "$pkgdir/opt/vrc-stream-recorder"
     install -Dm755 target/release/vrc-stream-recorder \
+        "$pkgdir/opt/vrc-stream-recorder/vrc-stream-recorder"
+    install -Dm755 packaging/linux/vrc-stream-recorder-private.sh \
         "$pkgdir/usr/bin/vrc-stream-recorder"
+
     install -Dm644 packaging/linux/deb/usr/share/applications/io.github.tommyz7.VRCStreamRecorder.desktop \
         "$pkgdir/usr/share/applications/io.github.tommyz7.VRCStreamRecorder.desktop"
     install -Dm644 packaging/linux/deb/usr/share/icons/hicolor/128x128/apps/io.github.tommyz7.VRCStreamRecorder.png \
@@ -69,4 +97,10 @@ package() {
         "$pkgdir/usr/share/licenses/$pkgname/LICENSE-GStreamer-LGPL-2.1.txt"
     install -Dm644 packaging/licenses/GPL-2.0.txt \
         "$pkgdir/usr/share/licenses/$pkgname/LICENSE-x264-GPL-2.0.txt"
+    install -Dm644 packaging/licenses/MIT-PipeWire.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-PipeWire-MIT.txt"
+    install -Dm644 packaging/licenses/FDK-AAC.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-FDK-AAC.txt"
+    install -Dm644 packaging/licenses/Apache-2.0.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Apache-2.0.txt"
 }

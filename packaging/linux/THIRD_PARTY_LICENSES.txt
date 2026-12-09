@@ -4,12 +4,12 @@ VRC Stream Recorder - third-party licenses (Linux packages)
 VRC Stream Recorder itself is licensed under GPL-3.0-or-later. The complete
 license text is in LICENSE.
 
-The Ubuntu deb package uses the distribution's GStreamer runtime and does not
-redistribute GStreamer or x264. The AppImage and tar.gz packages bundle the
-GStreamer runtime and plugins from the Ubuntu 24.04 build host. The following
-components are relevant to those packages.
+Every Linux package (deb, AppImage, tar.gz, Arch) bundles the same GStreamer
+1.28.8 runtime under a private path. The deb and Arch packages place it under
+/opt/vrc-stream-recorder; the AppImage and tar.gz use the AppDir tree. No
+system GStreamer runtime is used or required.
 
-1. GStreamer 1.24
+1. GStreamer 1.28.8
    Copyright (C) 1999-2026 The GStreamer team.
    License: LGPL-2.1-or-later for the core and bundled plugins, except where a
    plugin states otherwise. See LICENSE-GStreamer-LGPL-2.1.txt.
@@ -23,16 +23,16 @@ components are relevant to those packages.
    Project: https://www.videolan.org/developers/x264.html
    Source:  https://code.videolan.org/videolan/x264
 
-   x264 is loaded at runtime as a GStreamer plugin. Its source is included in
-   the release's third-party source archive.
+   x264 is loaded as a bundled GStreamer plugin. Its source is included in the
+   release's third-party source archive.
 
-3. AAC encoders (libgstfdkaac.so or libgstvoaacenc.so, when bundled)
+3. AAC encoders (libgstfdkaac.so or libgstvoaacenc.so)
    FDK AAC: Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung
    der angewandten Forschung e.V. License: FDK AAC Codec Library for Android.
    See LICENSE-FDK-AAC.txt.
    VisualOn AAC encoder: Copyright (C) 2010-2012 VisualOn, Inc.
    License: Apache-2.0. See LICENSE-Apache-2.0.txt.
-   The application uses whichever AAC plugin the distribution provides.
+   The application uses the AAC plugin bundled in the GStreamer 1.28.8 runtime.
 
 4. Noto Sans JP
    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
@@ -40,12 +40,14 @@ components are relevant to those packages.
    License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
    Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
 
-5. PipeWire / libpipewire (AppImage and tar.gz bundles)
+5. PipeWire / libpipewire / gst-plugin-pipewire
    Copyright (C) 2018-2026 PipeWire authors.
-   License: MIT. See the PipeWire distribution for the complete text.
+   License: MIT. See LICENSE-PipeWire-MIT.txt.
    Project: https://pipewire.org/
+   The bundled PipeWire GStreamer plugin provides pipewiresrc. The PipeWire
+   daemon itself is still a host service.
 
-6. libva (AppImage and tar.gz bundles, when present)
+6. libva (bundled when present)
    Copyright (C) 2007-2026 Intel Corporation and contributors.
    License: MIT. See the libva distribution for the complete text.
    Project: https://github.com/intel/libva

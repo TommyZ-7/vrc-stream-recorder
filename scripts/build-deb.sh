@@ -1,28 +1,41 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Build the Ubuntu 24.04 amd64 deb package. The package relies on the system
-# GStreamer 1.24 runtime; no GStreamer libraries or plugins are bundled.
+# Build the Ubuntu 24.04 amd64 deb package. The app and a private GStreamer
+# 1.28.8 runtime are installed under /opt/vrc-stream-recorder; the package has
+# no system GStreamer runtime dependency.
+#
+# Release builds require GSTREAMER_PREFIX. Development builds may set
+# VRC_DEV_ALLOW_SYSTEM_GSTREAMER=1 (or GSTREAMER_PREFIX=/usr); those packages
+# must be labelled dev and are not Ubuntu acceptance.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/lib/package-common.sh
 source "$root/scripts/lib/package-common.sh"
+# shellcheck source=scripts/lib/linux-private-runtime.sh
+source "$root/scripts/lib/linux-private-runtime.sh"
 
 version="${VRC_VERSION:-$(workspace_version "$root")}"
 stage="$root/dist/deb/vrc-stream-recorder_${version}_amd64"
 output="$root/dist/VRCStreamRecorder-${version}-linux-x86_64.deb"
+private_root="$stage/opt/vrc-stream-recorder"
 
 echo "==> cargo build --release -p vrc-app"
 cargo build --release -p vrc-app --manifest-path "$root/Cargo.toml"
 
 rm -rf "$stage"
 mkdir -p "$stage"
-install -Dm755 "$root/target/release/vrc-stream-recorder" "$stage/usr/bin/vrc-stream-recorder"
+
+# The private runtime stage creates /opt/vrc-stream-recorder, so install it
+# before adding the application binary there.
+stage_linux_private_runtime "$root" "$private_root"
+install -Dm755 "$root/target/release/vrc-stream-recorder" "$private_root/vrc-stream-recorder"
 if command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "$stage/usr/bin/vrc-stream-recorder"
+    strip --strip-unneeded "$private_root/vrc-stream-recorder"
 fi
+install_linux_private_launcher "$root" "$stage/usr/bin/vrc-stream-recorder"
 
 # Static package payload: desktop entry, icon, copyright, changelog template.
 cp -a "$root/packaging/linux/deb/." "$stage/"
@@ -47,7 +60,7 @@ copy_linux_licenses "$root" "$stage/usr/share/doc/vrc-stream-recorder"
 # dpkg-deb does not generate md5sums for a hand-built tree.
 (
     cd "$stage"
-    find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
+    find usr opt -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
 )
 chmod 0644 "$stage/DEBIAN/md5sums"
 

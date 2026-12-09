@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Collect the corresponding source for third-party code shipped in the
-# Linux AppImage/tar.gz (GStreamer 1.24) and the Windows installer
-# (GStreamer 1.28), plus x264. The resulting archive is uploaded as a release
-# asset so every binary release has a complete source offer.
+# Collect the corresponding source for third-party code shipped in every
+# VRC Stream Recorder package: GStreamer 1.28.8 (Windows and all Linux
+# packages) plus x264. The resulting archive is uploaded as a release asset
+# so every binary release has a complete source offer.
 #
 # Usage:
 #   scripts/collect-third-party-source.sh --output dist --app-version 0.1.0
@@ -18,8 +18,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-gstreamer_128="1.28.8"
-gstreamer_124="1.24.2"
+gstreamer_version="1.28.8"
 output="$root/dist"
 app_version=""
 x264_url="https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.bz2"
@@ -35,9 +34,8 @@ options:
                             SOURCE-OFFER.txt (default: dist).
   --app-version VERSION     Application version recorded in the source offer.
                             Defaults to [workspace.package] version in Cargo.toml.
-  --gstreamer-128 VERSION   GStreamer version bundled on Windows (default: 1.28.8).
-  --gstreamer-124 VERSION   GStreamer version bundled in AppImage/tar.gz
-                            (default: 1.24.2; the Ubuntu 24.04 runtime).
+  --gstreamer VERSION       GStreamer version bundled in all packages
+                            (default: 1.28.8). --gstreamer-128 is an alias.
   --x264-url URL            Primary x264 source URL.
   --x264-fallback-url URL   Fallback x264 source URL.
   --list                    Print the source inventory and exit without
@@ -56,12 +54,8 @@ while (($# > 0)); do
             app_version=$2
             shift 2
             ;;
-        --gstreamer-128)
-            gstreamer_128=$2
-            shift 2
-            ;;
-        --gstreamer-124)
-            gstreamer_124=$2
+        --gstreamer|--gstreamer-128)
+            gstreamer_version=$2
             shift 2
             ;;
         --x264-url)
@@ -122,14 +116,10 @@ source_url_for() {
 print_inventory() {
     echo "VRC Stream Recorder corresponding source inventory"
     echo "  application: VRCStreamRecorder-${app_version}-source.tar.gz"
-    echo "  GStreamer ${gstreamer_128} (Windows):"
+    echo "  GStreamer ${gstreamer_version} (Windows and all Linux packages):"
     local module
     for module in "${gstreamer_modules[@]}"; do
-        echo "    $(source_url_for "$module" "$gstreamer_128")"
-    done
-    echo "  GStreamer ${gstreamer_124} (AppImage/tar.gz):"
-    for module in "${gstreamer_modules[@]}"; do
-        echo "    $(source_url_for "$module" "$gstreamer_124")"
+        echo "    $(source_url_for "$module" "$gstreamer_version")"
     done
     echo "  x264:"
     echo "    $x264_url"
@@ -182,15 +172,13 @@ download() {
 stage="$work/third-party-source"
 mkdir -p "$stage/licenses"
 
-# Download both GStreamer source sets. Keep the module/version directories so
-# the archive is easy to audit.
-for version in "$gstreamer_128" "$gstreamer_124"; do
-    mkdir -p "$stage/gstreamer-$version"
-    for module in "${gstreamer_modules[@]}"; do
-        file="$module-$version.tar.xz"
-        download "$file" "$(source_url_for "$module" "$version")"
-        cp "$work/downloads/$file" "$stage/gstreamer-$version/$file"
-    done
+# Download the single GStreamer source set used by Windows and every Linux
+# package. Keep the module/version directory so the archive is easy to audit.
+mkdir -p "$stage/gstreamer-$gstreamer_version"
+for module in "${gstreamer_modules[@]}"; do
+    file="$module-$gstreamer_version.tar.xz"
+    download "$file" "$(source_url_for "$module" "$gstreamer_version")"
+    cp "$work/downloads/$file" "$stage/gstreamer-$gstreamer_version/$file"
 done
 
 mkdir -p "$stage/x264"
@@ -208,6 +196,7 @@ cp "$root/packaging/linux/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY
 cp "$root/packaging/windows/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY_LICENSES-windows.txt"
 cp "$root/packaging/licenses/LGPL-2.1.txt" "$stage/licenses/LICENSE-GStreamer-LGPL-2.1.txt"
 cp "$root/packaging/licenses/GPL-2.0.txt" "$stage/licenses/LICENSE-x264-GPL-2.0.txt"
+cp "$root/packaging/licenses/MIT-PipeWire.txt" "$stage/licenses/LICENSE-PipeWire-MIT.txt"
 cp "$root/packaging/licenses/BSD-2-Clause-Spout2.txt" "$stage/licenses/LICENSE-Spout2-BSD-2-Clause.txt"
 cp "$root/packaging/licenses/OFL-1.1-NotoSansJP.txt" "$stage/licenses/LICENSE-NotoSansJP-OFL-1.1.txt"
 cp "$root/crates/ui/assets/fonts/OFL.txt" "$stage/licenses/OFL.txt"
@@ -219,16 +208,15 @@ VRC Stream Recorder ${app_version} - corresponding source
 This archive contains the source code for the third-party components that are
 redistributed in the release packages:
 
-  GStreamer ${gstreamer_128} (Windows installer; source for the bundled
-  GStreamer runtime and plugins)
-  GStreamer ${gstreamer_124} (Linux AppImage and tar.gz; source for the bundled
-  GStreamer runtime and plugins)
+  GStreamer ${gstreamer_version} (Windows installer and every Linux package;
+  source for the bundled GStreamer runtime and plugins)
   x264 (the GPL H.264 encoder used through the x264enc GStreamer plugin)
 
 The application source is published separately as
 VRCStreamRecorder-${app_version}-source.tar.gz. The application is licensed
 under GPL-3.0-or-later. GStreamer is LGPL-2.1-or-later unless a module states
-otherwise. x264 is GPL-2.0-or-later.
+otherwise. x264 is GPL-2.0-or-later. PipeWire and the PipeWire GStreamer
+plugin are MIT licensed.
 
 The source archives are the upstream release tarballs. Their SHA-256 values are
 recorded in SHA256SUMS inside this archive. The license texts shipped with the
@@ -261,15 +249,13 @@ components distributed in its packages:
       The application source at the release tag.
 
   third-party-source.tar.gz
-      GStreamer ${gstreamer_128} source (Windows installer)
-      GStreamer ${gstreamer_124} source (Linux AppImage/tar.gz)
+      GStreamer ${gstreamer_version} source (Windows and all Linux packages)
       x264 source
       License texts
 
 The application is GPL-3.0-or-later. GStreamer is LGPL-2.1-or-later unless a
-module states otherwise. x264 is GPL-2.0-or-later. The deb and Arch packages use
-the distribution's GStreamer and do not redistribute it; their source is
-available from the distribution.
+module states otherwise. x264 is GPL-2.0-or-later. The Linux packages bundle
+GStreamer and do not use a distribution GStreamer runtime.
 
 The archives are also available from this GitHub release. If you received a
 binary without the source archive, open an issue at

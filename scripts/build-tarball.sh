@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Build the portable tar.gz with the same bundled runtime as the AppImage.
+# Build the portable tar.gz with the same bundled GStreamer 1.28.8 runtime as
+# the AppImage. Release builds require GSTREAMER_PREFIX.
 
 set -euo pipefail
 
