@@ -28,7 +28,12 @@ VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 
 
 ## クイックスタート（Linux）
 
-### 1. 依存関係
+### 1. 依存関係（ソースからビルドする場合）
+
+配布パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 と
+必要なプラグインを同梱しているため、利用者が GStreamer を別途導入する必要は
+ありません。以下の開発パッケージは、リポジトリからソースをビルドする場合に
+必要です。
 
 Ubuntu 24.04 LTS:
 
@@ -69,9 +74,11 @@ sudo pacman -S --needed \
 
 VAAPI を使う場合は `gst-plugin-va` も追加してください（任意）。
 
-Plan 3 で提供予定のパッケージ版（deb / AppImage / Arch pkg）では、GStreamer を
-別途手動でインストールする必要はない想定です。現時点ではパッケージは未提供
-です。詳細は [Linux セットアップ](docs/setup/linux.md) を参照してください。
+Plan 3 の Linux パッケージ（deb / AppImage / tar.gz / Arch）は、すべて
+GStreamer 1.28.8 の private runtime を同梱します。GStreamer のシステム
+パッケージへの依存はありません。PipeWire デーモン、GPU ドライバー、
+X11 / Wayland / GL はホスト提供です。詳細は
+[Linux セットアップ](docs/setup/linux.md) を参照してください。
 
 ### 2. ビルドと起動
 
@@ -164,11 +171,17 @@ cargo run -p vrc-app --features test-source -- --test-source
 
 | 形態 | ファイル | 導入 |
 |---|---|---|
-| Ubuntu 24.04 deb | `VRCStreamRecorder-<version>-linux-x86_64.deb` | `sudo apt install ./VRCStreamRecorder-*.deb` |
-| AppImage | `VRCStreamRecorder-<version>-linux-x86_64.AppImage` | `chmod +x` して実行 |
-| tar.gz | `VRCStreamRecorder-<version>-linux-x86_64.tar.gz` | 展開して `VRCStreamRecorder/vrc-stream-recorder` |
-| Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst` |
+| Ubuntu 24.04 deb | `VRCStreamRecorder-<version>-linux-x86_64.deb` | `sudo apt install ./VRCStreamRecorder-*.deb`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は `/usr/bin/vrc-stream-recorder` wrapper |
+| AppImage | `VRCStreamRecorder-<version>-linux-x86_64.AppImage` | `chmod +x` して実行。GStreamer 1.28.8 を同梱 |
+| tar.gz | `VRCStreamRecorder-<version>-linux-x86_64.tar.gz` | 展開して `VRCStreamRecorder/vrc-stream-recorder`。GStreamer 1.28.8 を同梱 |
+| Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は wrapper |
 | Windows 11 | `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` | 実行（ユーザー単位、管理者不要） |
+
+Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 30〜35 MB
+程度です（GStreamer 1.28.8 とプラグインを含む）。実際のサイズはリリース
+資産で確認してください。どの Linux パッケージも GStreamer のシステム
+パッケージを要求しません。PipeWire デーモン、GPU ドライバー、
+X11 / Wayland / GL はホストに必要です。
 
 各リリースには `SHA256SUMS`、`latest.json`、`latest.json.sig`、
 `update-public-key.txt`、アプリと第三者の対応ソースが含まれます。ダウンロード
@@ -183,9 +196,9 @@ cargo run -p vrc-app --features test-source -- --test-source
 
 - **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
   ません（要件 §15 からの逸脱）。
-- Ubuntu 24.04 の GStreamer 1.24 には Vulkan Video (`vulkanh264enc`) が
-  ありません。Vulkan Video は GStreamer 1.28 以降かつ対応ドライバの環境でのみ
-  候補になります。
+- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Vulkan Video
+  (`vulkanh264enc`) は同梱されますが、実際に使えるかは GPU とドライバーに
+  依存します。利用できない場合は `x264` または `va` を明示してください。
 - ハードウェア encoder の実録画は GPU / ドライバ依存です。自動モードで
   失敗する場合は `x264` を明示してください。
 - ログファイルは作成しません。診断情報はメモリ上に保持し、設定画面から

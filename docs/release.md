@@ -29,7 +29,7 @@
 | マニフェスト署名 | `latest.json.sig` |
 | 全資産の SHA-256 | `SHA256SUMS` |
 | 更新署名の公開鍵 | `update-public-key.txt` |
-| ライセンス | `LICENSE`, `THIRD_PARTY_LICENSES-linux.txt`, `THIRD_PARTY_LICENSES-windows.txt`, `LICENSE-GStreamer-LGPL-2.1.txt`, `LICENSE-x264-GPL-2.0.txt`, `LICENSE-Spout2-BSD-2-Clause.txt`, `LICENSE-NotoSansJP-OFL-1.1.txt`, `OFL.txt` |
+| ライセンス | `LICENSE`, `THIRD_PARTY_LICENSES-linux.txt`, `THIRD_PARTY_LICENSES-windows.txt`, `LICENSE-GStreamer-LGPL-2.1.txt`, `LICENSE-x264-GPL-2.0.txt`, `LICENSE-PipeWire-MIT.txt`, `LICENSE-Spout2-BSD-2-Clause.txt`, `LICENSE-NotoSansJP-OFL-1.1.txt`, `OFL.txt` |
 
 Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` のような
 プレリリース版はパッケージ名だけ `0.1.1_test` になります。`latest.json` の
@@ -108,11 +108,15 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
 3. GitHub Actions の `release` ワークフローが次を実行します。
 
    - `version`: タグ / 手動入力の検証、`UPDATE_PUBLIC_KEY` の存在確認
+   - `gstreamer-linux`: Ubuntu 24.04 で GStreamer 1.28.8 の portable prefix
+     (`gstreamer-1.28.8-linux-x86_64.tar.xz`) をビルドし、成果物にアップロード
    - `windows`: GStreamer 1.28.8 の導入、リリースビルド、ステージング、
      `--check`、Inno Setup、任意のコード署名、サイレントインストール試験
-   - `linux`: deb / AppImage / tar.gz のビルドと `--check`
-   - `arch`: チェックアウトしたコミットから `makepkg`、`pacman -U`、
-     `--check`
+   - `linux`: prefix を展開して `GSTREAMER_PREFIX` を設定し、deb / AppImage /
+     tar.gz をビルド。private wrapper の `--check`、`ldd`、パッケージ
+     メタデータを検証
+   - `arch`: prefix を展開して `GSTREAMER_PREFIX` を設定し、チェックアウトした
+     コミットから `makepkg`。private wrapper の `--check` とメタデータを検証
    - `publish`: 資産の検証、アプリ / 第三者ソースの収集、`latest.json` の
      生成、Ed25519 署名、SHA-256、下書きリリースへのアップロード、
      アップロード結果の照合、公開
@@ -121,6 +125,14 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
    から公開します。署名検証、`latest.json` のハッシュ / サイズ検証、
    `sha256sum -c SHA256SUMS` のいずれかが失敗した場合、そのリリースは
    公開されません。
+
+`gstreamer-linux` ジョブは Ubuntu 24.04 で
+`scripts/build-gstreamer-linux.sh` を実行し、GStreamer 1.28.8 prefix を
+`gstreamer-1.28.8-linux-x86_64.tar.xz` として保存します。Linux の
+deb / AppImage / tar.gz / Arch ジョブはこの artifact を展開して
+`GSTREAMER_PREFIX` に設定します。ローカル開発でホストの 1.28.8 を使う場合は
+明示的に `GSTREAMER_PREFIX=/usr` を設定できますが、それは dev build であり
+Ubuntu 24.04 の受け入れではありません。
 
 5. 公開後、リリースページで次を確認します。
 
@@ -230,9 +242,13 @@ GitHub Actions を使わない場合も、同じ順序で作れます。
 
 ```bash
 # 1. パッケージをビルドする（各スクリプトは cargo build を含む）
+#    GStreamer 1.28.8 prefix は CI の gstreamer-linux ジョブ、または
+#    scripts/build-gstreamer-linux.sh で用意し、GSTREAMER_PREFIX を設定する。
+export GSTREAMER_PREFIX=/path/to/gstreamer-1.28.8
 ./scripts/build-deb.sh
 ./scripts/build-appimage.sh
 VRC_SKIP_BUILD=1 ./scripts/build-tarball.sh
+./scripts/check-linux-packages.sh --all dist
 # Windows は scripts/stage-windows.ps1 -> scripts/build-installer.ps1
 # Arch は packaging/arch/PKGBUILD を release commit から makepkg
 
@@ -260,19 +276,18 @@ gh release edit v0.1.0 --draft=false --latest
 
 ## 6. GPL 対応ソースとライセンス
 
-アプリ本体は GPL-3.0-or-later です。Windows インストーラーは GStreamer
-1.28.8 を、Linux AppImage / tar.gz は GStreamer 1.24.2 を同梱します。x264 は
-`x264enc` として使います。deb と Arch パッケージはディストリビューションの
-GStreamer を使い、GStreamer 自体を再配布しません。
+アプリ本体は GPL-3.0-or-later です。Windows インストーラーとすべての Linux
+パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を同梱します。
+x264 は `x264enc` として使います。Linux パッケージは GStreamer のシステム
+ランタイムに依存しません。
 
-`scripts/collect-third-party-source.sh` は次を `third-party-source.tar.gz` に
-まとめ、`SOURCE-OFFER.txt` を出力します。
+`scripts/collect-third-party-source.sh` は次の 1 組を
+`third-party-source.tar.gz` にまとめ、`SOURCE-OFFER.txt` を出力します。
 
 - GStreamer 1.28.8 の `gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
   `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav`
-- GStreamer 1.24.2 の同じ 6 モジュール
 - x264 の stable ソース
-- ライセンス全文
+- ライセンス全文（GStreamer LGPL、x264 GPL、PipeWire MIT、FDK AAC など）
 
 ```bash
 # ダウンロードせずに対象 URL を確認する

@@ -32,10 +32,11 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 - トレイ / 通知 / 設定ウィンドウの実デスクトップ確認は未実施（ヘッドレス環境）
 - 実 VRChat の OSC 送受信は未確認。OSC はローカル UDP とコントローラの
   自動テストで確認
-- Plan 3 の Linux パッケージ（deb / AppImage / tar.gz）は開発ホスト
-  (Arch Linux, GStreamer 1.28.8) でビルドし、展開したバイナリの `--check` を
-  確認した。Ubuntu 24.04 / GStreamer 1.24 の CI ビルド、apt / pacman による
-  実インストール、Arch pkg、Windows インストーラーは未実行
+- Plan 3 の Linux パッケージ（deb / AppImage / tar.gz / Arch）は開発ホスト
+  (CachyOS / Arch Linux, GStreamer 1.28.8) の prefix を同梱してビルドし、
+  private wrapper / AppRun の `--check` を確認した。Ubuntu 24.04 CI の
+  GStreamer prefix ビルド、apt / pacman による実インストール、クリーンな
+  Ubuntu 環境での録画は未実行
 - GitHub Actions のリリースワークフローは定義済みだが、この環境では実行して
   いない。Windows / AMD 実機もない
 
@@ -64,7 +65,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 18 | 第二インスタンス起動時に設定画面がフォーカスされる | ◐ | `crates/ipc` の `second_bind_reports_already_running` などと `app_shell` の IPC / フォーカスフラグテストで確認。実デスクトップのウィンドウフォーカスは未確認 | Plan 2 |
 | 19 | 録画中の終了時にファイルが確定される | ◐ | `controller_start_stop::quit_while_recording_stops_with_app_exit_and_quits` で確認。実エンジンでのプロセス終了試験はなし（通常停止の確定は e2e で確認） | Plan 2 |
 | 20 | 自動起動がユーザー単位で機能し、既定はオフ | ◐ | `crates/platform-linux/src/autostart.rs` のテストで desktop entry の作成・削除・既定オフ・権限を確認。実ログイン時の起動は未確認 | Plan 2 |
-| 21 | Windows / Linux の各配布形態でインストールと起動ができる | ◐ 一部検証 | deb / AppImage / tar.gz を開発ホストでビルドし、展開したバイナリの `--check` が成功（GStreamer 1.28.8）。Ubuntu 24.04 (1.24) の deb 依存解決、apt / dpkg / pacman による実インストール、Arch pkg、Windows インストーラーは未実行。§8 | Plan 3 / 未検証 |
+| 21 | Windows / Linux の各配布形態でインストールと起動ができる | ◐ 一部検証 | deb / AppImage / tar.gz / Arch を開発ホストでビルドし、private wrapper / AppRun の `--check` が GStreamer 1.28.8・`Missing: []` で成功。パッケージメタデータに GStreamer ランタイム依存なし。Ubuntu 24.04 CI prefix、apt / dpkg / pacman による実インストール、クリーン Ubuntu での録画、Windows インストーラーは未実行。§8 | Plan 3 / 未検証 |
 | 22 | 自動更新が確認・確認付き適用・検証まで動作する | ◐ 一部検証 | `crates/updater` の署名・改ざん・チェックサム不一致テストは pass。`latest.json` の実リリース署名、ダウンロード、適用、録画ガード、実 VRChat / Windows 実機は未実行。§8 | Plan 3 / 未検証 |
 
 ## 4. 受け入れ済みの逸脱
@@ -82,11 +83,13 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
    - Plan 3 の installer は証明書 Secret が設定された場合のみ署名し、未設定なら未署名のままにする。
    - 自動更新の Ed25519 署名は Plan 3 の必須要件。
 
-3. **Linux GStreamer 1.24 に Vulkan Video なし**
-   - Ubuntu 24.04 の GStreamer 1.24 には `vulkanh264enc` がない。
-   - Vulkan Video は GStreamer 1.28 以降かつ対応ドライバの環境（Arch など）で
-     のみ自動選択の候補になる。
-   - Ubuntu では VAAPI (`vah264enc`) または CPU (`x264enc`) を使う。
+3. **Linux Vulkan Video はドライバー依存**
+   - すべての Linux パッケージが GStreamer 1.28.8 を同梱し、
+     `vulkanh264enc` 要素を含む。
+   - 実際に利用できるかは GPU / Vulkan ドライバーに依存する。利用できない
+     場合は VAAPI (`vah264enc`) または CPU (`x264enc`) を使う。
+   - パッケージ版は GStreamer のシステムランタイムに依存しない。PipeWire
+     デーモン、GPU ドライバー、X11 / Wayland / GL はホスト提供。
 
 4. **配布・更新は実装済み・CI 定義済み、実リリースは未実施**
    - deb / AppImage / tar.gz / Arch pkg、Windows インストーラー、Ed25519
@@ -115,8 +118,8 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 - 各配布形態の実インストールと起動（apt / dpkg / pacman / Inno Setup）
 - GitHub Actions のリリース実行と `latest.json.sig` / `SHA256SUMS` の実検証
 - 実リリースからの自動更新、確認付き適用、録画中の適用ガード
-- Arch pkg、Windows インストーラー、Ubuntu 24.04 (GStreamer 1.24) の
-  AppImage / tar.gz
+- Arch pkg、Windows インストーラー、Ubuntu 24.04 CI の GStreamer prefix を
+  使った AppImage / tar.gz / deb
 
 ## 6. 判定
 
@@ -221,9 +224,9 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 | 項目 | 方法 | 状態 | 根拠・備考 |
 |---|---|---|---|
 | リリースワークフロー（タグ / 手動） | `release.yml` の構文・ジョブ定義をレビュー | ○ 定義済み・未実行 | `.github/workflows/release.yml`。GitHub Actions は未実行 |
-| Linux パッケージのビルドと `--check` | deb / AppImage / tar.gz を開発ホストでビルドし、展開したバイナリを実行 | ◐ 一部検証 | AppImage / tar.gz / deb 展開バイナリの `--check` が GStreamer 1.28.8 で成功。録画は未実行 |
-| Ubuntu 24.04 / GStreamer 1.24 のパッケージ | CI の Ubuntu 24.04 ジョブ、apt 依存解決、`--check` | ○ 定義済み・未実行 | CI は未実行。開発ホストは Arch / 1.28.8 のため 1.24 同梱の確認ではない |
-| Arch Linux パッケージ | `makepkg`、`pacman -U`、`--check` | ○ 定義済み・未実行 | `packaging/arch/PKGBUILD` と CI 定義のみ。ローカル makepkg は未実行 |
+| Linux パッケージのビルドと private runtime | deb / AppImage / tar.gz / Arch を開発ホストでビルドし、private wrapper / AppRun を実行 | ◐ 一部検証 | 4 形態の `--check` が GStreamer 1.28.8・`Missing: []` で成功。`ldd` は `/opt`/AppDir を指し、deb/Arch メタデータに GStreamer ランタイム依存なし。録画は未実行 |
+| Ubuntu 24.04 CI の GStreamer 1.28.8 prefix | CI の `gstreamer-linux` ジョブ、Qt/ビルド依存、`gst-inspect` 検証 | ○ 定義済み・未実行 | CI は未実行。開発ホストの 1.28.8 prefix を同梱した dev build のみ |
+| Arch Linux パッケージ | `makepkg`、`pacman -U`、private wrapper `--check` | ◐ 一部検証 | 開発ホストで makepkg し、展開したパッケージの private wrapper `--check` が成功。`pacman -U` は未実行 |
 | Windows インストーラー | Inno Setup、サイレントインストール / アンインストール、`--check` | ○ 定義済み・未実行 | `packaging/windows/installer.iss`、`scripts/build-installer.ps1`、`scripts/test-installer.ps1`。Windows 実行なし |
 | `latest.json` の生成 | 5 資産から SHA-256 / size を生成し、`--check` で照合 | ◐ 一部検証 | `scripts/make-latest-json.sh` をローカルのダミー資産で確認。実リリース資産では未実行 |
 | Ed25519 署名 | `xtask sign-manifest` / `verify-manifest`、改ざん拒否 | ◐ 一部検証 | 単体テストとローカルの一時鍵で署名・検証・改ざん拒否を確認。実 Secret では未実行 |
@@ -232,9 +235,9 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 | 更新のダウンロード | 一時ファイル、SHA-256、サイズ、失敗時の削除 | ◐ 一部検証 | `update_client` のテスト。実リリースの大容量資産は未確認 |
 | 更新の適用（Windows / AppImage / deb / Arch / tar） | 各 `UpdateApplier` と実リリース | — 未実施 | D8 の適用実装と実リリースで確認する。本受け入れでは未実行 |
 | 録画中の更新ガード | 録画開始 → 更新 → 停止後に適用 | — 未実施 | D8 の録画ガード。実機で未確認 |
-| GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8 / 1.24.2 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
+| GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
 | アプリの対応ソース | `git archive` で `VRCStreamRecorder-<version>-source.tar.gz` を生成 | ○ 定義済み・未実行 | `release.yml` の publish ジョブ。ローカルでは未生成 |
-| ライセンス添付 | `LICENSE`、GStreamer LGPL、x264 GPL、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージには既に同梱。リリース資産としての添付は CI 定義のみ |
+| ライセンス添付 | `LICENSE`、GStreamer LGPL、x264 GPL、PipeWire MIT、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージには既に同梱。リリース資産としての添付は CI 定義のみ |
 | コード署名 | `signtool` は証明書 Secret がある場合だけ | — 対象外（逸脱） | 既定は未署名。署名済みとは記載しない |
 | ドライラン | `workflow_dispatch`、`publish=false`、成果物を取得 | — 未実施 | 実ワークフロー未実行 |
 | 実リリースからの更新 | 旧版 → 新版、確認ダイアログ、再起動 | — 未実施 | Windows / Linux 実機で未確認 |
@@ -242,9 +245,11 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 
 ### 8.1 この環境で確認したこと
 
-- Linux 開発ホスト（Arch Linux、GStreamer 1.28.8）で、既存の `dist/` に
-  ある AppImage / tar.gz / deb のバイナリを展開し、`--check` が終了コード 0
-  になることを確認しました。
+- Linux 開発ホスト（CachyOS / Arch Linux、GStreamer 1.28.8）で、deb /
+  AppImage / tar.gz / Arch の dev build を作成し、private wrapper / AppRun の
+  `--check` が `GStreamer: 1.28.8`・`Missing: []` で終了コード 0 になることを
+  確認しました。`ldd` は GStreamer を private runtime に解決し、deb / Arch の
+  メタデータに GStreamer ランタイム依存はありません。
 - `scripts/acceptance-linux.sh --check-only` が `--check` を実行して成功する
   ことを確認しました。
 - `scripts/make-latest-json.sh` の生成・照合と、`vrc-xtask` の一時鍵による
@@ -255,9 +260,10 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 ### 8.2 この環境で確認していないこと
 
 - GitHub Actions の `release` ワークフロー実行、下書きリリース、資産照合。
-- Ubuntu 24.04 の GStreamer 1.24 を使った AppImage / tar.gz / deb のビルドと
-  実行、apt による依存解決。
-- Arch pkg の `makepkg` / `pacman -U`、Windows インストーラーの実行。
+- Ubuntu 24.04 の `gstreamer-linux` CI ジョブによる GStreamer 1.28.8 prefix
+  のビルドと、その prefix を使った deb / AppImage / tar.gz / Arch のビルド。
+- クリーンな Ubuntu 24.04 への apt / dpkg インストール、`--check`、録画。
+- Arch pkg の `pacman -U`、Windows インストーラーの実行。
 - 実 `latest.json` の署名、`SHA256SUMS` の実資産照合、GitHub Releases からの
   更新確認。
 - 自動更新の適用、録画中の適用ガード、Windows / AMD 実機のすべて。

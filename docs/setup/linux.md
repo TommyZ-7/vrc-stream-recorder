@@ -23,7 +23,7 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 | 通知 | libnotify 対応の通知デーモン |
 | VRChat | Steam 版 VRChat、GE-Proton 11 系 |
 | 映像ブリッジ | メンテナンス済みの Spout2PW |
-| GStreamer | 1.24 以降（deb / Arch はシステム、AppImage / tar.gz は同梱） |
+| GStreamer | 1.28.8（deb / AppImage / tar.gz / Arch のすべてに同梱。別途導入不要） |
 
 アプリは GStreamer の次の要素を使います。
 
@@ -48,10 +48,10 @@ CPU フォールバックの `x264enc` は必須です。ハードウェア enco
 生成します。実リリースはまだ実行していないため、以下は提供時のコマンドです。
 
 ```bash
-# deb（GStreamer / PipeWire などは apt の依存として導入）
+# deb（アプリと GStreamer 1.28.8 は /opt/vrc-stream-recorder/ に導入）
 sudo apt install ./VRCStreamRecorder-<version>-linux-x86_64.deb
 
-# AppImage（GStreamer 1.24 を同梱）
+# AppImage（GStreamer 1.28.8 を同梱）
 chmod +x VRCStreamRecorder-<version>-linux-x86_64.AppImage
 ./VRCStreamRecorder-<version>-linux-x86_64.AppImage
 
@@ -59,7 +59,7 @@ chmod +x VRCStreamRecorder-<version>-linux-x86_64.AppImage
 tar -xzf VRCStreamRecorder-<version>-linux-x86_64.tar.gz
 ./VRCStreamRecorder/vrc-stream-recorder
 
-# Arch pkg（システムの GStreamer 1.28 を使う）
+# Arch pkg（アプリと GStreamer 1.28.8 を /opt/vrc-stream-recorder/ に導入）
 sudo pacman -U vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst
 ```
 
@@ -69,11 +69,18 @@ sudo pacman -U vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst
 sha256sum -c SHA256SUMS
 ```
 
-Ubuntu 24.04 の GStreamer は 1.24 系です。deb はシステムの GStreamer を
-使います。AppImage / tar.gz はビルドホストの GStreamer 1.24 を同梱する
-想定です。CI での 1.24 ビルドと apt 依存解決は未実行です。
+どの Linux パッケージも GStreamer 1.28.8 と必要なプラグインを同梱し、
+`gstreamer*` / `gst-plugins-*` / `gst-plugin-*` のシステムパッケージを
+要求しません。deb / Arch は `/opt/vrc-stream-recorder/` の private runtime を
+`/usr/bin/vrc-stream-recorder` wrapper から起動します。PipeWire デーモン、
+GPU ドライバー、X11 / Wayland / GL はホスト提供です。パッケージサイズの目安は
+30〜35 MB です。
 
 ### ソースからビルドする場合
+
+配布パッケージは GStreamer を同梱しますが、リポジトリからビルドする場合は
+開発パッケージが必要です。アプリは GStreamer 1.24 API でビルドし、同梱の
+1.28.8 ランタイムでも動作します。
 
 ビルドとテストに必要な開発パッケージを入れます。
 
@@ -130,15 +137,10 @@ sudo apt install gnome-shell-extension-appindicator
 
 ## 3. Arch Linux
 
-Arch のシステム GStreamer は 1.28 系です。配布パッケージは GStreamer と
-PipeWire を依存として導入します（実リリースは未実行）。
+配布パッケージは GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱し、
+GStreamer のシステムパッケージを要求しません（実リリースは未実行）。
 
 ```bash
-sudo pacman -S --needed \
-  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-  gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
-  wireplumber libnotify
-
 # 配布パッケージを使う場合
 sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst
 ```
@@ -277,10 +279,10 @@ root でアプリを起動しないでください。設定ファイルは
 
 | 形態 | 内容（実リリースは未検証） |
 |---|---|
-| deb | Ubuntu 24.04 LTS 向け。システムの GStreamer 1.24 を使い、apt が依存を導入する。 |
-| AppImage | GStreamer 1.24 と必要プラグインを同梱する。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
-| tar.gz | AppImage 相当の portable 構成。展開して実行ファイルを起動する。 |
-| Arch pkg | システムの GStreamer 1.28 を使い、依存として導入する。`pacman -U` で導入。 |
+| deb | Ubuntu 24.04 LTS 向け。アプリと GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱。`/usr/bin` wrapper から起動。GStreamer のシステム依存なし。 |
+| AppImage | GStreamer 1.28.8 と必要プラグインを同梱する。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
+| tar.gz | AppImage 相当の portable 構成。同じ GStreamer 1.28.8 runtime を同梱。展開して実行ファイルを起動する。 |
+| Arch pkg | アプリと GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱し、`/usr/bin` wrapper を置く。GStreamer のシステム依存なし。`pacman -U` で導入。 |
 
 自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
 `latest.json` を確認し、Ed25519 署名と資産の SHA-256 を検証します。適用前に
@@ -296,10 +298,10 @@ chmod +x VRCStreamRecorder-*.AppImage
 ./VRCStreamRecorder-*.AppImage --appimage-extract-and-run
 ```
 
-Ubuntu 24.04 の GStreamer 1.24 には **Vulkan Video (`vulkanh264enc`) が
-ありません**。Ubuntu では VAAPI (`vah264enc`) か CPU (`x264enc`) を使います。
-Vulkan Video は GStreamer 1.28 以降かつ対応ドライバの環境（Arch など）でのみ
-自動選択の候補になります。
+GStreamer 1.28.8 には **Vulkan Video (`vulkanh264enc`)** が含まれますが、
+実際に利用できるかは GPU とドライバーに依存します。Ubuntu 24.04 でも
+VAAPI (`vah264enc`) または CPU (`x264enc`) を使えます。Vulkan Video が
+動作しない場合は設定で `x264` または `va` を明示してください。
 
 ## 10. `--check` で環境を確認する
 
@@ -323,17 +325,18 @@ PipeWire video: spout2pw-VRCSender1 (Spout2PW VRCSender1)
 PulseAudio mic: Ryzen HD Audio Controller Digital Microphone
 ```
 
-- `Missing` が空なら必須要素は揃っています。空でない場合は不足要素を
-  インストールしてください。`pulsesrc` が不足する場合は Ubuntu では
-  `gstreamer1.0-pulseaudio`、Arch では `gst-plugins-good` を確認してください。
+- `Missing` が空なら必須要素は揃っています。パッケージ版は private
+  GStreamer 1.28.8 runtime を使うため、システムの GStreamer パッケージを
+  追加する必要はありません。ソースから実行している場合だけ、不足要素に
+  応じて開発パッケージを確認してください。
 - `Optional` はハードウェア encoder など任意の要素です。空でなくても
   録画できます。
 - `Encoders` に `x264enc` があれば CPU フォールバックできます。
-- `AAC` が `none` の場合は AAC encoder がありません。
-  `gstreamer1.0-plugins-bad` / `gstreamer1.0-plugins-ugly` などを確認して
-  ください。
+- `AAC` が `none` の場合は AAC encoder がありません。パッケージ版では
+  同梱 runtime の破損を疑い、再インストールしてください。ソース実行では
+  `gstreamer1.0-plugins-bad` などを確認してください。
 - `PipeWire video: none` は VRChat のカメラが起動していないか、Spout2PW が
-  ノードを公開していません。
+  ノードを公開していません。PipeWire デーモンはホスト提供です。
 - `PulseAudio mic: none` は既定の入力デバイスが見つかっていません。
 
 必須要素が欠けている場合は終了コード 1、揃っていれば 0 です。`--check` は
@@ -366,9 +369,11 @@ cargo test -p vrc-app --test end_to_end_linux -- --test-threads=1
 ## 12. 制限事項
 
 - **SDR のみ**です。HDR 入力は録画開始に失敗し、トーンマッピングは行いません。
-- Linux の GStreamer 1.24 (Ubuntu 24.04) では Vulkan Video を使えません。
+- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Vulkan Video は
+  要素として含まれますが、GPU / ドライバーが対応しない場合は利用できません。
 - ハードウェア encoder の実録画は環境依存です。自動モードで失敗する場合は
-  `x264` を明示してください。
+  `x264` を明示してください。PipeWire デーモン、GPU ドライバー、
+  X11 / Wayland / GL はホスト提供です。
 - ログファイルは作成しません。診断情報はメモリ上のリングバッファに保持され、
   設定画面から確認・コピーできます。`--debug` を付けると stderr にも出力します。
 - Proton-RTSP は非対応です。
