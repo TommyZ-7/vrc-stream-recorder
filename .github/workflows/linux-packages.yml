@@ -246,14 +246,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          version="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          if [[ -z "$version" ]]; then
+            echo "error: could not read the application version from Cargo.toml" >&2
+            exit 1
+          fi
           work=/tmp/archpkg
           rm -rf "$work"
           mkdir -p "$work"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          (cd "$GITHUB_WORKSPACE" && tar --exclude=.git -czf "$work/vrc-stream-recorder-0.1.0.tar.gz" \
-            --transform "s,^\\./,vrc-stream-recorder-0.1.0/," .)
+          (cd "$GITHUB_WORKSPACE" && tar --exclude=.git -czf "$work/vrc-stream-recorder-${version}.tar.gz" \
+            --transform "s,^\\./,vrc-stream-recorder-${version}/," .)
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
-          sed -i "s|^source=.*|source=(\"vrc-stream-recorder-0.1.0.tar.gz\")|" "$work/PKGBUILD"
+          sed -i "s|^source=.*|source=(\"vrc-stream-recorder-${version}.tar.gz\")|" "$work/PKGBUILD"
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
           chown -R builder:builder "$work"
           log="$work/makepkg.log"
@@ -269,8 +278,8 @@ jobs:
           tail -n 40 "$log"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          install -m 0644 "$work"/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst \
-            "$GITHUB_WORKSPACE/dist/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst"
+          install -m 0644 "$work"/vrc-stream-recorder-${version}-1-x86_64.pkg.tar.zst \
+            "$GITHUB_WORKSPACE/dist/vrc-stream-recorder-${version}-1-x86_64.pkg.tar.zst"
 
       - name: Verify private runtime and metadata
         shell: bash
@@ -288,5 +297,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: arch-package
-          path: dist/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst
+          path: dist/vrc-stream-recorder-*-1-x86_64.pkg.tar.zst
           if-no-files-found: error
