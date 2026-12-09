@@ -67,7 +67,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 20 | 自動起動がユーザー単位で機能し、既定はオフ | ◐ | `crates/platform-linux/src/autostart.rs` のテストで desktop entry の作成・削除・既定オフ・権限を確認。実ログイン時の起動は未確認 | Plan 2 |
 | 21 | Windows / Linux の各配布形態でインストールと起動ができる | ◐ 一部検証 | deb / AppImage / tar.gz / Arch を開発ホストでビルドし、private wrapper / AppRun の `--check` が GStreamer 1.28.8・`Missing: []` で成功。パッケージメタデータに GStreamer ランタイム依存なし。Ubuntu 24.04 CI prefix、apt / dpkg / pacman による実インストール、クリーン Ubuntu での録画、Windows インストーラーは未実行。§8 | Plan 3 / 未検証 |
 | 22 | 自動更新が確認・確認付き適用・検証まで動作する | ◐ 一部検証 | `crates/updater` の署名・改ざん・チェックサム不一致テストは pass。`latest.json` の実リリース署名、ダウンロード、適用、録画ガード、実 VRChat / Windows 実機は未実行。§8 | Plan 3 / 未検証 |
-| 23 | VRChat 音声の取得先をアプリ単体 / システム全体から選択できる | ◐ 一部検証 | 設定の既定値・TOML 往復、UI の取得先によるソース欄ロック、コントローラが `system` / `auto` を渡すことを単体テストで確認。Linux は `pulsesrc device="@DEFAULT_MONITOR@"` の構築と `pw-dump` 非依存も確認。実システム音声の録音は未確認 | ◐ Windows はエンドポイントループバックのプロパティとプロセス非依存を単体テストで確認。実音声は未確認 |
+| 23 | VRChat 音声の取得先をアプリ単体 / システム全体から選択できる | ◐ 一部検証 | 設定の既定値・TOML 往復、UI の取得先によるソース欄ロック、コントローラと分割録画が `system_audio` を保持することを単体テストで確認。Linux は `pulsesrc device="@DEFAULT_MONITOR@"` の構築と `pw-dump` 非依存も確認。実システム音声の録音は未確認 | Plan 2 / ◐ Windows はエンドポイントループバックと既定出力の probe を単体テストで確認。実音声は未確認 |
 
 ## 4. 受け入れ済みの逸脱
 
@@ -177,7 +177,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | adapter LUID の一致（VRChat と AMF） | — | — | — 未検証 | Windows グラフィックス設定、`--check` |
 | AMF (`amfh264enc`) で H.264 High 1920x1080 60 fps | — | — | — 未検証 | ffprobe、`--debug` の encoder ログ |
 | VRChat 音声の WASAPI プロセスループバック | — | — | — 未検証 | 実 VRChat で録画、ffprobe |
-| システム全体の WASAPI エンドポイントループバック | ○ 単体テスト定義済み | — | — 未検証 | `build_wasapi2_system_source` の `loopback=true` / `low-latency=false` / ターゲット PID なしを確認。実音声は実機で録画・ffprobe |
+| システム全体の WASAPI エンドポイントループバック | ○ 単体テスト定義済み | — | — 未検証 | `build_wasapi2_system_source` の `loopback=true` / `low-latency=false` / ターゲット PID なしと、probe の既定出力エンドポイント確認をテスト。実音声は実機で録画・ffprobe |
 | マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
 | AAC 48 kHz ステレオ / fMP4 確定 | ○ `aac_factory` / 192 kbps property の単体テスト定義済み | — | — 未検証 | `crates/gstpipe/src/audio.rs` の tests、`scripts/acceptance-windows.ps1`。Windows は `mfaacenc` / `voaacenc` を候補に含む |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |

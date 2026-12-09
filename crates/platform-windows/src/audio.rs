@@ -10,9 +10,10 @@
 //! manager; COM is initialized per calling thread and released before the
 //! function returns.
 //!
-//! In system-wide mode ([`SYSTEM_AUDIO_SOURCE`]) the same element uses endpoint
-//! loopback on the default render endpoint with no target process, so every
-//! application's output is captured and VRChat does not need to be running.
+//! In system-wide mode (`AudioSourceConfig::system_audio`) the same element
+//! uses endpoint loopback on the default render endpoint with no target
+//! process, so every application's output is captured and VRChat does not need
+//! to be running. The `source` string stays a process selector in both modes.
 
 use std::ffi::OsStr;
 use std::io;
@@ -22,9 +23,7 @@ use gstreamer as gst;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use vrc_core::error::StartError;
 use vrc_platform::PlatformError;
-use vrc_platform::audio::{
-    AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, SYSTEM_AUDIO_SOURCE,
-};
+use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2,
@@ -54,11 +53,6 @@ fn normalize_source(source: &str) -> &str {
 /// Whether `source` selects automatic discovery, ignoring case.
 fn is_auto(source: &str) -> bool {
     normalize_source(source).eq_ignore_ascii_case(AUTO_SOURCE)
-}
-
-/// Whether `source` selects all system audio instead of one process.
-fn is_system_source(source: &str) -> bool {
-    source.trim().eq_ignore_ascii_case(SYSTEM_AUDIO_SOURCE)
 }
 
 /// A running VRChat process.
@@ -140,6 +134,27 @@ pub fn has_active_render_stream(pid: u32) -> Result<bool, StartError> {
         }
 
         Ok(false)
+    }
+}
+
+/// Checks that the default render endpoint exists for endpoint loopback.
+///
+/// The probe reports an unavailable source when Windows has no default output
+/// device. Actual capture failures still surface when the element starts.
+pub fn has_default_render_endpoint() -> Result<bool, StartError> {
+    let _apartment = ComApartment::init()?;
+
+    // SAFETY: COM is initialized for this thread by `ComApartment`.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|err| {
+                unavailable(format!("WASAPI device enumerator: {}", err.message()))
+            })?;
+
+        match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
     }
 }
 
@@ -318,10 +333,15 @@ impl WindowsVrchatAudio {
 
 impl AudioInput for WindowsVrchatAudio {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
-        if is_system_source(&cfg.source) {
-            // Endpoint existence is checked by the element at start; probing
-            // must not require VRChat or a captured process session.
+        if cfg.system_audio {
+            // Probing must not require VRChat or a captured process session,
+            // but it does require an output endpoint to capture.
             build_wasapi2_system_source()?;
+            if !has_default_render_endpoint()? {
+                return Err(unavailable(
+                    "system audio output: no default render endpoint",
+                ));
+            }
             return Ok(AudioProbe {
                 available: true,
                 description: "system output".to_owned(),
@@ -337,7 +357,7 @@ impl AudioInput for WindowsVrchatAudio {
     }
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
-        if is_system_source(&cfg.source) {
+        if cfg.system_audio {
             return Ok(AudioSourceSpec {
                 element: build_wasapi2_system_source()?,
                 volume_db: cfg.volume_db,
@@ -812,12 +832,20 @@ mod tests {
     }
 
     #[test]
-    fn system_source_selector_is_trimmed_and_case_insensitive() {
-        assert!(is_system_source(" system "));
-        assert!(is_system_source("SYSTEM"));
-        assert!(!is_system_source(""));
-        assert!(!is_system_source("auto"));
-        assert!(!is_system_source("VRChat.exe"));
+    fn app_only_source_named_system_uses_the_process_selector() {
+        let cfg = AudioSourceConfig {
+            enabled: true,
+            source: "system".into(),
+            volume_db: 0.0,
+            system_audio: false,
+        };
+
+        let error = WindowsVrchatAudio.probe(&cfg).unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("neither `auto` nor a PID")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -850,12 +878,21 @@ mod tests {
 
         let cfg = AudioSourceConfig {
             enabled: true,
-            source: "  SYSTEM  ".into(),
+            source: "custom-app".into(),
             volume_db: -3.0,
+            system_audio: true,
         };
-        let probe = WindowsVrchatAudio.probe(&cfg).unwrap();
-        assert!(probe.available);
-        assert_eq!(probe.description, "system output");
+        match WindowsVrchatAudio.probe(&cfg) {
+            Ok(probe) => {
+                assert!(probe.available);
+                assert_eq!(probe.description, "system output");
+            }
+            Err(StartError::AudioUnavailable(detail)) => assert_eq!(
+                detail, "system audio output: no default render endpoint",
+                "a missing endpoint is the only expected probe failure"
+            ),
+            Err(other) => panic!("unexpected probe error: {other:?}"),
+        }
 
         let spec = WindowsVrchatAudio.build_src(&cfg).unwrap();
         assert_eq!(spec.name, "system");
@@ -866,6 +903,33 @@ mod tests {
         assert!(!spec.element.property::<bool>("low-latency"));
         if spec.element.has_property("loopback-target-pid") {
             assert_eq!(spec.element.property::<u32>("loopback-target-pid"), 0);
+        }
+    }
+
+    #[test]
+    fn system_probe_requires_a_default_render_endpoint() {
+        if !wasapi2_available() {
+            eprintln!("skipping: wasapi2src is not installed");
+            return;
+        }
+
+        let cfg = AudioSourceConfig {
+            enabled: true,
+            source: "custom-app".into(),
+            volume_db: 0.0,
+            system_audio: true,
+        };
+        let probe = WindowsVrchatAudio.probe(&cfg);
+
+        match has_default_render_endpoint() {
+            Ok(true) => assert!(probe.unwrap().available),
+            Ok(false) => assert_eq!(
+                probe.unwrap_err(),
+                StartError::AudioUnavailable(
+                    "system audio output: no default render endpoint".to_owned()
+                )
+            ),
+            Err(other) => panic!("unexpected endpoint probe error: {other:?}"),
         }
     }
 
@@ -970,6 +1034,7 @@ mod tests {
             enabled: true,
             source: "auto".into(),
             volume_db: -6.0,
+            system_audio: false,
         };
         let spec = WindowsMicInput.build_src(&cfg).unwrap();
 
@@ -991,6 +1056,7 @@ mod tests {
             enabled: false,
             source: r"\device\...".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
         let spec = WindowsMicInput.build_src(&cfg).unwrap();
 
@@ -1148,6 +1214,7 @@ mod tests {
             enabled: true,
             source: "definitely-not-a-real-device".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
 
         let result = WindowsMicInput.probe(&cfg);
@@ -1170,6 +1237,7 @@ mod tests {
             enabled: true,
             source: "auto".into(),
             volume_db: 0.0,
+            system_audio: false,
         };
 
         let probe = WindowsMicInput.probe(&cfg).unwrap();

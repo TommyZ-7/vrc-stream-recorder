@@ -242,16 +242,19 @@ fn start_success_enters_recording_and_writes_osc_true() {
 fn vrchat_audio_source_follows_the_capture_mode_for_every_recording() {
     let mut system = Config::default();
     system.audio.vrchat_system_audio = true;
+    system.audio.vrchat_source = "custom-app".into();
     let mut h = TestHarness::with_config(system);
 
     h.controller.handle(Command::Start {
         origin: StartOrigin::Tray,
     });
-    assert_eq!(h.vrchat_audio.last_source().as_deref(), Some("system"));
+    assert_eq!(h.vrchat_audio.last_system_audio(), Some(true));
+    assert_eq!(h.vrchat_audio.last_source().as_deref(), Some("custom-app"));
     let State::Recording(session) = h.controller.snapshot().state else {
         panic!("start did not reach Recording");
     };
-    assert_eq!(session.plan.audio.vrchat_source, "system");
+    assert!(session.plan.audio.vrchat_system_audio);
+    assert_eq!(session.plan.audio.vrchat_source, "custom-app");
 
     h.controller.handle(Command::Stop {
         origin: StopOrigin::Tray,
@@ -260,20 +263,36 @@ fn vrchat_audio_source_follows_the_capture_mode_for_every_recording() {
         origin: StartOrigin::Tray,
     });
     assert_eq!(
-        h.vrchat_audio.last_source().as_deref(),
-        Some("system"),
-        "the next recording must keep the system source"
+        h.vrchat_audio.last_system_audio(),
+        Some(true),
+        "the next recording must keep system-wide capture"
     );
+    assert_eq!(h.vrchat_audio.last_source().as_deref(), Some("custom-app"));
 
     let mut app_only = TestHarness::new();
     app_only.controller.handle(Command::Start {
         origin: StartOrigin::Tray,
     });
+    assert_eq!(app_only.vrchat_audio.last_system_audio(), Some(false));
     assert_eq!(app_only.vrchat_audio.last_source().as_deref(), Some("auto"));
     let State::Recording(session) = app_only.controller.snapshot().state else {
         panic!("start did not reach Recording");
     };
+    assert!(!session.plan.audio.vrchat_system_audio);
     assert_eq!(session.plan.audio.vrchat_source, "auto");
+
+    let mut app_only_named_system = Config::default();
+    app_only_named_system.audio.vrchat_source = "system".into();
+    let mut named = TestHarness::with_config(app_only_named_system);
+    named.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert_eq!(
+        named.vrchat_audio.last_system_audio(),
+        Some(false),
+        "a source string named `system` must stay app-only"
+    );
+    assert_eq!(named.vrchat_audio.last_source().as_deref(), Some("system"));
 }
 
 #[test]

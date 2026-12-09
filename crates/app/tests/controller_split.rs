@@ -47,6 +47,7 @@ impl HarnessController {
 struct RealHarness {
     controller: HarnessController,
     video: FakeVideoInput,
+    vrchat_audio: FakeAudioInput,
     osc: FakeOsc,
     output_dir: PathBuf,
     _temp: tempfile::TempDir,
@@ -54,18 +55,22 @@ struct RealHarness {
 
 impl RealHarness {
     fn new() -> Self {
+        Self::with_config(Config::default())
+    }
+
+    fn with_config(mut config: Config) -> Self {
         vrc_gstpipe::init().unwrap();
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
         let video = FakeVideoInput::new();
+        let vrchat_audio = FakeAudioInput::new("vrchat");
         let osc = FakeOsc::default();
         let notifier = FakeNotifier::default();
         let disk = FakeDisk::with_gb(10.0);
         let paths = FakePaths::new(root);
         let output_dir = paths.default_videos_dir();
 
-        let mut config = Config::default();
         config.output.filename_template = "split".into();
         config.output.encoder = EncoderId::X264;
         config.system.disk_threshold_gb = 1;
@@ -75,7 +80,7 @@ impl RealHarness {
             config,
             paths: Box::new(paths),
             video: Box::new(video.clone()),
-            vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
+            vrchat_audio: Box::new(vrchat_audio.clone()),
             mic_audio: Box::new(FakeAudioInput::new("mic")),
             engine: Box::new(GstEngine::new().unwrap()),
             notifier: Box::new(notifier.clone()),
@@ -94,6 +99,7 @@ impl RealHarness {
         Self {
             controller,
             video,
+            vrchat_audio,
             osc,
             output_dir,
             _temp: temp,
@@ -288,6 +294,47 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     let second = assert_playable(&files[1]);
     assert_eq!(first["streams"][0]["width"], 1920);
     assert_eq!(second["streams"][0]["width"], 1280);
+}
+
+#[test]
+fn split_preserves_system_audio_mode_and_source() {
+    let mut config = Config::default();
+    config.audio.vrchat_system_audio = true;
+    config.audio.vrchat_source = "custom-app".into();
+    let mut h = RealHarness::with_config(config);
+
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert_eq!(h.vrchat_audio.last_system_audio(), Some(true));
+    assert_eq!(h.vrchat_audio.last_source().as_deref(), Some("custom-app"));
+    h.wait_for_frame();
+    h.controller.handle(Command::Tick);
+
+    h.video.change_resolution(1280, 720);
+    h.wait_for_files(2);
+    h.wait_for_frame();
+
+    assert_eq!(
+        h.vrchat_audio.last_system_audio(),
+        Some(true),
+        "the split source must keep system-wide capture"
+    );
+    assert_eq!(
+        h.vrchat_audio.last_source().as_deref(),
+        Some("custom-app"),
+        "the split source must keep the configured app selector"
+    );
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("expected Recording");
+    };
+    assert_eq!(session.split_index, 1);
+    assert!(session.plan.audio.vrchat_system_audio);
+    assert_eq!(session.plan.audio.vrchat_source, "custom-app");
+
+    h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
 }
 
 #[test]

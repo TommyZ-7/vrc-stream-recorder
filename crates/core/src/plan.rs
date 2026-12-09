@@ -23,6 +23,7 @@ use crate::config::{
 pub struct AudioPlan {
     pub vrchat_enabled: bool,
     pub mic_enabled: bool,
+    pub vrchat_system_audio: bool,
     pub vrchat_source: String,
     pub mic_source: String,
     pub vrchat_volume_db: f32,
@@ -35,6 +36,7 @@ impl AudioPlan {
         AudioPlan {
             vrchat_enabled: config.vrchat_enabled,
             mic_enabled: config.mic_enabled,
+            vrchat_system_audio: config.vrchat_system_audio,
             vrchat_source: config.vrchat_source.clone(),
             mic_source: config.mic_source.clone(),
             vrchat_volume_db: config.vrchat_volume_db,
@@ -221,6 +223,7 @@ mod tests {
         cfg.output.encoder = EncoderId::Va;
         cfg.audio.vrchat_enabled = false;
         cfg.audio.mic_enabled = true;
+        cfg.audio.vrchat_system_audio = true;
         cfg.audio.vrchat_source = "app:VRChat".into();
         cfg.audio.mic_source = "mic:1".into();
         cfg.audio.vrchat_volume_db = -6.0;
@@ -238,6 +241,7 @@ mod tests {
         assert_eq!(plan.started_at, started_at);
         assert!(!plan.audio.vrchat_enabled);
         assert!(plan.audio.mic_enabled);
+        assert!(plan.audio.vrchat_system_audio);
         assert_eq!(plan.audio.vrchat_source, "app:VRChat");
         assert_eq!(plan.audio.mic_source, "mic:1");
         assert_eq!(plan.audio.vrchat_volume_db, -6.0);

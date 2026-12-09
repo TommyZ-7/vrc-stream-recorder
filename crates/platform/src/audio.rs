@@ -17,12 +17,6 @@ use vrc_core::error::StartError;
 
 use crate::PlatformError;
 
-/// Source selector that captures all system audio instead of one application.
-///
-/// The platform audio implementation interprets this sentinel; the configured
-/// application selector is ignored while it is in effect.
-pub const SYSTEM_AUDIO_SOURCE: &str = "system";
-
 /// One audio source feeding a recording track.
 ///
 /// The struct lives in `vrc-platform` rather than `vrc-gstpipe` because the
@@ -51,6 +45,10 @@ pub struct AudioSourceConfig {
     pub source: String,
     /// Gain in decibels applied to the source.
     pub volume_db: f32,
+    /// Select the system-wide source instead of the application/device in
+    /// `source`. `source` is only the app/device selector and is not a mode
+    /// marker.
+    pub system_audio: bool,
 }
 
 /// Result of probing an audio capture source.

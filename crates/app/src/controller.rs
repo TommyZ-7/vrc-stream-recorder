@@ -25,7 +25,6 @@ use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
 use vrc_osc::OscEvent;
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
-    SYSTEM_AUDIO_SOURCE,
 };
 use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 use vrc_updater::UpdateInfo;
@@ -350,11 +349,8 @@ impl Controller {
             available as f64 / GIB as f64,
         );
 
-        let mut plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
+        let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
             .with_source_size(info.width, info.height);
-        // The plan snapshots the effective source so a resolution split keeps
-        // using the same application-only or system-wide selector.
-        plan.audio.vrchat_source = vrchat_cfg.source.clone();
 
         self.state = State::Starting(StartStep::ProbeEncoder);
         log::info!(
@@ -621,11 +617,13 @@ impl Controller {
                     audio_plan.vrchat_enabled,
                     audio_plan.vrchat_source.clone(),
                     audio_plan.vrchat_volume_db,
+                    audio_plan.vrchat_system_audio,
                 );
                 let mic_cfg = audio_source_config(
                     audio_plan.mic_enabled,
                     audio_plan.mic_source.clone(),
                     audio_plan.mic_volume_db,
+                    false,
                 );
                 let vrchat = if vrchat_cfg.enabled {
                     Some(vrchat_input.build_src(&vrchat_cfg)?)
@@ -961,15 +959,11 @@ impl Controller {
     }
 
     fn vrchat_config(&self) -> AudioSourceConfig {
-        let source = if self.config.audio.vrchat_system_audio {
-            SYSTEM_AUDIO_SOURCE.to_owned()
-        } else {
-            self.config.audio.vrchat_source.clone()
-        };
         audio_source_config(
             self.config.audio.vrchat_enabled,
-            source,
+            self.config.audio.vrchat_source.clone(),
             self.config.audio.vrchat_volume_db,
+            self.config.audio.vrchat_system_audio,
         )
     }
 
@@ -978,6 +972,7 @@ impl Controller {
             self.config.audio.mic_enabled,
             self.config.audio.mic_source.clone(),
             self.config.audio.mic_volume_db,
+            false,
         )
     }
 
@@ -998,11 +993,17 @@ impl Controller {
 }
 
 /// Audio capture settings for one source.
-fn audio_source_config(enabled: bool, source: String, volume_db: f32) -> AudioSourceConfig {
+fn audio_source_config(
+    enabled: bool,
+    source: String,
+    volume_db: f32,
+    system_audio: bool,
+) -> AudioSourceConfig {
     AudioSourceConfig {
         enabled,
         source,
         volume_db,
+        system_audio,
     }
 }
 

@@ -10,10 +10,11 @@
 //! pushed into a GStreamer `appsrc`, which the recording engine consumes like
 //! any other audio source.
 //!
-//! When the configured source is [`SYSTEM_AUDIO_SOURCE`], VRChat discovery is
+//! When [`AudioSourceConfig::system_audio`] is set, VRChat discovery is
 //! skipped and the default output monitor is captured through PulseAudio /
 //! PipeWire-Pulse (`pulsesrc device="@DEFAULT_MONITOR@"`). That mode does not
-//! require a running VRChat or a `pw-dump` playback node.
+//! require a running VRChat or a `pw-dump` playback node. The `source` string
+//! stays an application selector and is never treated as a mode marker.
 //!
 //! Application discovery reads `pw-dump`, so it works before any PipeWire
 //! object is created locally. The capture itself owns a dedicated PipeWire
@@ -37,9 +38,7 @@ use pw::proxy::ProxyT;
 use pw::spa;
 use vrc_core::error::StartError;
 use vrc_platform::CommandRunner;
-use vrc_platform::audio::{
-    AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec, SYSTEM_AUDIO_SOURCE,
-};
+use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
 
 use crate::audio::probe_device;
 use crate::video::SystemCommandRunner;
@@ -52,11 +51,6 @@ const AUTO_SOURCE: &str = "auto";
 
 /// PulseAudio / PipeWire-Pulse name for the default output monitor.
 const SYSTEM_MONITOR_DEVICE: &str = "@DEFAULT_MONITOR@";
-
-/// Whether `source` selects the system-wide monitor instead of one app.
-fn is_system_source(source: &str) -> bool {
-    source.trim().eq_ignore_ascii_case(SYSTEM_AUDIO_SOURCE)
-}
 
 /// Sample rate of the capture stream and the `appsrc` caps.
 const SAMPLE_RATE: u32 = 48_000;
@@ -294,7 +288,7 @@ impl<R: CommandRunner> LinuxVrchatInput<R> {
 
 impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
     fn probe(&self, cfg: &AudioSourceConfig) -> Result<AudioProbe, StartError> {
-        if is_system_source(&cfg.source) {
+        if cfg.system_audio {
             return probe_system_audio();
         }
 
@@ -308,7 +302,7 @@ impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
     }
 
     fn build_src(&self, cfg: &AudioSourceConfig) -> Result<AudioSourceSpec, StartError> {
-        if is_system_source(&cfg.source) {
+        if cfg.system_audio {
             return Ok(AudioSourceSpec {
                 element: build_system_source()?,
                 volume_db: cfg.volume_db,
@@ -337,15 +331,22 @@ impl<R: CommandRunner> AudioInput for LinuxVrchatInput<R> {
 
 /// Capture the default output monitor without looking for a VRChat node.
 fn probe_system_audio() -> Result<AudioProbe, StartError> {
-    probe_device(Some(SYSTEM_MONITOR_DEVICE)).map_err(|err| match err {
-        StartError::AudioUnavailable(_) => unavailable("system audio output"),
-        other => other,
-    })?;
+    probe_device(Some(SYSTEM_MONITOR_DEVICE)).map_err(system_probe_error)?;
 
     Ok(AudioProbe {
         available: true,
         description: "system audio output".to_owned(),
     })
+}
+
+/// Prefix a failed system-monitor probe with the selected source.
+fn system_probe_error(err: StartError) -> StartError {
+    match err {
+        StartError::AudioUnavailable(detail) => {
+            unavailable(format!("system audio output: {detail}"))
+        }
+        other => other,
+    }
 }
 
 /// Build the PulseAudio / PipeWire-Pulse capture of the default monitor.
@@ -1308,10 +1309,15 @@ mod tests {
     }
 
     fn config(source: &str) -> AudioSourceConfig {
+        config_with_mode(source, false)
+    }
+
+    fn config_with_mode(source: &str, system_audio: bool) -> AudioSourceConfig {
         AudioSourceConfig {
             enabled: true,
             source: source.to_owned(),
             volume_db: 0.0,
+            system_audio,
         }
     }
 
@@ -1677,7 +1683,7 @@ mod tests {
     fn system_mode_probe_skips_pw_dump() {
         let input = LinuxVrchatInput::with_runner(FakeRunner::failing());
 
-        let result = input.probe(&config("  SyStEm  "));
+        let result = input.probe(&config_with_mode("custom-app", true));
 
         assert!(
             input.runner.calls().is_empty(),
@@ -1705,7 +1711,9 @@ mod tests {
         }
 
         let input = LinuxVrchatInput::with_runner(FakeRunner::failing());
-        let spec = input.build_src(&config("system")).unwrap();
+        let spec = input
+            .build_src(&config_with_mode("custom-app", true))
+            .unwrap();
 
         assert_eq!(spec.element.factory().unwrap().name(), "pulsesrc");
         assert_eq!(
@@ -1717,6 +1725,33 @@ mod tests {
         assert!(
             input.runner.calls().is_empty(),
             "system mode must not discover VRChat nodes"
+        );
+    }
+
+    #[test]
+    fn system_probe_error_keeps_the_original_detail() {
+        let error = system_probe_error(unavailable("pulsesrc: no server"));
+
+        assert_eq!(
+            error,
+            StartError::AudioUnavailable("system audio output: pulsesrc: no server".to_owned())
+        );
+    }
+
+    #[test]
+    fn app_only_source_named_system_still_discovers_pw_dump() {
+        let input = LinuxVrchatInput::with_runner(FakeRunner::failing());
+
+        let error = input.probe(&config("system")).unwrap_err();
+
+        assert_eq!(
+            input.runner.calls(),
+            vec!["pw-dump".to_owned()],
+            "the source string must not select system-wide capture"
+        );
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("pw-dump")),
+            "unexpected error: {error:?}"
         );
     }
 

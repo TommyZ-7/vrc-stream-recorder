@@ -200,8 +200,9 @@ systemctl --user enable --now pipewire pipewire-pulse wireplumber
   専用の仮想シンク経由で VRChat の音声だけを録音します。
 - **システム全体**: PulseAudio / PipeWire-Pulse の既定出力モニターを
   `pulsesrc device="@DEFAULT_MONITOR@"` でキャプチャします。デスクトップの
-  すべての音声が VRChat 音声トラックに入り、VRChat の再生ノードや `pw-dump`
-  は不要です。VRChat を起動していなくても録音できます。
+  すべての音声が VRChat 音声トラックに入ります。システム全体の音声ソースは
+  VRChat の再生ノードや `pw-dump` を必要としません。映像の録画には VRChat
+  と Spout2PW が必要です。
 
 システム全体を使う場合も、PipeWire-Pulse（`pipewire-pulse`）と
 `gst-plugins-good` の `pulsesrc` が必要です。既定の出力先がモニターを公開

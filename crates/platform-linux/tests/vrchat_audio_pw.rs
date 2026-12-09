@@ -133,6 +133,7 @@ fn captures_vrchat_app_audio_into_a_muxed_file() {
         enabled: true,
         source: "auto".to_owned(),
         volume_db: 0.0,
+        system_audio: false,
     };
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -314,6 +315,7 @@ fn losing_vrchat_posts_an_error_on_the_capture_bus() {
         enabled: true,
         source: "auto".to_owned(),
         volume_db: 0.0,
+        system_audio: false,
     };
 
     let deadline = Instant::now() + Duration::from_secs(10);
