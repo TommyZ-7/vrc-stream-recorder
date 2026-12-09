@@ -38,8 +38,8 @@ const GSTREAMER_LIBS: &[&str] = &[
 ];
 
 const SPOUT2_SYSTEM_LIBS: &[&str] = &[
-    "d3d11", "dxgi", "d3d9", "shlwapi", "shell32", "advapi32", "version", "ole32", "oleaut32",
-    "uuid",
+    "d3d11", "dxgi", "d3d9", "shlwapi", "shell32", "user32", "advapi32", "version", "ole32",
+    "oleaut32", "uuid",
 ];
 
 fn main() {
