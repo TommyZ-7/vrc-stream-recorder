@@ -151,7 +151,11 @@ check_no_fakeroot() {
         fail "$label: libfakeroot leaked into the private runtime"
         return 1
     fi
-    pass "$label: no libfakeroot in the private runtime"
+    if find "$libdir" -maxdepth 1 \( -name 'libvulkan.so*' -o -name 'libmvec.so*' \) -print -quit | grep -q .; then
+        fail "$label: host-provided libvulkan/libmvec leaked into the private runtime"
+        return 1
+    fi
+    pass "$label: no libfakeroot/libvulkan/libmvec in the private runtime"
 }
 
 check_private_elf_closure() {
