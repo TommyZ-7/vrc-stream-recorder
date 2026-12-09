@@ -245,7 +245,7 @@ VRChat: VRChat.exe (PID 1234) audio session active
 - `Optional` は任意のハードウェア要素です。`amfh264enc` が `Encoders` に
   出ていれば AMF を利用できます。
 - `AAC` は利用可能な AAC encoder を `aacenc` → `mfaacenc` → `fdkaacenc` →
-  `voaacenc` → `avenc_aac` の優先順で表示します。Windows の公式 GStreamer
+  `voaacenc` の優先順で表示します。Windows の公式 GStreamer
   では通常 `mfaacenc` です。アプリは 192 kbps / 48 kHz ステレオ / AAC-LC を
   設定します。`mfaacenc` では `bitrate` (guint, bits/sec) に 192000 を設定し、
   AAC-LC は出力 caps の `base-profile=lc` で固定されます。`none` の場合は

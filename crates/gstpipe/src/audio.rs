@@ -481,7 +481,6 @@ fn configure_aac_encoder(element: &gst::Element, factory: &str) -> Result<(), St
     match factory {
         "aacenc" => set_encoder_property_from_str_if_present(element, "profile", "lc"),
         "fdkaacenc" => set_encoder_property_from_str_if_present(element, "rate-control", "cbr"),
-        "avenc_aac" => set_encoder_property_from_str_if_present(element, "base-profile", "lc"),
         // Media Foundation's mfaacenc and VisualOn's voaacenc have no profile
         // property; their output caps are already AAC-LC and the bitrate
         // property above is the only required control.
@@ -492,10 +491,10 @@ fn configure_aac_encoder(element: &gst::Element, factory: &str) -> Result<(), St
 
 /// Set the AAC bitrate using the property's declared integer type.
 ///
-/// `mfaacenc` declares `bitrate` as a `guint` (bits/sec), while `fdkaacenc`,
-/// `voaacenc`, and `avenc_aac` use a signed integer. Setting an `i32` value on
-/// a `guint` property can fail or be transformed unexpectedly, so the property
-/// spec decides the value type. A missing bitrate property is an encoder
+/// `mfaacenc` declares `bitrate` as a `guint` (bits/sec), while `fdkaacenc`
+/// and `voaacenc` use a signed integer. Setting an `i32` value on a `guint`
+/// property can fail or be transformed unexpectedly, so the property spec
+/// decides the value type. A missing bitrate property is an encoder
 /// initialization failure rather than a silent constant-quality fallback.
 fn set_aac_bitrate(element: &gst::Element) -> Result<(), StartError> {
     let pspec = element.find_property("bitrate").ok_or_else(|| {
@@ -663,6 +662,65 @@ mod tests {
         let element = make_element(factory).unwrap();
         configure_aac_encoder(&element, factory).unwrap();
         assert_bitrate_is_192k(&element);
+    }
+
+    #[test]
+    fn selected_aac_factory_accepts_encoder_caps() {
+        crate::init().unwrap();
+        let Some(factory) = aac_factory() else {
+            eprintln!("skipping: no AAC encoder is installed");
+            return;
+        };
+
+        let element = make_element(factory).unwrap();
+        let sink = element
+            .static_pad("sink")
+            .expect("AAC encoder has a sink pad");
+        let sink_caps = sink.pad_template_caps();
+        let expected = encoder_caps();
+        assert!(
+            sink_caps.can_intersect(&expected),
+            "selected AAC factory `{factory}` does not accept the encoder caps: {sink_caps} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn selected_aac_factory_links_a_track() {
+        crate::init().unwrap();
+        let Some(factory) = aac_factory() else {
+            eprintln!("skipping: no AAC encoder is installed");
+            return;
+        };
+
+        let chain = build_audio_chain(Some(test_source("vrchat", 440.0)), None, TrackLayout::One)
+            .unwrap_or_else(|err| panic!("failed to build a track with `{factory}`: {err}"));
+        let AudioChain { bin, handles } = chain;
+
+        let pipeline = gst::Pipeline::new();
+        let sink = make_element("fakesink").unwrap();
+        sink.set_property("sync", false);
+        pipeline
+            .add_many([bin.upcast_ref(), &sink])
+            .expect("failed to assemble the selected-factory pipeline");
+        let bin_element: &gst::Element = bin.upcast_ref();
+        bin_element
+            .link(&sink)
+            .unwrap_or_else(|err| panic!("failed to link `{factory}` track: {err}"));
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("failed to play the selected-factory pipeline");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let bus = pipeline.bus().unwrap();
+        let error = bus.timed_pop_filtered(2 * gst::ClockTime::SECOND, &[gst::MessageType::Error]);
+        assert!(
+            error.is_none(),
+            "selected AAC factory `{factory}` failed to negotiate/link: {error:?}"
+        );
+
+        pipeline.set_state(gst::State::Null).unwrap();
+        drop(handles);
     }
 
     #[test]

@@ -42,10 +42,7 @@ fn check_reports_windows_elements() {
     // falls back to Media Foundation or x264.
     if let Some(factory) = report.aac.as_deref() {
         assert!(
-            matches!(
-                factory,
-                "aacenc" | "mfaacenc" | "fdkaacenc" | "voaacenc" | "avenc_aac"
-            ),
+            matches!(factory, "aacenc" | "mfaacenc" | "fdkaacenc" | "voaacenc"),
             "unexpected AAC factory: {factory}"
         );
     }

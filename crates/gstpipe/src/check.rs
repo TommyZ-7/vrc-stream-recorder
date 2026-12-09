@@ -150,15 +150,14 @@ pub fn check(platform: Platform) -> CheckReport {
 }
 
 /// AAC encoder factories in preference order on Linux.
-const LINUX_AAC_FACTORIES: &[&str] = &["aacenc", "fdkaacenc", "voaacenc", "avenc_aac"];
+const LINUX_AAC_FACTORIES: &[&str] = &["aacenc", "fdkaacenc", "voaacenc"];
 
 /// AAC encoder factories in preference order on Windows.
 ///
 /// The official Windows GStreamer build provides Media Foundation
 /// (`mfaacenc`) rather than `fdkaacenc`, so it is the preferred Windows
 /// fallback after `aacenc`.
-const WINDOWS_AAC_FACTORIES: &[&str] =
-    &["aacenc", "mfaacenc", "fdkaacenc", "voaacenc", "avenc_aac"];
+const WINDOWS_AAC_FACTORIES: &[&str] = &["aacenc", "mfaacenc", "fdkaacenc", "voaacenc"];
 
 /// AAC encoder candidates for `platform`.
 ///
@@ -211,7 +210,12 @@ mod tests {
     #[test]
     fn check_finds_core_elements_in_this_environment() {
         crate::init().unwrap();
-        let report = check(Platform::Linux);
+        let platform = if cfg!(target_os = "windows") {
+            Platform::Windows
+        } else {
+            Platform::Linux
+        };
+        let report = check(platform);
         assert!(report.gstreamer_version.starts_with("1."));
         assert!(!report.missing_required.contains(&"mp4mux".to_string()));
         assert!(!report.missing_required.contains(&"x264enc".to_string()));
@@ -221,11 +225,11 @@ mod tests {
     fn aac_candidates_prefer_media_foundation_on_windows() {
         assert_eq!(
             aac_candidates(Platform::Windows),
-            ["aacenc", "mfaacenc", "fdkaacenc", "voaacenc", "avenc_aac"].as_slice()
+            ["aacenc", "mfaacenc", "fdkaacenc", "voaacenc"].as_slice()
         );
         assert_eq!(
             aac_candidates(Platform::Linux),
-            ["aacenc", "fdkaacenc", "voaacenc", "avenc_aac"].as_slice()
+            ["aacenc", "fdkaacenc", "voaacenc"].as_slice()
         );
     }
 
@@ -235,11 +239,7 @@ mod tests {
         let aac = aac_factory();
         assert!(matches!(
             aac,
-            Some("aacenc")
-                | Some("mfaacenc")
-                | Some("fdkaacenc")
-                | Some("voaacenc")
-                | Some("avenc_aac")
+            Some("aacenc") | Some("mfaacenc") | Some("fdkaacenc") | Some("voaacenc")
         ));
         for platform in [Platform::Linux, Platform::Windows] {
             if let Some(factory) = aac_factory_for(platform) {
