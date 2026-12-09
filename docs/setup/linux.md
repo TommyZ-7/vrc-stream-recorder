@@ -206,8 +206,9 @@ systemctl --user enable --now pipewire pipewire-pulse wireplumber
 
 システム全体を使う場合も、PipeWire-Pulse（`pipewire-pulse`）と
 `gst-plugins-good` の `pulsesrc` が必要です。既定の出力先がモニターを公開
-していない環境では、録画開始時に音声ソースのエラーになります。取得先は
-録画中には変更できません。
+していない環境では、録画開始時に音声ソースのエラーになります。設定画面の
+取得先は録画中には変更できません。OSC の `VRCStreamCam_SystemAudio` を使うと、
+録画を止めずに次の録画向けの取得先を切り替えられます。
 
 ## 5. GE-Proton 11 と Spout2PW
 

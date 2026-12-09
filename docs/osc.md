@@ -27,6 +27,7 @@ vrchat_input_port = 9000  # アプリ -> VRChat
 record_param = "VRCStreamCam_Record"
 mic_param = "VRCStreamCam_Mic"
 vrchat_audio_param = "VRCStreamCam_VRChatAudio"
+vrchat_audio_source_param = "VRCStreamCam_SystemAudio"
 chatbox = true
 ```
 
@@ -54,6 +55,7 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 | 録画の開始 / 停止 | `/avatar/parameters/VRCStreamCam_Record` | `osc.record_param` |
 | マイク音声 | `/avatar/parameters/VRCStreamCam_Mic` | `osc.mic_param` |
 | VRChat 音声 | `/avatar/parameters/VRCStreamCam_VRChatAudio` | `osc.vrchat_audio_param` |
+| VRChat 音声の取得先 | `/avatar/parameters/VRCStreamCam_SystemAudio` | `osc.vrchat_audio_source_param` |
 
 パラメータ名は `[A-Za-z0-9_]` のみ使用できます。アバターの Modular Avatar
 パラメータなどと合わせる場合は、設定側の名前も同じにしてください。
@@ -71,9 +73,10 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 ### 初期グレース
 
 **最初にパラメータを受信した時点から 2 秒間**は、値の更新だけを行い、録画の
-開始・停止には反応しません。グレース中の `true` は開始要求になりません。
-VRChat が起動時に初期値を送るかどうかには依存せず、アプリ起動時刻からでは
-なく最初の受信パケットから計測します。
+開始・停止や音声の切り替えには反応しません。グレース中の `true` は開始要求に
+なりません。VRChat が起動時に初期値を送るかどうかには依存せず、アプリ起動時刻
+からではなく最初の受信パケットから計測します。音声取得先の初期値は、設定画面
+の「VRChat 音声の取得先」と一致させています。
 
 ### 状態の書き戻し
 
@@ -91,17 +94,19 @@ VRChat が起動時に初期値を送るかどうかには依存せず、アプ�
 UDP のため書き戻しはベストエフォートです。VRChat が起動していない、OSC が
 無効、ポートが違うなどの場合、アプリはエラーにせず送信を諦めます。
 
-## 5. マイク / VRChat 音声の切り替え
+## 5. マイク / VRChat 音声 / 音声取得先の切り替え
 
-マイクと VRChat 音声の Bool は、**次の録画から**反映されます。
+マイク、VRChat 音声、VRChat 音声の取得先の Bool は、**次の録画から**反映
+されます。
 
 - 録画中に切り替えても、現在のファイルのトラック構成・内容は変わりません。
 - 現在の録画を停止し、次に開始した録画から新しい設定が使われます。
 - 音声トラック構成（1 / 2 / 3 系列）自体は設定画面で変更します。OSC の
   切り替えではトラック数を変更しません。
-- VRChat 音声の取得先（アプリ単体 / システム全体）は設定画面で変更します。
-  OSC の Bool は VRChat 音声トラックの有効 / 無効だけを切り替え、取得先は
-  変えません。
+- マイク / VRChat 音声の Bool は各トラックの有効 / 無効を切り替えます。
+- VRChat 音声の取得先の Bool は、`false` でアプリ単体（VRChat のみ）、
+  `true` でシステム全体を選びます。設定画面の「VRChat 音声の取得先」と同じ
+  設定を変更し、録画中の切り替えは次の録画から反映されます。
 
 ## 6. チャットボックス
 
@@ -148,6 +153,12 @@ oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_Mic F
 
 # VRChat 音声を次の録画からオフ
 oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_VRChatAudio F
+
+# VRChat 音声の取得先を次の録画からシステム全体に（T = system）
+oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_SystemAudio T
+
+# アプリ単体（VRChat のみ）に戻す（F = app）
+oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_SystemAudio F
 
 # 整数 0/1 でも可
 oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_Record i 1
