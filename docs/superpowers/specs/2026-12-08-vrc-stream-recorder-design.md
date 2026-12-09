@@ -186,7 +186,7 @@ trait Clock { fn now(&self) -> Instant; }              // テスト用
 | 方式 | 内容 | 評価 |
 |---|---|---|
 | **A. 全 OS に GStreamer 1.28.8 を同梱（採用）** | Windows: 公式 1.28.8 ランタイムを必要プラグインだけ同梱。Linux: Ubuntu 24.04 CI で 1.28.8 の portable prefix をビルドし、deb / AppImage / tar.gz / Arch のすべてが同じ prefix を同梱する。deb / Arch は `/opt/vrc-stream-recorder/` に private runtime を置き、`/usr/bin` wrapper から起動する。 | 全 Linux で機能と挙動が揃い、利用者の GStreamer 導入が不要。Vulkan Video も 1.28.8 の要素として利用可能（ドライバー依存）。パッケージサイズと GPL/LGPL 対応ソースの管理は増える。 |
-| B. OS ごとに最適化 | Ubuntu deb はシステム 1.24、AppImage/tar.gz は 1.24 同梱、Arch はシステム 1.28。 | Ubuntu の標準と互換だが、Vulkan Video が Ubuntu で使えず、利用者ごとに挙動が変わる。2026-12-09 のユーザー判断で不採用。 |
+| B. OS ごとに最適化 | システム提供と同梱を混在させる。 | Ubuntu の標準と互換だが、利用者ごとに挙動が変わり、Vulkan Video の有無も環境で分かれる。2026-12-09 のユーザー判断で不採用。 |
 | C. 全てシステム依存 | GStreamer を利用者に導入してもらう。 | 要件違反。 |
 
 **採用: A**。Linux の GStreamer ランタイムパッケージへの依存は持たない。PipeWire デーモン、GPU ドライバー、X11 / Wayland / GL はホスト提供とする。

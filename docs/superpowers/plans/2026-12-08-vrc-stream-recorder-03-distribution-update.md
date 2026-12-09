@@ -833,8 +833,8 @@ git commit -m "docs: add release acceptance matrix and limitations"
 ### Task D11: Bundle GStreamer 1.28.8 in every Linux package
 
 **Policy:** `.superpowers/sdd/2026-12-08-vrc-stream-recorder-03-distribution-update/task-D11-policy.md`
-(user-approved 2026-12-09). This supersedes the earlier D3/D4/D5 matrix:
-Ubuntu deb system 1.24, AppImage/tar.gz 1.24, Arch system 1.28.
+(user-approved 2026-12-09). This supersedes the earlier D3/D4/D5 mixed
+system/bundled GStreamer matrix.
 
 **Files:**
 - Create: `scripts/build-gstreamer-linux.sh`
@@ -919,7 +919,7 @@ Ubuntu deb system 1.24, AppImage/tar.gz 1.24, Arch system 1.28.
 - [ ] **Step 4: Update source/license and docs**
 
 - One GStreamer 1.28.8 source set in `collect-third-party-source.sh` for all
-  platforms; remove the 1.24 set.
+  platforms; remove the old second source set.
 - Update third-party license text and release/setup/README/acceptance docs:
   bundled runtime, package sizes, host-only PipeWire daemon / GPU driver /
   X11 / Wayland / GL, and the fact that Ubuntu 24.04 CI acceptance is still
