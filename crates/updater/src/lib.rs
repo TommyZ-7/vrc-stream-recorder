@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Signed update manifests for VRC Stream Recorder.
+//! Signed update manifests and the update check/download client.
 //!
 //! The release manifest (`latest.json`) is signed over its exact bytes with
 //! Ed25519. This crate verifies the signature before parsing the manifest and
 //! verifies every downloaded asset against its SHA-256 checksum.
 
+pub mod client;
+pub mod download;
 mod manifest;
 mod sign;
 
+pub use client::{HttpGet, UpdateClient, UpdateInfo, UreqHttpGet};
+pub use download::checksum_file;
 pub use manifest::{UpdateAsset, UpdateManifest, UpdateTarget, manifest_bytes};
 pub use sign::{
     default_public_key, parse_public_key, parse_signing_key, sign_manifest, verify_manifest,
