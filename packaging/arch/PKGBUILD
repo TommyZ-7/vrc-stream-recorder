@@ -46,7 +46,7 @@ sha256sums=('SKIP')
 
 build() {
     cd "$pkgname-$pkgver"
-    cargo build --release --locked -p vrc-app
+    cargo build --release -p vrc-app
 }
 
 package() {

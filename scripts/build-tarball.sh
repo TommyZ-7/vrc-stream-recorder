@@ -35,8 +35,8 @@ tarroot="$root/dist/tar/VRCStreamRecorder"
 output="$root/dist/VRCStreamRecorder-${version}-linux-x86_64.tar.gz"
 
 if [[ "$skip_build" != 1 ]]; then
-    echo "==> cargo build --release --locked -p vrc-app"
-    cargo build --release --locked -p vrc-app --manifest-path "$root/Cargo.toml"
+    echo "==> cargo build --release -p vrc-app"
+    cargo build --release -p vrc-app --manifest-path "$root/Cargo.toml"
 fi
 
 stage_linux_appdir "$appdir" "$root"

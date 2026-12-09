@@ -14,8 +14,8 @@ version="${VRC_VERSION:-$(workspace_version "$root")}"
 stage="$root/dist/deb/vrc-stream-recorder_${version}_amd64"
 output="$root/dist/VRCStreamRecorder-${version}-linux-x86_64.deb"
 
-echo "==> cargo build --release --locked -p vrc-app"
-cargo build --release --locked -p vrc-app --manifest-path "$root/Cargo.toml"
+echo "==> cargo build --release -p vrc-app"
+cargo build --release -p vrc-app --manifest-path "$root/Cargo.toml"
 
 rm -rf "$stage"
 mkdir -p "$stage"
