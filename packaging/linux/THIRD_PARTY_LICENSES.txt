@@ -1,0 +1,46 @@
+VRC Stream Recorder - third-party licenses (Linux packages)
+===========================================================
+
+VRC Stream Recorder itself is licensed under GPL-3.0-or-later. The complete
+license text is in LICENSE.
+
+The Ubuntu deb package uses the distribution's GStreamer runtime and does not
+redistribute GStreamer or x264. The AppImage and tar.gz packages bundle the
+GStreamer runtime and plugins from the Ubuntu 24.04 build host. The following
+components are relevant to those packages.
+
+1. GStreamer 1.24
+   Copyright (C) 1999-2026 The GStreamer team.
+   License: LGPL-2.1-or-later for the core and bundled plugins, except where a
+   plugin states otherwise. See LICENSE-GStreamer-LGPL-2.1.txt.
+   Project: https://gstreamer.freedesktop.org/
+   Source:  https://gstreamer.freedesktop.org/src/
+            https://gitlab.freedesktop.org/gstreamer/gstreamer
+
+2. x264 (libgstx264.so / x264enc)
+   Copyright (C) 2003-2026 x264 project authors.
+   License: GPL-2.0-or-later. See LICENSE-x264-GPL-2.0.txt.
+   Project: https://www.videolan.org/developers/x264.html
+   Source:  https://code.videolan.org/videolan/x264
+
+   x264 is loaded at runtime as a GStreamer plugin. Its source is included in
+   the release's third-party source archive.
+
+3. Noto Sans JP
+   Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
+   'Source'. Noto is a trademark of Google Inc.
+   License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
+   Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
+
+4. PipeWire / libpipewire (AppImage and tar.gz bundles)
+   Copyright (C) 2018-2026 PipeWire authors.
+   License: MIT. See the PipeWire distribution for the complete text.
+   Project: https://pipewire.org/
+
+5. libva (AppImage and tar.gz bundles, when present)
+   Copyright (C) 2007-2026 Intel Corporation and contributors.
+   License: MIT. See the libva distribution for the complete text.
+   Project: https://github.com/intel/libva
+
+No warranty is provided by the copyright holders. See the license texts for
+the exact terms.

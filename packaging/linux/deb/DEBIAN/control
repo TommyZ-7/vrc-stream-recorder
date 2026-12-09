@@ -1,0 +1,17 @@
+Package: vrc-stream-recorder
+Version: __VERSION__
+Section: video
+Priority: optional
+Architecture: amd64
+Maintainer: TommyZ-7 <tommyz7@users.noreply.github.com>
+Installed-Size: __INSTALLED_SIZE__
+Depends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-pipewire, gstreamer1.0-pulseaudio, libpipewire-0.3-0, libva2, libdrm2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcursor1, libxrandr2, libxi6, libgl1, libegl1, libnotify4
+Recommends: pipewire, wireplumber
+Suggests: ffmpeg
+Homepage: https://github.com/TommyZ-7/vrc-stream-recorder
+Description: VRChat Stream Camera recorder
+ Records VRChat Stream Camera video and audio to fragmented MP4.
+ .
+ The application uses the system GStreamer 1.24 runtime, PipeWire for the
+ VRChat camera, PulseAudio/PipeWire-Pulse for the microphone, and VA-API,
+ NVENC, or x264 for H.264 encoding.

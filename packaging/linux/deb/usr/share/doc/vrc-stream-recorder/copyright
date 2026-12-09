@@ -1,0 +1,29 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: VRC Stream Recorder
+Source: https://github.com/TommyZ-7/vrc-stream-recorder
+
+Files: *
+Copyright: 2026 TommyZ-7 and contributors
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation, either version 3 of the License, or (at your option) any later
+ version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+ details.
+ .
+ On Debian systems the complete GNU General Public License version 3 text is
+ available in /usr/share/common-licenses/GPL-3 and in the installed LICENSE
+ file.
+
+Files: crates/ui/assets/fonts/NotoSansJP-VF.ttf
+Copyright: 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+License: OFL-1.1
+ This Font Software is licensed under the SIL Open Font License, Version 1.1.
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/OFL.txt.
+ .
+ The font is embedded in the application binary by the Rust build.
