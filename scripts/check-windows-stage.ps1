@@ -47,6 +47,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $plugins 'gstspout2.dll') -PathType 
 if (-not (Test-Path -LiteralPath (Join-Path $runtime 'gstreamer-1.0-0.dll') -PathType Leaf)) {
     throw "gstreamer-1.0-0.dll is missing from $runtime"
 }
+if (-not (Test-Path -LiteralPath (Join-Path $DistDir 'gstreamer-1.0-0.dll') -PathType Leaf)) {
+    throw "gstreamer-1.0-0.dll must be next to vrc-stream-recorder.exe for the Windows loader"
+}
 
 foreach ($forbidden in @(
     'gst-inspect-1.0.exe',

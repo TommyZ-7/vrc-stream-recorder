@@ -192,6 +192,14 @@ if ($dumpbin) {
     }
 }
 
+# Windows resolves the executable's import table before main(), so the
+# GStreamer core DLLs must be next to vrc-stream-recorder.exe. Keep the planned
+# gst\bin copies as well for layout, diagnostics, and plugin dependency
+# discovery; solid compression makes the duplicate payload cheap.
+foreach ($dll in Get-ChildItem -LiteralPath $binDist -Filter '*.dll' -File) {
+    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $distDir $dll.Name) -Force
+}
+
 # Licenses: application, third-party notices, and the full texts referenced by
 # the notices. Keep them next to the GStreamer runtime so the installed tree is
 # self-describing.
