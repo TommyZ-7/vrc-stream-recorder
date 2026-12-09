@@ -7,6 +7,9 @@ on:
 
 env:
   GSTREAMER_VERSION: "1.28.8"
+  # Development key for non-release package checks. Release builds use the
+  # UPDATE_PUBLIC_KEY repository variable instead.
+  UPDATE_PUBLIC_KEY: "OKJ++j6huQ95rOnBVSD7gD1tdzG+zgH9fALsDWgNOIg="
 
 jobs:
   gstreamer:
@@ -17,6 +20,7 @@ jobs:
 
       - name: Install GStreamer build dependencies
         run: |
+          sudo add-apt-repository -y multiverse
           sudo apt-get update
           sudo apt-get install -y \
             build-essential meson ninja-build pkg-config python3 curl xz-utils \
@@ -218,7 +222,7 @@ jobs:
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-0.1.0.tar.gz\")|" "$work/PKGBUILD"
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
           chown -R builder:builder "$work"
-          su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' makepkg -f --nocheck"
+          su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' UPDATE_PUBLIC_KEY='$UPDATE_PUBLIC_KEY' makepkg -f --nocheck"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
           install -m 0644 "$work"/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst \

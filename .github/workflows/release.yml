@@ -112,6 +112,7 @@ jobs:
 
       - name: Install GStreamer build dependencies
         run: |
+          sudo add-apt-repository -y multiverse
           sudo apt-get update
           sudo apt-get install -y \
             build-essential meson ninja-build pkg-config python3 curl xz-utils \
@@ -355,7 +356,7 @@ jobs:
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
 
           chown -R builder:builder "$work"
-          su builder -c "cd '$work' && PKGDEST='$work' GSTREAMER_PREFIX='$GSTREAMER_PREFIX' makepkg -f --nocheck"
+          su builder -c "cd '$work' && PKGDEST='$work' GSTREAMER_PREFIX='$GSTREAMER_PREFIX' UPDATE_PUBLIC_KEY='$UPDATE_PUBLIC_KEY' makepkg -f --nocheck"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
           install -m 0644 "$work/vrc-stream-recorder-$arch_version-1-x86_64.pkg.tar.zst" \
