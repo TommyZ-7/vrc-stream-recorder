@@ -35,6 +35,9 @@ install -Dm755 "$root/target/release/vrc-stream-recorder" "$private_root/vrc-str
 if command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$private_root/vrc-stream-recorder"
 fi
+# The runtime stage only walks plugin/scanner dependencies. The application
+# binary links glib/gio directly, so copy its private closure too.
+vrc_copy_elf_dependencies "$private_root/vrc-stream-recorder"
 install_linux_private_launcher "$root" "$stage/usr/bin/vrc-stream-recorder"
 
 # Static package payload: desktop entry, icon, copyright, changelog template.
