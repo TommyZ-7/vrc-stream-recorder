@@ -6,7 +6,9 @@ VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 
 
 - 対応: Linux x86_64（Plan 1）、Windows 11 x86_64（Plan 2、ソース実装済み・
   実機受け入れ待ち）
-- 予定: 配布パッケージと自動更新（Plan 3）
+- 配布: deb / AppImage / tar.gz / Arch pkg / Windows インストーラーと、
+  Ed25519 署名付き自動更新を Plan 3 で実装・CI 定義済み。実リリースと実機での
+  適用は未検証
 - ライセンス: GPL-3.0-or-later
 
 ## 主な機能
@@ -154,6 +156,29 @@ cargo run -p vrc-app --features test-source -- --test-source
 > 成功を意味しません。詳細は [受け入れ基準](docs/acceptance.md) を参照して
 > ください。
 
+## 配布パッケージと自動更新
+
+リリース資産は `v<version>` タグで GitHub Actions の `release` ワークフローが
+生成する定義です。ファイル名と手順は [リリース手順](docs/release.md) を参照して
+ください。実リリースはまだ実行していません。
+
+| 形態 | ファイル | 導入 |
+|---|---|---|
+| Ubuntu 24.04 deb | `VRCStreamRecorder-<version>-linux-x86_64.deb` | `sudo apt install ./VRCStreamRecorder-*.deb` |
+| AppImage | `VRCStreamRecorder-<version>-linux-x86_64.AppImage` | `chmod +x` して実行 |
+| tar.gz | `VRCStreamRecorder-<version>-linux-x86_64.tar.gz` | 展開して `VRCStreamRecorder/vrc-stream-recorder` |
+| Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst` |
+| Windows 11 | `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` | 実行（ユーザー単位、管理者不要） |
+
+各リリースには `SHA256SUMS`、`latest.json`、`latest.json.sig`、
+`update-public-key.txt`、アプリと第三者の対応ソースが含まれます。ダウンロード
+後は `sha256sum -c SHA256SUMS`（Windows は `Get-FileHash`）で確認してください。
+
+自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
+`latest.json` を確認し、Ed25519 署名と資産の SHA-256 を検証します。適用前に
+ユーザーへ確認し、録画中は適用しません。実リリースからの適用はまだ検証して
+いません。詳細は [受け入れ基準](docs/acceptance.md) を参照してください。
+
 ## 制限事項
 
 - **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
@@ -170,13 +195,16 @@ cargo run -p vrc-app --features test-source -- --test-source
   Windows のソースは Plan 2 で実装済みですが、AMD GPU 実機での受け入れは
   未実施です。コード署名も行わないため SmartScreen の警告が出る可能性が
   あります。
-- Windows のインストーラー、配布パッケージ、自動更新は Plan 3 です。
+- 配布ワークフロー、パッケージ、署名、自動更新は実装・CI 定義済みですが、
+  GitHub Actions のリリース実行、Windows 実機、AMD GPU、インストーラーの
+  実行、自動更新の実適用は未検証です。
 - 配信、プレビュー、macOS / ARM は対象外です。
 
 ## ドキュメント
 
 - [Linux セットアップ](docs/setup/linux.md)
 - [Windows セットアップ](docs/setup/windows.md)
+- [リリース手順](docs/release.md)
 - [OSC 制御](docs/osc.md)
 - [受け入れ基準と検証状況](docs/acceptance.md)
 - [要件書](docs/vrc-stream-recorder-requirements.md)

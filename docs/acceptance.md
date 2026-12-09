@@ -1,11 +1,18 @@
 # 受け入れ基準と検証状況
 
-要件書 §15 の受け入れ基準に対する、Plan 1（Linux）と Plan 2（Windows）の
-検証状況です。配布パッケージと自動更新は Plan 3 の対象です。この文書は、
-実装済みであることと実機で確認済みであることを区別して記録します。
+要件書 §15 の受け入れ基準に対する、Plan 1（Linux）、Plan 2（Windows）、
+Plan 3（配布・自動更新）の検証状況です。この文書は、実装済みであることと
+実機・実リリースで確認済みであることを区別して記録します。
 
 - Plan 1（Linux）の受け入れ状況: [3. 要件 §15 対応表](#plan1-acceptance)
-- Windows の CI / 実機の区別と実機受け入れ: [7. Windows 11 / AMD 実機](#windows-acceptance)
+- Plan 2（Windows）の CI / 実機の区別: [7. Windows 11 / AMD 実機](#windows-acceptance)
+- Plan 3（配布・自動更新）の最終マトリクス: [8. 配布・自動更新](#plan3-acceptance)
+- Windows 実機での配布・更新手順: [9. Windows 実機の配布・更新受け入れ](#windows-distribution-acceptance)
+
+> **重要な区別:** リリースワークフロー、パッケージスクリプト、署名スクリプトは
+> 定義済みです。しかし、この環境では GitHub Actions のリリース実行、Windows
+> 実機、AMD GPU、インストーラーの実行、自動更新の実適用を確認していません。
+> 未実行の項目を「検証済み」として扱いません。
 
 ## 1. 状態の見方
 
@@ -25,6 +32,12 @@
 - トレイ / 通知 / 設定ウィンドウの実デスクトップ確認は未実施（ヘッドレス環境）
 - 実 VRChat の OSC 送受信は未確認。OSC はローカル UDP とコントローラの
   自動テストで確認
+- Plan 3 の Linux パッケージ（deb / AppImage / tar.gz）は開発ホスト
+  (Arch Linux, GStreamer 1.28.8) でビルドし、展開したバイナリの `--check` を
+  確認した。Ubuntu 24.04 / GStreamer 1.24 の CI ビルド、apt / pacman による
+  実インストール、Arch pkg、Windows インストーラーは未実行
+- GitHub Actions のリリースワークフローは定義済みだが、この環境では実行して
+  いない。Windows / AMD 実機もない
 
 <a id="plan1-acceptance"></a>
 ## 3. 要件 §15 対応表
@@ -51,8 +64,8 @@
 | 18 | 第二インスタンス起動時に設定画面がフォーカスされる | ◐ | `crates/ipc` の `second_bind_reports_already_running` などと `app_shell` の IPC / フォーカスフラグテストで確認。実デスクトップのウィンドウフォーカスは未確認 | Plan 2 |
 | 19 | 録画中の終了時にファイルが確定される | ◐ | `controller_start_stop::quit_while_recording_stops_with_app_exit_and_quits` で確認。実エンジンでのプロセス終了試験はなし（通常停止の確定は e2e で確認） | Plan 2 |
 | 20 | 自動起動がユーザー単位で機能し、既定はオフ | ◐ | `crates/platform-linux/src/autostart.rs` のテストで desktop entry の作成・削除・既定オフ・権限を確認。実ログイン時の起動は未確認 | Plan 2 |
-| 21 | Windows / Linux の各配布形態でインストールと起動ができる | — 未実施（Plan 3） | deb / AppImage / tar.gz / Arch pkg は未作成。Plan 1 の検証はソースビルド | Plan 2 / Plan 3 |
-| 22 | 自動更新が確認・確認付き適用・検証まで動作する | — 未実施（Plan 3） | 更新機構は未実装。Ed25519 署名・適用は Plan 3 | Plan 3 |
+| 21 | Windows / Linux の各配布形態でインストールと起動ができる | ◐ 一部検証 | deb / AppImage / tar.gz を開発ホストでビルドし、展開したバイナリの `--check` が成功（GStreamer 1.28.8）。Ubuntu 24.04 (1.24) の deb 依存解決、apt / dpkg / pacman による実インストール、Arch pkg、Windows インストーラーは未実行。§8 | Plan 3 / 未検証 |
+| 22 | 自動更新が確認・確認付き適用・検証まで動作する | ◐ 一部検証 | `crates/updater` の署名・改ざん・チェックサム不一致テストは pass。`latest.json` の実リリース署名、ダウンロード、適用、録画ガード、実 VRChat / Windows 実機は未実行。§8 | Plan 3 / 未検証 |
 
 ## 4. 受け入れ済みの逸脱
 
@@ -75,10 +88,16 @@
      のみ自動選択の候補になる。
    - Ubuntu では VAAPI (`vah264enc`) または CPU (`x264enc`) を使う。
 
-4. **配布・更新は Plan 3**
-   - deb / AppImage / tar.gz / Arch pkg、インストーラー、自動更新は Plan 1 の
-     対象外。
-   - 要件 §15 の配布・自動更新項目は未実施であり、検証済みとは記載しない。
+4. **配布・更新は実装済み・CI 定義済み、実リリースは未実施**
+   - deb / AppImage / tar.gz / Arch pkg、Windows インストーラー、Ed25519
+     署名付き `latest.json`、自動更新の適用経路は Plan 3 で実装・定義した。
+   - GitHub Actions のリリース実行、実リリースからの更新、Windows / AMD
+     実機でのインストールと適用は未実行であり、検証済みとは記載しない。
+
+5. **リリース資産の実在確認は未実施**
+   - 開発ホストでビルドした Linux パッケージは `--check` のみ確認した。
+   - Ubuntu 24.04 の CI ビルド、Arch pkg、Windows インストーラー、
+     `SHA256SUMS` / `latest.json.sig` の実リリース検証は未実行。
 
 ## 5. 実機・環境依存で未確認の項目
 
@@ -93,7 +112,11 @@
 - 実ログイン時の自動起動
 - プロセス強制終了後の fragmented MP4 の再生範囲
 - Windows 11 実機（AMD GPU）での受け入れ
-- 各配布形態のインストールと自動更新
+- 各配布形態の実インストールと起動（apt / dpkg / pacman / Inno Setup）
+- GitHub Actions のリリース実行と `latest.json.sig` / `SHA256SUMS` の実検証
+- 実リリースからの自動更新、確認付き適用、録画中の適用ガード
+- Arch pkg、Windows インストーラー、Ubuntu 24.04 (GStreamer 1.24) の
+  AppImage / tar.gz
 
 ## 6. 判定
 
@@ -111,9 +134,12 @@ fMP4、開始・停止・確定、解像度分割、OSC のアプリ内動作）
 - コントローラ開始経路での手動 encoder 不在
 - 実 VRChat / Spout2PW / 実デスクトップでの確認
 - Windows 実機の受け入れ（Windows 実装は Plan 2、実機確認は未実施）
-- 配布パッケージと自動更新
+- 配布パッケージの実インストール（Arch pkg / Windows installer / Ubuntu
+  24.04 の deb 依存解決）
+- 自動更新の実リリースからの確認・適用・録画ガード
 
 これらは Plan 2 / Plan 3 または利用者環境での最終受け入れで確認します。
+Plan 3 の項目は [8. 配布・自動更新](#plan3-acceptance) に整理しています。
 
 <a id="windows-acceptance"></a>
 ## 7. Windows 11 / AMD 実機の受け入れ（Plan 2）
@@ -151,14 +177,14 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | 名前付きパイプの単一インスタンスと設定画面フォーカス | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/ipc/src/windows.rs` |
 | 配置（`gst\plugins` 同梱）と起動 | — | — | — 未検証 | `docs/setup/windows.md` |
 | コード署名なし / SmartScreen | — 対象外（逸脱） | — | — 未検証 | 手動 |
-| インストーラー / 自動更新 | — Plan 3 | — | — 対象外 | Plan 3 |
+| インストーラー / 自動更新 | ○ ワークフロー定義済み・未実行 | — | — 未検証 | §8、`.github/workflows/release.yml` |
 
 凡例: ✅ 検証済み、◐ 一部検証、○ 実装済み・CI 定義済みだが未実行、
 — 未実施 / 対象外。
 
 ### 7.2 AMD 実機の受け入れ手順
 
-1. [Windows セットアップ](../setup/windows.md) に従って GStreamer 1.28、
+1. [Windows セットアップ](setup/windows.md) に従って GStreamer 1.28、
    `gstspout2.dll`、実行ファイルを配置します。
 2. 次を実行します。
 
@@ -184,3 +210,174 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 
 ハードウェア依存のテストは `#[ignore]` で定義されています。CI では
 コンパイルのみを行い、実機の成功としては扱いません。
+
+<a id="plan3-acceptance"></a>
+## 8. 配布・自動更新の最終マトリクス（Plan 3）
+
+Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行した検証、実リリース
+での検証を分けて記録します。この節の「状態」は、実リリースや Windows 実機で
+確認するまで上げません。
+
+| 項目 | 方法 | 状態 | 根拠・備考 |
+|---|---|---|---|
+| リリースワークフロー（タグ / 手動） | `release.yml` の構文・ジョブ定義をレビュー | ○ 定義済み・未実行 | `.github/workflows/release.yml`。GitHub Actions は未実行 |
+| Linux パッケージのビルドと `--check` | deb / AppImage / tar.gz を開発ホストでビルドし、展開したバイナリを実行 | ◐ 一部検証 | AppImage / tar.gz / deb 展開バイナリの `--check` が GStreamer 1.28.8 で成功。録画は未実行 |
+| Ubuntu 24.04 / GStreamer 1.24 のパッケージ | CI の Ubuntu 24.04 ジョブ、apt 依存解決、`--check` | ○ 定義済み・未実行 | CI は未実行。開発ホストは Arch / 1.28.8 のため 1.24 同梱の確認ではない |
+| Arch Linux パッケージ | `makepkg`、`pacman -U`、`--check` | ○ 定義済み・未実行 | `packaging/arch/PKGBUILD` と CI 定義のみ。ローカル makepkg は未実行 |
+| Windows インストーラー | Inno Setup、サイレントインストール / アンインストール、`--check` | ○ 定義済み・未実行 | `packaging/windows/installer.iss`、`scripts/build-installer.ps1`、`scripts/test-installer.ps1`。Windows 実行なし |
+| `latest.json` の生成 | 5 資産から SHA-256 / size を生成し、`--check` で照合 | ◐ 一部検証 | `scripts/make-latest-json.sh` をローカルのダミー資産で確認。実リリース資産では未実行 |
+| Ed25519 署名 | `xtask sign-manifest` / `verify-manifest`、改ざん拒否 | ◐ 一部検証 | 単体テストとローカルの一時鍵で署名・検証・改ざん拒否を確認。実 Secret では未実行 |
+| 資産の SHA-256 / size | ダウンロード後の検証、不一致時の拒否 | ◐ 一部検証 | `crates/updater` のテストと `make-latest-json.sh --check` で確認。実リリースでは未実行 |
+| 更新確認（HTTP / オフライン） | ローカル HTTP サーバ、404 / 接続失敗 | ◐ 一部検証 | `crates/updater/tests/update_client.rs`。実 GitHub の redirect / TLS は未確認 |
+| 更新のダウンロード | 一時ファイル、SHA-256、サイズ、失敗時の削除 | ◐ 一部検証 | `update_client` のテスト。実リリースの大容量資産は未確認 |
+| 更新の適用（Windows / AppImage / deb / Arch / tar） | 各 `UpdateApplier` と実リリース | — 未実施 | D8 の適用実装と実リリースで確認する。本受け入れでは未実行 |
+| 録画中の更新ガード | 録画開始 → 更新 → 停止後に適用 | — 未実施 | D8 の録画ガード。実機で未確認 |
+| GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8 / 1.24.2 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
+| アプリの対応ソース | `git archive` で `VRCStreamRecorder-<version>-source.tar.gz` を生成 | ○ 定義済み・未実行 | `release.yml` の publish ジョブ。ローカルでは未生成 |
+| ライセンス添付 | `LICENSE`、GStreamer LGPL、x264 GPL、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージには既に同梱。リリース資産としての添付は CI 定義のみ |
+| コード署名 | `signtool` は証明書 Secret がある場合だけ | — 対象外（逸脱） | 既定は未署名。署名済みとは記載しない |
+| ドライラン | `workflow_dispatch`、`publish=false`、成果物を取得 | — 未実施 | 実ワークフロー未実行 |
+| 実リリースからの更新 | 旧版 → 新版、確認ダイアログ、再起動 | — 未実施 | Windows / Linux 実機で未確認 |
+| Windows / AMD 実機 | インストーラー、Spout2、AMF、WASAPI、自動更新 | — 未実施 | §9 の手順で確認する |
+
+### 8.1 この環境で確認したこと
+
+- Linux 開発ホスト（Arch Linux、GStreamer 1.28.8）で、既存の `dist/` に
+  ある AppImage / tar.gz / deb のバイナリを展開し、`--check` が終了コード 0
+  になることを確認しました。
+- `scripts/acceptance-linux.sh --check-only` が `--check` を実行して成功する
+  ことを確認しました。
+- `scripts/make-latest-json.sh` の生成・照合と、`vrc-xtask` の一時鍵による
+  署名・検証・改ざん拒否をローカルで確認しました。
+- `scripts/collect-third-party-source.sh --list` で対象 URL とファイル名を
+  確認しました。
+
+### 8.2 この環境で確認していないこと
+
+- GitHub Actions の `release` ワークフロー実行、下書きリリース、資産照合。
+- Ubuntu 24.04 の GStreamer 1.24 を使った AppImage / tar.gz / deb のビルドと
+  実行、apt による依存解決。
+- Arch pkg の `makepkg` / `pacman -U`、Windows インストーラーの実行。
+- 実 `latest.json` の署名、`SHA256SUMS` の実資産照合、GitHub Releases からの
+  更新確認。
+- 自動更新の適用、録画中の適用ガード、Windows / AMD 実機のすべて。
+
+<a id="windows-distribution-acceptance"></a>
+## 9. Windows 実機での配布・更新受け入れ
+
+Windows 11 x86_64（build 22000 以降）と AMD GPU の実機で、リリース済みの
+資産を使って確認します。結果は §8 の表に反映し、実行するまでは「未検証」の
+ままにします。
+
+### 9.1 資産と署名の確認
+
+1. リリースから資産をダウンロードします。
+
+   ```powershell
+   $tag = "v0.1.0"
+   $dir = Join-Path $env:USERPROFILE "Downloads\vrc-$tag"
+   New-Item -ItemType Directory -Force $dir | Out-Null
+   gh release download $tag --dir $dir
+   ```
+
+2. `SHA256SUMS` と各ファイルの SHA-256 を照合します。
+
+   ```powershell
+   Get-Content (Join-Path $dir "SHA256SUMS") | ForEach-Object {
+       if ($_ -match '^([0-9a-fA-F]{64})\s+(.+)$') {
+           $expected = $Matches[1].ToLowerInvariant()
+           $name = $Matches[2]
+           $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $dir $name)).Hash.ToLowerInvariant()
+           if ($actual -ne $expected) { throw "SHA-256 mismatch: $name" }
+       }
+   }
+   ```
+
+3. Rust がある環境では `latest.json.sig` を検証します。公開鍵はリリース資産の
+   `update-public-key.txt` にあります。
+
+   ```powershell
+   cargo run -p vrc-xtask -- verify-manifest `
+     --manifest (Join-Path $dir "latest.json") `
+     --sig (Join-Path $dir "latest.json.sig") `
+     --public-key (Get-Content (Join-Path $dir "update-public-key.txt") -Raw)
+   ```
+
+4. 署名が一致しない、SHA-256 が一致しない、または資産が欠けている場合は
+   インストールしないでください。
+
+### 9.2 インストールと起動
+
+1. インストーラーを実行します。
+
+   ```powershell
+   $version = "0.1.0"
+   $installer = Join-Path $dir "VRCStreamRecorder-$version-windows-x86_64-setup.exe"
+   Start-Process -FilePath $installer -Wait
+   ```
+
+   SmartScreen が出る場合は「詳細情報」→「実行」で進みます。署名済みと
+   記載できるのは、証明書 Secret を設定したリリースだけです。未署名の
+   リリースでは警告を無効化しないでください。
+
+2. インストール先と `--check` を確認します。
+
+   ```powershell
+   $app = Join-Path $env:LOCALAPPDATA "Programs\VRCStreamRecorder\vrc-stream-recorder.exe"
+   & $app --check
+   ```
+
+   配置は `%LOCALAPPDATA%\Programs\VRCStreamRecorder`、設定は
+   `%APPDATA%\VRCStreamRecorder\config.toml`、録画は
+   `%USERPROFILE%\Videos\VRChat` です。管理者権限は不要です。
+
+3. 実 VRChat を起動し、Stream Camera / Spout2 の `VRCSender1` と音声を
+   使って録画します。§7.2 の手動項目（トレイ、通知、2 回目起動、
+   自動起動）も確認します。
+
+### 9.3 自動更新の確認
+
+1. 1 つ前のバージョンをインストールした状態でアプリを起動し、起動 10 秒後の
+   更新確認、またはトレイの「アップデートを確認」を実行します。
+2. 更新が見つかった場合、通知と設定画面の更新情報を確認します。適用前に
+   ユーザー確認があること、勝手にダウンロード・適用しないことを確認します。
+3. 「更新」を実行し、ダウンロード、署名検証、SHA-256 検証、インストーラーの
+   起動、再起動、新しいバージョンの起動を確認します。
+4. オフライン（ネットワーク切断）で更新確認しても、クラッシュせず、適用も
+   されないことを確認します。
+5. 署名不一致・ハッシュ不一致は自動テストの範囲です。手動で悪意ある
+   `latest.json` を用意する必要はありません。実リリースの資産で、正常系と
+   オフライン系を確認してください。
+
+### 9.4 録画中の更新ガード
+
+1. 実 VRChat またはテストソースで録画を開始します。
+2. 録画中に更新確認を実行し、更新が見つかった状態で「更新」を選びます。
+3. 録画中に適用が始まらないこと、「録画終了後に適用」の通知が出ることを
+   確認します。
+4. 録画を停止し、MP4 が確定した後にだけ更新が適用されることを確認します。
+
+### 9.5 アンインストール
+
+```powershell
+$uninstaller = Join-Path $env:LOCALAPPDATA "Programs\VRCStreamRecorder\unins000.exe"
+Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+```
+
+- アプリ本体、スタートメニュー、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  の `VRCStreamRecorder` が削除されることを確認します。
+- `%APPDATA%\VRCStreamRecorder\config.toml` と `Videos\VRChat` の録画が
+  残ることを確認します。
+
+### 9.6 インストール済みアプリの受け入れスクリプト
+
+インストール済みの実行ファイルに対して、録画と ffprobe の自動チェックを
+実行できます。
+
+```powershell
+pwsh -File scripts\acceptance-windows.ps1 -Installed
+```
+
+`-Installed` は `%LOCALAPPDATA%\Programs\VRCStreamRecorder` の実行ファイルと
+同梱 `gst\plugins` を使います。トレイ、通知、SmartScreen、自動更新の確認は
+手動のままです。実行結果と手動確認の結果を §8 の表に記録してください。

@@ -7,9 +7,11 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 **Spout2PW** 経由で PipeWire の映像ノードとして受け取ります。アプリ本体は
 そのノードを `pipewiresrc` で録画します。
 
-> 現時点の配布物はソースビルドが中心です。deb / AppImage / tar.gz / Arch pkg
-> のパッケージ提供と自動更新は Plan 3 の対象で、このリポジトリの Plan 1 には
-> 含まれません。以下の「配布形態」は提供時の前提を説明したものです。
+> 配布用の deb / AppImage / tar.gz / Arch pkg と Ed25519 署名付き自動更新は
+> Plan 3 で実装・CI 定義済みです。実リリースからのインストールと自動更新は
+> まだ検証していません。以下の「配布形態」は提供時の前提を含みます。状況は
+> [受け入れ基準](../acceptance.md) と [リリース手順](../release.md) を参照して
+> ください。
 
 ## 1. 必要なもの
 
@@ -21,7 +23,7 @@ Linux では VRChat を Steam / Proton で動かし、VRChat の Stream Camera �
 | 通知 | libnotify 対応の通知デーモン |
 | VRChat | Steam 版 VRChat、GE-Proton 11 系 |
 | 映像ブリッジ | メンテナンス済みの Spout2PW |
-| GStreamer | 1.24 以降（提供予定のパッケージ版は同梱または依存として導入する想定） |
+| GStreamer | 1.24 以降（deb / Arch はシステム、AppImage / tar.gz は同梱） |
 
 アプリは GStreamer の次の要素を使います。
 
@@ -42,17 +44,34 @@ CPU フォールバックの `x264enc` は必須です。ハードウェア enco
 
 ### パッケージから導入する場合
 
-Plan 3 で提供予定の deb は、依存パッケージ（GStreamer、PipeWire、libnotify
-など）を apt の依存として導入する想定です。現時点ではパッケージは未提供の
-ため、実際の依存解決は未検証です。
+リリースワークフローは、Ubuntu 24.04 向け deb、AppImage、tar.gz、Arch pkg を
+生成します。実リリースはまだ実行していないため、以下は提供時のコマンドです。
 
 ```bash
-# 提供開始後の想定コマンド
-sudo apt install ./vrc-stream-recorder_*_amd64.deb
+# deb（GStreamer / PipeWire などは apt の依存として導入）
+sudo apt install ./VRCStreamRecorder-<version>-linux-x86_64.deb
+
+# AppImage（GStreamer 1.24 を同梱）
+chmod +x VRCStreamRecorder-<version>-linux-x86_64.AppImage
+./VRCStreamRecorder-<version>-linux-x86_64.AppImage
+
+# tar.gz（AppImage 相当の portable 構成）
+tar -xzf VRCStreamRecorder-<version>-linux-x86_64.tar.gz
+./VRCStreamRecorder/vrc-stream-recorder
+
+# Arch pkg（システムの GStreamer 1.28 を使う）
+sudo pacman -U vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst
 ```
 
-提供予定の deb では、GStreamer を別途手動でインストールする必要はない想定
-です。Ubuntu 24.04 の GStreamer は 1.24 系です。
+各リリースには `SHA256SUMS` が付きます。ダウンロード後に照合してください。
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+Ubuntu 24.04 の GStreamer は 1.24 系です。deb はシステムの GStreamer を
+使います。AppImage / tar.gz はビルドホストの GStreamer 1.24 を同梱する
+想定です。CI での 1.24 ビルドと apt 依存解決は未実行です。
 
 ### ソースからビルドする場合
 
@@ -111,8 +130,8 @@ sudo apt install gnome-shell-extension-appindicator
 
 ## 3. Arch Linux
 
-Arch のシステム GStreamer は 1.28 系です。提供予定のパッケージでは、
-依存関係として GStreamer と PipeWire が入る想定です（Plan 3、未検証）。
+Arch のシステム GStreamer は 1.28 系です。配布パッケージは GStreamer と
+PipeWire を依存として導入します（実リリースは未実行）。
 
 ```bash
 sudo pacman -S --needed \
@@ -256,12 +275,16 @@ root でアプリを起動しないでください。設定ファイルは
 
 ## 9. 配布形態ごとの注意
 
-| 形態 | 提供予定の前提（Plan 3、未検証） |
+| 形態 | 内容（実リリースは未検証） |
 |---|---|
-| deb | Ubuntu 24.04 LTS 向け。システムの GStreamer 1.24 を使い、apt が依存を導入する想定。 |
-| AppImage | GStreamer 1.24 と必要プラグインを同梱する想定。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
-| tar.gz | AppImage 相当の portable 構成。展開して実行ファイルを起動する想定。 |
-| Arch pkg | システムの GStreamer 1.28 を使い、依存として導入する想定。`pacman -U` で導入。 |
+| deb | Ubuntu 24.04 LTS 向け。システムの GStreamer 1.24 を使い、apt が依存を導入する。 |
+| AppImage | GStreamer 1.24 と必要プラグインを同梱する。`chmod +x` して実行。FUSE が使えない環境では `--appimage-extract-and-run` を使う。 |
+| tar.gz | AppImage 相当の portable 構成。展開して実行ファイルを起動する。 |
+| Arch pkg | システムの GStreamer 1.28 を使い、依存として導入する。`pacman -U` で導入。 |
+
+自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
+`latest.json` を確認し、Ed25519 署名と資産の SHA-256 を検証します。適用前に
+確認し、録画中は適用しません。実リリースからの適用は未検証です。
 
 AppImage が起動しない場合は `libfuse2t64`（Ubuntu 24.04）を入れるか、抽出
 実行を使ってください。
@@ -349,4 +372,6 @@ cargo test -p vrc-app --test end_to_end_linux -- --test-threads=1
 - ログファイルは作成しません。診断情報はメモリ上のリングバッファに保持され、
   設定画面から確認・コピーできます。`--debug` を付けると stderr にも出力します。
 - Proton-RTSP は非対応です。
-- Windows 11 対応、配布パッケージ、自動更新は Plan 2 / Plan 3 の対象です。
+- 配布パッケージ、署名付き自動更新、Windows 11 対応は Plan 3 / Plan 2 で
+  実装・CI 定義済みですが、実リリース、Ubuntu 24.04 CI、実機でのインストール
+  と更新適用は未検証です。

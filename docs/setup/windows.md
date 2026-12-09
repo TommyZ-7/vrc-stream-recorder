@@ -6,9 +6,10 @@ ARM64 は起動時またはビルド時に対象外となります。
 
 > **現在の状態:** Plan 2 の Windows 実装（Spout2 受信、D3D11 / AMF、WASAPI、
 > Win32 トレイ、Windows 11 チェック、自動起動、名前付きパイプ）はソースとして
-> 実装済みです。AMD GPU の Windows 11 実機での受け入れはまだ実施しておらず、
-> 配布用インストーラー、コード署名、自動更新は Plan 3 の対象です。実機の
-> 検証状況は [受け入れ基準](../acceptance.md) を参照してください。
+> 実装済みです。配布用インストーラーと Ed25519 署名付き自動更新は Plan 3 で
+> 実装・CI 定義済みですが、AMD GPU の Windows 11 実機での受け入れ、実リリース
+> からのインストール、自動更新の適用は未実行です。検証状況は
+> [受け入れ基準](../acceptance.md) を参照してください。
 
 ## 1. 必要なもの
 
@@ -28,10 +29,12 @@ ARM64 は起動時またはビルド時に対象外となります。
 
 ## 2. 配布フォルダと GStreamer の同梱
 
-利用者向けのフォルダは、実行ファイルの隣に `gst\plugins` を置く構成です。
+配布用インストーラーは、実行ファイルの隣に `gst\plugins` を置く構成です。
+インストール先は `%LOCALAPPDATA%\Programs\VRCStreamRecorder` で、管理者権限は
+不要です。
 
 ```text
-VRCStreamRecorder\
+%LOCALAPPDATA%\Programs\VRCStreamRecorder\
   vrc-stream-recorder.exe
   gst\
     plugins\
@@ -83,8 +86,10 @@ Copy-Item "$gst\bin\*.dll" $dist\
 実行ファイルと同じ階層に置きます。プラグインの依存 DLL が不足する場合は
 `gst-inspect-1.0.exe` で確認してください。
 
-> Plan 2 では配布用のステージングスクリプトをまだ提供していません。上記は
-> 手動配置の例です。インストーラーと配布物の作成は Plan 3 の対象です。
+> Plan 3 の `scripts/stage-windows.ps1` は GStreamer 1.28 の必要プラグインと
+> コア DLL を `dist/windows` にステージし、Inno Setup がインストーラーを
+> 作ります。上記の手動配置は開発時の例です。CI のステージングとインストーラー
+> は定義済みですが、この環境では実行していません。
 
 ## 3. AMD ドライバーと AMF
 
@@ -284,9 +289,31 @@ WASAPI の入力は不要です。トレイまたは OSC から開始・停止�
 `--test-source` は Spout2 の受信、AMF、WASAPI の実機経路を検証しません。
 それらは実機受け入れで確認します。
 
-## 12. 初回起動と SmartScreen
+## 12. インストーラー、初回起動、SmartScreen
 
-配布物にコード署名は行いません。初回起動時に Windows SmartScreen の
+### 12.1 インストーラー
+
+リリース資産の `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` を実行
+します。ユーザー単位のインストーラーで、管理者権限は不要です。
+
+- インストール先: `%LOCALAPPDATA%\Programs\VRCStreamRecorder`
+- スタートメニューのショートカットを作成
+- デスクトップのショートカットと自動起動は既定でオフ（任意）
+- アンインストールはアプリ本体、スタートメニュー、`HKCU\...\Run` の
+  `VRCStreamRecorder` を削除し、設定と録画は残す
+
+サイレントインストールの例:
+
+```powershell
+.\VRCStreamRecorder-<version>-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+インストーラーは CI でサイレントインストール / アンインストールを試験する
+定義ですが、この環境では Windows 実行をしていません。
+
+### 12.2 コード署名と SmartScreen
+
+配布物は既定ではコード署名しません。初回起動時に Windows SmartScreen の
 「Windows によって PC が保護されました」が表示される場合があります。
 
 1. 「詳細情報」をクリックします。
@@ -294,10 +321,26 @@ WASAPI の入力は不要です。トレイまたは OSC から開始・停止�
 3. 「実行」をクリックします。
 
 SmartScreen をシステム全体で無効化しないでください。配布物のハッシュや
-入手元を確認できない場合は実行しないでください。
+入手元を確認できない場合は実行しないでください。リリースの `SHA256SUMS` と
+`update-public-key.txt` で資産と署名を確認できます。
 
-インストーラーはまだ提供していません。フォルダを任意の場所に展開して
-`vrc-stream-recorder.exe` を実行してください。
+証明書 Secret を設定した CI だけが `signtool` で署名します。未署名の
+リリースを「署名済み」と記載しないでください。
+
+### 12.3 自動更新
+
+自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
+`latest.json` を確認し、Ed25519 署名と資産の SHA-256 を検証します。適用前に
+ユーザーへ確認し、録画中は適用しません。
+
+- トレイの「アップデートを確認」から手動確認できます。
+- 更新が見つかっても、確認するまでダウンロード・適用しません。
+- 録画中に適用を選んだ場合は、録画停止と MP4 確定後に適用します。
+- オフライン、署名不一致、ハッシュ不一致では適用しません。
+
+実リリースからの適用は未検証です。手順は
+[受け入れ基準 §9](../acceptance.md#windows-distribution-acceptance) を参照して
+ください。
 
 ## 13. トラブルシューティング
 
@@ -328,4 +371,6 @@ SmartScreen をシステム全体で無効化しないでください。配布�
 - AMD GPU の Windows 11 実機受け入れは未実施です。NVIDIA / Intel の実機
   経路も未検証です。
 - 2160p60 / H.264 level 5.2 の実機確認は未実施です。
-- インストーラー、配布パッケージ、自動更新、コード署名は Plan 3 の対象です。
+- インストーラー、配布パッケージ、自動更新は Plan 3 で実装・CI 定義済み
+  ですが、実リリース、Windows 実機でのインストール、自動更新の適用は未検証
+  です。コード署名は既定では行いません。

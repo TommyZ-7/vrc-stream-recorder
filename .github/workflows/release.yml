@@ -1,0 +1,528 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v (must match Cargo.toml when publish=true)"
+        required: true
+        type: string
+      publish:
+        description: "Create the GitHub release after verification"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Public key embedded into the release binaries. Set this as a repository
+  # variable; it is not a secret. Release builds must not trust the dev key.
+  UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+  GSTREAMER_128_VERSION: "1.28.8"
+  GSTREAMER_124_VERSION: "1.24.2"
+
+jobs:
+  version:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      arch_version: ${{ steps.resolve.outputs.arch_version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve and validate version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${UPDATE_PUBLIC_KEY:-}" ]]; then
+            echo "::error::Repository variable UPDATE_PUBLIC_KEY is required; release binaries must not embed the development key."
+            exit 1
+          fi
+
+          cargo_version="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && $1 == "version" {
+              gsub(/"/, "", $3)
+              print $3
+              exit
+            }
+          ' Cargo.toml)"
+          if [[ -z "$cargo_version" ]]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml."
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            publish="true"
+          else
+            version="${{ inputs.version }}"
+            version="${version#v}"
+            publish="${{ inputs.publish }}"
+            tag="v$version"
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version: $version"
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^v[0-9] ]]; then
+            echo "::error::Release tag must start with v followed by a digit: $tag"
+            exit 1
+          fi
+
+          if [[ "$publish" == "true" && "$version" != "$cargo_version" ]]; then
+            echo "::error::Release version $version does not match Cargo.toml version $cargo_version."
+            echo "Bump [workspace.package].version before publishing; dry runs (publish=false) may override it."
+            exit 1
+          fi
+          if [[ "$publish" != "true" && "$version" != "$cargo_version" ]]; then
+            echo "::warning::Dry run version $version differs from Cargo.toml version $cargo_version; artifacts are not publishable."
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "arch_version=${version//-/_}" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$version tag=$tag publish=$publish (Cargo.toml $cargo_version)"
+
+  windows:
+    name: Windows installer
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install GStreamer 1.28
+        shell: pwsh
+        run: |
+          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GSTREAMER_128_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GSTREAMER_128_VERSION.exe"
+          Invoke-WebRequest -Uri $url -OutFile gstreamer.exe
+          $installer = Start-Process .\gstreamer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel','/DIR=C:\gstreamer\1.0\msvc_x86_64' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) {
+            throw "GStreamer installer failed with exit code $($installer.ExitCode)"
+          }
+          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_PATH=C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
+          echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
+
+      - name: Build release application and Spout2 plugin
+        shell: pwsh
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          if (-not $env:UPDATE_PUBLIC_KEY) {
+            throw 'UPDATE_PUBLIC_KEY is required for release builds.'
+          }
+          cargo build --release --locked -p vrc-app -p vrc-spout2src
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Stage the trimmed GStreamer runtime
+        shell: pwsh
+        run: ./scripts/stage-windows.ps1
+
+      - name: Check the staged package
+        shell: pwsh
+        run: ./scripts/check-windows-stage.ps1
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer (optional code signing)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          ./scripts/build-installer.ps1 -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "installer build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Test silent install and uninstall
+        shell: pwsh
+        run: ./scripts/test-installer.ps1
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/VRCStreamRecorder-${{ env.VERSION }}-windows-x86_64-setup.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux packages
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      VRC_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang libclang-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
+            libpipewire-0.3-dev libdbus-1-dev libnotify-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfuse2t64 squashfs-tools file ffmpeg python3
+
+      - name: Build deb
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          if [ -z "${UPDATE_PUBLIC_KEY:-}" ]; then
+            echo "::error::UPDATE_PUBLIC_KEY is required for release builds."
+            exit 1
+          fi
+          ./scripts/build-deb.sh
+
+      - name: Build AppImage
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          VRC_SKIP_BUILD: "1"
+        run: ./scripts/build-appimage.sh
+
+      - name: Build portable tar.gz
+        env:
+          VRC_SKIP_BUILD: "1"
+        run: ./scripts/build-tarball.sh
+
+      - name: Check AppImage
+        run: APPIMAGE_EXTRACT_AND_RUN=1 "./dist/VRCStreamRecorder-${VERSION}-linux-x86_64.AppImage" --check
+
+      - name: Check portable tar.gz
+        run: |
+          mkdir -p "$RUNNER_TEMP/vrc-tar"
+          tar -xzf "dist/VRCStreamRecorder-${VERSION}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/vrc-tar"
+          "$RUNNER_TEMP/vrc-tar/VRCStreamRecorder/vrc-stream-recorder" --check
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/VRCStreamRecorder-${{ env.VERSION }}-linux-x86_64.AppImage
+            dist/VRCStreamRecorder-${{ env.VERSION }}-linux-x86_64.deb
+            dist/VRCStreamRecorder-${{ env.VERSION }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  arch:
+    name: Arch Linux package
+    needs: version
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH_VERSION: ${{ needs.version.outputs.arch_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and runtime dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust cargo pkgconf clang \
+            gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+            gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+            libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
+            libxcursor libxrandr libxi libxcb mesa libglvnd
+          useradd -m builder
+
+      - name: Build package from the release commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch_version="$ARCH_VERSION"
+          work=/tmp/archpkg
+          rm -rf "$work"
+          mkdir -p "$work"
+
+          # Build from the checked-out commit, not a tag URL, so manual dry runs
+          # and tag releases use the same source and no network copy. Arch
+          # pkgver cannot contain a hyphen, so a prerelease version is mapped
+          # from 0.1.1-test to 0.1.1_test for the package only.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git archive --format=tar.gz \
+            --prefix="vrc-stream-recorder-$arch_version/" \
+            -o "$work/vrc-stream-recorder-$arch_version.tar.gz" HEAD
+          cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
+          sed -i "s/^pkgver=.*/pkgver=$arch_version/" "$work/PKGBUILD"
+          sed -i "s|^source=.*|source=(\"vrc-stream-recorder-$arch_version.tar.gz\")|" "$work/PKGBUILD"
+          sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
+
+          chown -R builder:builder "$work"
+          su builder -c "cd '$work' && PKGDEST='$work' makepkg -f --nocheck"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          install -m 0644 "$work/vrc-stream-recorder-$arch_version-1-x86_64.pkg.tar.zst" \
+            "$GITHUB_WORKSPACE/dist/vrc-stream-recorder-$arch_version-1-x86_64.pkg.tar.zst"
+
+          pacman -U --noconfirm "$GITHUB_WORKSPACE/dist/vrc-stream-recorder-$arch_version-1-x86_64.pkg.tar.zst"
+          vrc-stream-recorder --check
+
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: dist/vrc-stream-recorder-${{ env.ARCH_VERSION }}-1-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  publish:
+    name: Sign, verify, and publish
+    needs: [version, windows, linux, arch]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH_VERSION: ${{ needs.version.outputs.arch_version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PUBLISH: ${{ needs.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify expected assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            "VRCStreamRecorder-${VERSION}-windows-x86_64-setup.exe"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.AppImage"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.deb"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.tar.gz"
+            "vrc-stream-recorder-${ARCH_VERSION}-1-x86_64.pkg.tar.zst"
+          )
+          for name in "${expected[@]}"; do
+            if [[ ! -s "dist/$name" ]]; then
+              echo "::error::Missing release asset: dist/$name"
+              exit 1
+            fi
+          done
+          ls -l dist
+
+      - name: Add GPL source offer and license assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp LICENSE dist/LICENSE
+          cp packaging/linux/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-linux.txt
+          cp packaging/windows/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-windows.txt
+          cp packaging/licenses/LGPL-2.1.txt dist/LICENSE-GStreamer-LGPL-2.1.txt
+          cp packaging/licenses/GPL-2.0.txt dist/LICENSE-x264-GPL-2.0.txt
+          cp packaging/licenses/BSD-2-Clause-Spout2.txt dist/LICENSE-Spout2-BSD-2-Clause.txt
+          cp packaging/licenses/OFL-1.1-NotoSansJP.txt dist/LICENSE-NotoSansJP-OFL-1.1.txt
+          cp crates/ui/assets/fonts/OFL.txt dist/OFL.txt
+          # Public, non-secret key used by users to verify latest.json.sig.
+          printf '%s\n' "$UPDATE_PUBLIC_KEY" > dist/update-public-key.txt
+
+      - name: Collect application source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz \
+            --prefix="VRCStreamRecorder-${VERSION}/" \
+            -o "dist/VRCStreamRecorder-${VERSION}-source.tar.gz" HEAD
+
+      - name: Collect third-party source
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/collect-third-party-source.sh \
+            --output dist \
+            --app-version "$VERSION" \
+            --gstreamer-128 "$GSTREAMER_128_VERSION" \
+            --gstreamer-124 "$GSTREAMER_124_VERSION"
+
+      - name: Generate latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/make-latest-json.sh \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --assets-dir dist \
+            --windows "VRCStreamRecorder-${VERSION}-windows-x86_64-setup.exe" \
+            --appimage "VRCStreamRecorder-${VERSION}-linux-x86_64.AppImage" \
+            --deb "VRCStreamRecorder-${VERSION}-linux-x86_64.deb" \
+            --tar "VRCStreamRecorder-${VERSION}-linux-x86_64.tar.gz" \
+            --arch "vrc-stream-recorder-${ARCH_VERSION}-1-x86_64.pkg.tar.zst" \
+            --notes-ja "VRC Stream Recorder ${VERSION} を公開しました。変更点と検証状況はリリースノートを参照してください。" \
+            --notes-en "VRC Stream Recorder ${VERSION} is available. See the release notes for changes and verification status." \
+            --out dist/latest.json
+
+      - name: Sign latest.json with the Ed25519 release key
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
+            echo "::error::Secret UPDATE_SIGNING_KEY is required to sign latest.json."
+            exit 1
+          fi
+          umask 077
+          key_file="$(mktemp "${RUNNER_TEMP:-/tmp}/vrc-update-signing-key.XXXXXX")"
+          cleanup() { rm -f "$key_file"; }
+          trap cleanup EXIT
+          # Do not echo the key or enable shell tracing around this step.
+          printf '%s' "$UPDATE_SIGNING_KEY" > "$key_file"
+          cargo run --locked -p vrc-xtask -- sign-manifest \
+            --key "$key_file" \
+            --in dist/latest.json \
+            --out dist/latest.json.sig
+          rm -f "$key_file"
+          test -s dist/latest.json.sig
+          cargo run --locked -p vrc-xtask -- verify-manifest \
+            --manifest dist/latest.json \
+            --sig dist/latest.json.sig \
+            --public-key "$UPDATE_PUBLIC_KEY"
+
+      - name: Verify manifest hashes and sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/make-latest-json.sh \
+            --check dist/latest.json \
+            --assets-dir dist \
+            --version "$VERSION"
+
+      - name: Mark dry-run artifacts
+        if: needs.version.outputs.publish != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/DRY-RUN.txt <<EOF
+          This is a workflow_dispatch dry run for version ${VERSION}.
+          No GitHub release was created and the latest.json URLs do not exist.
+          Set publish=true (and use the Cargo.toml version) to publish.
+          EOF
+
+      - name: Write SHA256SUMS and verify every asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs -r sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload dry-run artifacts
+        if: needs.version.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-${{ env.VERSION }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create draft release, upload, and verify assets
+        if: needs.version.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Delete the stale draft or choose a new version."
+            exit 1
+          fi
+
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+          fi
+
+          python3 - "$VERSION" > release-notes.md <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          manifest = json.loads(Path("dist/latest.json").read_text(encoding="utf-8"))
+          notes = manifest.get("notes", {})
+          print(f"# VRC Stream Recorder {version}")
+          print()
+          print("## 日本語")
+          print()
+          print(notes.get("ja", ""))
+          print()
+          print("## English")
+          print()
+          print(notes.get("en", ""))
+          print()
+          print("## Assets")
+          print()
+          for key, asset in sorted(manifest.get("assets", {}).items()):
+              print(f"- `{key}`: {asset['url']}")
+          print()
+          print("## Verification")
+          print()
+          print("Download `SHA256SUMS` and run `sha256sum -c SHA256SUMS`.")
+          print("`latest.json.sig` is an Ed25519 signature over the exact `latest.json` bytes.")
+          print("See `SOURCE-OFFER.txt` and `third-party-source.tar.gz` for corresponding source.")
+          PY
+
+          gh release create "$TAG" \
+            --draft \
+            --title "VRC Stream Recorder $VERSION" \
+            --notes-file release-notes.md
+          gh release upload "$TAG" dist/*
+
+          gh release view "$TAG" --json assets --jq '.assets[].name' \
+            | LC_ALL=C sort > "$RUNNER_TEMP/remote-assets.txt"
+          find dist -maxdepth 1 -type f -printf '%f\n' \
+            | LC_ALL=C sort > "$RUNNER_TEMP/local-assets.txt"
+          diff -u "$RUNNER_TEMP/local-assets.txt" "$RUNNER_TEMP/remote-assets.txt"
+
+          if [[ "$VERSION" == *-* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          echo "Published $TAG with all verified assets."

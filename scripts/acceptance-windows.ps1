@@ -21,6 +21,7 @@
 #
 # Usage:
 #   pwsh -File scripts/acceptance-windows.ps1
+#   pwsh -File scripts/acceptance-windows.ps1 -Installed          # installed app
 #   pwsh -File scripts/acceptance-windows.ps1 -SkipSender          # use VRChat's camera
 #   pwsh -File scripts/acceptance-windows.ps1 -TestSource          # no VRChat/Spout2
 #   pwsh -File scripts/acceptance-windows.ps1 -AllowSoftwareEncoder
@@ -56,6 +57,9 @@ param(
 
     # ffprobe executable.
     [string]$Ffprobe = 'ffprobe',
+
+    # Use the per-user installed application instead of target\release/debug.
+    [switch]$Installed,
 
     # Application OSC receive port.
     [int]$OscPort = 9001
@@ -110,13 +114,20 @@ function Find-AppPath {
     if ($AppPath) {
         return (Resolve-Path $AppPath).Path
     }
+    if ($Installed) {
+        $installed = Join-Path $env:LOCALAPPDATA 'Programs\VRCStreamRecorder\vrc-stream-recorder.exe'
+        if (Test-Path $installed) {
+            return (Resolve-Path $installed).Path
+        }
+        throw "Installed application not found at $installed. Run the release installer first, or pass -AppPath."
+    }
     foreach ($profile in @('release', 'debug')) {
         $candidate = Join-Path $repoRoot "target\$profile\vrc-stream-recorder.exe"
         if (Test-Path $candidate) {
             return $candidate
         }
     }
-    throw 'vrc-stream-recorder.exe was not found. Build it or pass -AppPath.'
+    throw 'vrc-stream-recorder.exe was not found. Build it or pass -AppPath / -Installed.'
 }
 
 function Find-SenderPath {
@@ -362,7 +373,9 @@ try {
     Write-Host '  - start/stop/failure balloons are visible'
     Write-Host '  - a second launch focuses the running instance'
     Write-Host '  - autostart survives logout/login'
-    Write-Host '  - staged folder starts after SmartScreen "More info" -> "Run"'
+    Write-Host '  - staged folder or installed app starts after SmartScreen "More info" -> "Run"'
+    Write-Host '  - release SHA256SUMS and latest.json.sig verify'
+    Write-Host '  - auto-update check, confirmation, apply; NOT during recording'
     Write-Host '  - real VRChat camera and audio path, if a test sender was used'
     exit 0
 }
