@@ -20,12 +20,25 @@ fn check_reports_windows_elements() {
     let report = vrc_gstpipe::check(Platform::Windows);
 
     assert!(report.gstreamer_version.starts_with("1."));
-    assert!(!report.missing_required.contains(&"wasapi2src".to_string()));
     assert!(
-        !report
-            .missing_required
-            .contains(&"d3d11convert".to_string())
+        report.missing_required.is_empty(),
+        "required Windows elements are missing: {:?}",
+        report.missing_required
     );
+    for element in vrc_gstpipe::required_elements(Platform::Windows) {
+        assert!(
+            !report.missing_required.contains(&element.to_string()),
+            "documented required element `{element}` is missing"
+        );
+    }
+    for encoder in ["amfh264enc", "mfh264enc", "x264enc"] {
+        assert!(
+            report.encoders.iter().any(|available| available == encoder),
+            "encoder `{encoder}` was not reported in Encoders: {:?}",
+            report.encoders
+        );
+    }
+    assert!(report.aac.is_some(), "no AAC encoder factory was found");
 }
 
 #[test]

@@ -798,7 +798,7 @@ third-party-source/                             (GStreamer, x264 などの対応
 | Windows 実機が AMD のみ | NVIDIA / Intel 経路が未検証 | AMD `amfh264enc` を主経路として受け入れ。他ベンダは「実装済み・実機未検証」と明記。 |
 | Linux に実 VRChat / Spout2PW がない | アプリ単位音声と実映像の受け入れ不可 | `pw-play` とテストソースで検証。実 VRChat 受け入れは利用者環境で別途実施する。 |
 | 自動更新の deb/Arch 適用に権限が必要 | 更新失敗 | `pkexec` の有無を確認し、失敗時は手動コマンドを案内。AppImage / Windows を先に検証。 |
-| コード署名なし | SmartScreen 警告 | README に明記。CI に署名フック。 |
+| コード署名なし | SmartScreen 警告 | README に明記。署名は行わない（配布時の扱いは Plan 3）。 |
 | HDR 非対応 | 要件 §15 の一部未達 | 逸脱として明記。HDR 検出時は開始失敗＋通知。 |
 | GPL-3.0 と x264 の配布 | ライセンス違反 | アプリ本体を GPL-3.0 とし、対応ソース・ライセンス表示をリポジトリとリリース資産に同梱。 |
 | 日本語フォントのサイズ | 配布サイズ増 | Noto Sans JP を同梱（数 MB）。許容。 |

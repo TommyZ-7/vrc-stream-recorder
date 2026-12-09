@@ -101,6 +101,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows tests did not compile: $LASTEXITCODE"
           }
+      - name: Compile Windows test-source build
+        shell: pwsh
+        run: |
+          # The synthetic Windows sources live behind the app's test-source
+          # feature. Compile them without running hardware paths.
+          cargo test -p vrc-app --features test-source --no-run
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-app test-source build did not compile: $LASTEXITCODE"
+          }
       - name: Run app Windows platform checks
         shell: pwsh
         run: |
@@ -112,6 +121,18 @@ jobs:
           cargo test -p vrc-app --test windows_platform -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows platform checks failed with exit code $LASTEXITCODE"
+          }
+      - name: Run app Windows unit tests
+        shell: pwsh
+        run: |
+          # Run the app library units, including the --check sender-error
+          # classification tests. No hardware or sender is needed.
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $env:GST_PLUGIN_PATH_1_0 = $pluginDir
+          cargo test -p vrc-app --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-app Windows unit tests failed with exit code $LASTEXITCODE"
           }
       - name: Run Windows --check
         shell: pwsh
@@ -139,8 +160,17 @@ jobs:
       - name: Build Spout2 test sender
         shell: pwsh
         run: |
-          cmake -S tools/spout2-test-sender -B build-spout2-sender -G "Visual Studio 17 2022" -A x64
+          # Let CMake select the Visual Studio generator installed on the
+          # runner. Hard-coding a VS version breaks when windows-latest moves
+          # ahead; -A x64 keeps the target architecture deterministic.
+          cmake -S tools/spout2-test-sender -B build-spout2-sender -A x64
+          if ($LASTEXITCODE -ne 0) {
+            throw "Spout2 test sender configuration failed with exit code $LASTEXITCODE"
+          }
           cmake --build build-spout2-sender --config Release
+          if ($LASTEXITCODE -ne 0) {
+            throw "Spout2 test sender build failed with exit code $LASTEXITCODE"
+          }
       # WARP may not support the shared textures Spout requires, so the runtime
       # checks are compile/runtime evidence only. Real Spout shared-texture
       # acceptance is manual on the user's AMD Windows 11 machine.

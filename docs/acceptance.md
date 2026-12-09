@@ -65,8 +65,9 @@
    - HDR 検出は単体テストで確認済み。実 HDR 入力での開始失敗は未確認。
 
 2. **Windows コード署名なし**
-   - Windows のコード署名は実施しない。SmartScreen の警告が出る可能性がある。
-   - CI に証明書 Secret を追加した場合の署名フックは Plan 2 で用意する。
+   - Windows のコード署名は実装していない。SmartScreen の警告が出る可能性がある。
+   - 証明書を使う署名フックも実装していない。配布時の署名は Plan 3 の
+     配布計画で扱う。
    - 自動更新の Ed25519 署名は Plan 3 の必須要件。
 
 3. **Linux GStreamer 1.24 に Vulkan Video なし**
@@ -135,8 +136,8 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | 項目 | CI / 自動 | ローカル確認 | AMD 実機 | 根拠・手順 |
 |---|---|---|---|---|
 | Windows ワークスペースのコンパイル | ○ ワークフロー定義済み・未実行 | ◐ `x86_64-pc-windows-gnu` で check（GStreamer はホスト pkg-config の代替） | — | `.github/workflows/windows.yml` |
-| Windows アプリ / 統合テストのコンパイル | ○ 定義済み・未実行 | ◐ 同上（`--all-targets`） | — | `cargo test -p vrc-app --no-run` |
-| `--check` の必須要素 (`spout2src`, `wasapi2src`, `d3d11convert`, `mfh264enc`, `x264enc`) | ○ テスト定義済み | — 実行不可 | — 未検証 | `crates/app/tests/windows_platform.rs` |
+| Windows アプリ / 統合テストのコンパイル | ○ 定義済み・未実行 | ◐ 同上（`--all-targets`） | — | `cargo test -p vrc-app --no-run`、`--features test-source --no-run` |
+| `--check` の必須要素 (`spout2src`, `wasapi2src`, `d3d11convert`, `mfh264enc`, `x264enc`) | ○ テスト定義済み | — 実行不可 | — 未検証 | `crates/app/tests/windows_platform.rs`。HDR / 非対応形式などの probe 失敗は終了コード 1 |
 | 同梱 `gstspout2.dll` の登録と D3D11 caps | ○ CI 手順あり | — 実行不可 | — 未検証 | `gst-inspect-1.0 spout2src` |
 | Spout2 `VRCSender1` の受信（テスト送信ツール） | — 実 GPU 待ち | — | — 未検証 | `scripts/acceptance-windows.ps1` |
 | Spout2 実 VRChat カメラの受信 | — | — | — 未検証 | 手動 |
@@ -146,7 +147,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
 | AAC 48 kHz ステレオ / fMP4 確定 | — | — | — 未検証 | `scripts/acceptance-windows.ps1` |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |
-| OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1` |
+| OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1`。手動停止のみチャットボックス、自動停止は `false` 書き戻しのみ |
 | 自動起動（`HKCU\...\Run`）とログイン時起動 | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/platform-windows/src/autostart.rs` |
 | 名前付きパイプの単一インスタンスと設定画面フォーカス | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/ipc/src/windows.rs` |
 | 配置（`gst\plugins` 同梱）と起動 | — | — | — 未検証 | `docs/setup/windows.md` |

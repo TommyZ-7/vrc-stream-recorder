@@ -17,7 +17,7 @@
 
 [CmdletBinding()]
 param(
-    # Skip the cargo test steps. fmt and clippy still run.
+    # Skip the cargo test steps. fmt, clippy, and compile checks still run.
     [switch]$SkipTests,
 
     # Skip the built-binary `--check` step.
@@ -56,6 +56,33 @@ function Find-PluginDir {
     return $null
 }
 
+function Resolve-PluginDir {
+    if ($PluginDir) {
+        $resolved = (Resolve-Path $PluginDir).Path
+        if (-not (Test-Path (Join-Path $resolved 'gstspout2.dll'))) {
+            throw "gstspout2.dll was not found in -PluginDir $resolved."
+        }
+        return $resolved
+    }
+
+    $resolved = Find-PluginDir
+    if ($resolved) {
+        return $resolved
+    }
+
+    Write-Host '==> gstspout2.dll was not found; building vrc-spout2src'
+    & cargo build -p vrc-spout2src
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build -p vrc-spout2src failed with exit code $LASTEXITCODE"
+    }
+
+    $resolved = Find-PluginDir
+    if (-not $resolved -or -not (Test-Path (Join-Path $resolved 'gstspout2.dll'))) {
+        throw 'gstspout2.dll was not found after building vrc-spout2src.'
+    }
+    return $resolved
+}
+
 try {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw 'cargo was not found. Install Rust from https://rustup.rs and reopen the terminal.'
@@ -66,6 +93,22 @@ try {
     Invoke-Checked 'cargo fmt --check' { cargo fmt --check }
     Invoke-Checked 'cargo clippy --workspace --all-targets' {
         cargo clippy --workspace --all-targets -- -D warnings
+    }
+    # This compiles the Windows `--test-source` branch without running it.
+    Invoke-Checked 'cargo check -p vrc-app --features test-source --all-targets' {
+        cargo check -p vrc-app --features test-source --all-targets
+    }
+
+    # The app Windows platform test now asserts that every required element,
+    # including spout2src, is present. Resolve the plugin before tests so the
+    # test and `--check` see the same GST_PLUGIN_PATH.
+    $needsPlugin = (-not $SkipTests) -or (-not $SkipCheck)
+    $resolvedPluginDir = $null
+    if ($needsPlugin) {
+        $resolvedPluginDir = Resolve-PluginDir
+        $env:GST_PLUGIN_PATH = $resolvedPluginDir
+        $env:GST_PLUGIN_PATH_1_0 = $resolvedPluginDir
+        Write-Host "Using Spout2 plugin from: $resolvedPluginDir"
     }
 
     if (-not $SkipTests) {
@@ -80,31 +123,6 @@ try {
     }
 
     if (-not $SkipCheck) {
-        $resolvedPluginDir = $null
-        if ($PluginDir) {
-            $resolvedPluginDir = (Resolve-Path $PluginDir).Path
-        } else {
-            $resolvedPluginDir = Find-PluginDir
-            if (-not $resolvedPluginDir) {
-                Write-Host '==> gstspout2.dll was not found; building vrc-spout2src'
-                & cargo build -p vrc-spout2src
-                if ($LASTEXITCODE -ne 0) {
-                    throw "cargo build -p vrc-spout2src failed with exit code $LASTEXITCODE"
-                }
-                $resolvedPluginDir = Find-PluginDir
-            }
-        }
-
-        if (-not $resolvedPluginDir -or -not (Test-Path (Join-Path $resolvedPluginDir 'gstspout2.dll'))) {
-            throw 'gstspout2.dll was not found. Build vrc-spout2src or pass -PluginDir.'
-        }
-
-        # `--check` requires spout2src in the required-element list. Point
-        # GStreamer at the freshly built plugin, matching the CI workflow.
-        $env:GST_PLUGIN_PATH = $resolvedPluginDir
-        $env:GST_PLUGIN_PATH_1_0 = $resolvedPluginDir
-        Write-Host "Using Spout2 plugin from: $resolvedPluginDir"
-
         Invoke-Checked 'cargo run -p vrc-app -- --check' {
             cargo run -p vrc-app -- --check
         }

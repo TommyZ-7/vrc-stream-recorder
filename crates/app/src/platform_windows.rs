@@ -19,6 +19,7 @@ use vrc_platform::audio::{
     AudioInput, Notification, Notifier, OscSink, RealDiskSpace, SystemClock,
 };
 use vrc_platform::video::VideoInput;
+use vrc_platform_windows::spout::VRC_SENDER_NAME;
 use vrc_platform_windows::{
     WindowsAutostart, WindowsMicInput, WindowsPaths, WindowsVideoInput, WindowsVrchatAudio,
     bundled_plugin_dir, configure_plugin_path, expected_plugin_dir, find_vrchat_processes,
@@ -74,8 +75,9 @@ pub fn configure_bundled_plugins() -> Option<PathBuf> {
 ///
 /// Required elements come from [`vrc_gstpipe::check`]. A missing Spout2 sender
 /// or VRChat process is reported but does not fail the check because the user
-/// may run it before starting VRChat; an existing sender that fails validation
-/// does fail the check.
+/// may run it before starting VRChat. Only the exact no-sender error is treated
+/// as "unavailable"; every other probe failure (HDR, unsupported format or
+/// size, device error, timeout) is a validation failure and exits 1.
 pub fn check_command() -> ExitCode {
     let report = vrc_gstpipe::check(Platform::Windows);
 
@@ -136,16 +138,29 @@ fn print_plugin_paths() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SenderState {
     /// No sender is currently publishing `VRCSender1`.
-    Missing,
+    Unavailable,
     /// The sender exists but fails the recording preflight policy.
     Invalid,
     /// The sender exists and passes validation.
     Valid,
 }
 
+/// Whether `error` is the known "sender was not found" probe result.
+///
+/// `spout::map_probe_error` maps that one GStreamer message to
+/// `VideoUnavailable` with the bare sender name. Every other probe error is
+/// either a different variant (HDR, resolution, timeout, GStreamer error) or a
+/// `VideoUnavailable` with a detail suffix and must fail `--check`.
+fn is_missing_sender(error: &StartError) -> bool {
+    matches!(
+        error,
+        StartError::VideoUnavailable(detail) if detail == VRC_SENDER_NAME
+    )
+}
+
 /// Probe and print the VRChat Spout2 sender.
 fn print_spout_sender() -> SenderState {
-    match probe_spout_sender("VRCSender1") {
+    match probe_spout_sender(VRC_SENDER_NAME) {
         Ok(info) => {
             println!(
                 "Spout sender: {} {}x{} {:?} adapter LUID 0x{:x}",
@@ -158,14 +173,18 @@ fn print_spout_sender() -> SenderState {
                     SenderState::Valid
                 }
                 Err(err) => {
-                    println!("Spout sender validation: failed ({err})");
+                    println!("Spout sender validation: failed ({})", err.detail());
                     SenderState::Invalid
                 }
             }
         }
+        Err(err) if is_missing_sender(&err) => {
+            println!("Spout sender: unavailable ({VRC_SENDER_NAME} was not found)");
+            SenderState::Unavailable
+        }
         Err(err) => {
-            println!("Spout sender: unavailable ({err})");
-            SenderState::Missing
+            println!("Spout sender validation: failed ({})", err.detail());
+            SenderState::Invalid
         }
     }
 }
@@ -281,4 +300,38 @@ impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
 
     fn chatbox(&self, _message: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_no_sender_error_is_unavailable() {
+        assert!(is_missing_sender(&StartError::VideoUnavailable(
+            VRC_SENDER_NAME.to_owned()
+        )));
+    }
+
+    #[test]
+    fn probe_and_validation_failures_are_not_missing() {
+        for error in [
+            StartError::VideoHdrUnsupported,
+            StartError::VideoResolutionUnsupported {
+                width: 640,
+                height: 360,
+            },
+            StartError::Timeout("Spout sender probe"),
+            StartError::GstInitFailed("registry unavailable".to_owned()),
+            StartError::VideoUnavailable(format!(
+                "{VRC_SENDER_NAME}: unsupported sender format BGRx"
+            )),
+            StartError::VideoUnavailable(format!("{VRC_SENDER_NAME} was not found")),
+        ] {
+            assert!(
+                !is_missing_sender(&error),
+                "{error:?} must fail the check, not be treated as a missing sender"
+            );
+        }
+    }
 }

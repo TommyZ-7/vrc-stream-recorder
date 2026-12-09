@@ -45,10 +45,13 @@ VRCStreamRecorder\
 ```
 
 アプリは起動時に、実行ファイルと同じ場所の `gst\plugins` を検出すると、
-`gst::init` より前に `GST_PLUGIN_PATH` と `GST_PLUGIN_SYSTEM_PATH` をその
-フォルダへ設定します。これにより、システムに別の GStreamer が入っていても
-同梱版のプラグインだけを使います。`gst\plugins` が見つからない開発実行では
-環境変数を変更せず、インストール済みの GStreamer を使います。
+`gst::init` より前に `GST_PLUGIN_PATH` と `GST_PLUGIN_SYSTEM_PATH` を設定
+します。`GST_PLUGIN_SYSTEM_PATH` は同梱フォルダだけに限定しますが、
+`GST_PLUGIN_PATH` は既存のエントリを残したまま同梱フォルダを先頭に追加
+します。そのため、`GST_PLUGIN_PATH` に別のプラグインディレクトリが設定
+されている開発環境では、それらのプラグインも読み込まれます。
+`gst\plugins` が見つからない開発実行では環境変数を変更せず、インストール
+済みの GStreamer を使います。
 
 ### ソースからビルドして配置する場合
 
@@ -127,15 +130,23 @@ AMD GPU のみです。
 
 ### Spout2 テスト送信ツール
 
-実機受け入れでは、VRChat のカメラの代わりにリポジトリ同梱の
-`spout2-test-sender.exe` を使えます。
+実機受け入れでは、VRChat のカメラの代わりにリポジトリの
+`tools/spout2-test-sender` を CMake でビルドした
+`spout2-test-sender.exe` を使えます。配布物には含まれないため、リポジトリ
+からビルドしてください。
 
 ```powershell
-.\spout2-test-sender.exe --sender VRCSender1 --width 1920 --height 1080 --fps 60 --seconds 35
+cmake -S tools\spout2-test-sender -B build-spout2-sender -A x64
+cmake --build build-spout2-sender --config Release
+
+.\build-spout2-sender\Release\spout2-test-sender.exe `
+  --sender VRCSender1 --width 1920 --height 1080 --fps 60 --seconds 35
 ```
 
-テスト送信ツールは映像だけを送ります。VRChat の音声を録音する受け入れでは、
-VRChat を起動して音声セッションを有効にしておく必要があります。
+CMake の既定の Visual Studio ジェネレーターを使い、`-A x64` でアーキテク
+チャーだけを固定します。テスト送信ツールは映像だけを送ります。VRChat の
+音声を録音する受け入れでは、VRChat を起動して音声セッションを有効にして
+おく必要があります。
 
 ## 5. VRChat の OSC を有効にする
 
@@ -149,6 +160,11 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 アプリは既定で **9001 で受信し、9000 へ送信**します。VRChat の既定が
 9000 受信 / 9001 送信のため、アプリ側と向きが逆に見えます。録画開始 /
 停止のアドレスは `/avatar/parameters/VRCStreamCam_Record` です。
+
+チャットボックス通知は、録画開始時と、**トレイ / 設定画面 / OSC からの
+手動停止時**に送信します。入力消失・空き容量不足・パイプラインエラー・
+解像度分割などの自動停止と、アプリ終了時は、録画状態 `false` の書き戻し
+だけを行い、チャットボックス通知は送りません。
 
 ```powershell
 # PowerShell から UDP で OSC Bool を送る例は scripts\acceptance-windows.ps1 を参照
@@ -217,7 +233,7 @@ Encoders: ["amfh264enc", "mfh264enc", "x264enc"]
 AAC: aacenc
 Bundled plugins: C:\VRCStreamRecorder\gst\plugins (gstspout2.dll: yes)
 Plugin search paths:
-  C:\VRCStreamRecorder\gst\plugins (exists: True, gstspout2.dll: yes)
+  C:\VRCStreamRecorder\gst\plugins (exists: true, gstspout2.dll: yes)
 Spout sender: VRCSender1 1920x1080 Bgra adapter LUID 0x1a2b3c
 Spout sender validation: ok
 VRChat: VRChat.exe (PID 1234) audio session active
@@ -229,15 +245,19 @@ VRChat: VRChat.exe (PID 1234) audio session active
 - `Optional` は任意のハードウェア要素です。`amfh264enc` が `Encoders` に
   出ていれば AMF を利用できます。
 - `Bundled plugins` は実行ファイル隣の `gst\plugins` の検出結果です。
-- `Spout sender: unavailable` は VRChat のカメラが起動していない場合にも
-  表示されます。この状態でも `--check` は成功しますが、録画開始には送信元が
-  必要です。送信元が存在するのに検証に失敗した場合は終了コード 1 です。
+- `Spout sender: unavailable` は `VRCSender1` がまだ存在しない既知の
+  ケースだけに表示されます。VRChat のカメラが起動していない場合もこの
+  状態ですが、`--check` は成功します。録画開始には送信元が必要です。
+- HDR / 10-bit、BGRx などの非対応形式、非対応サイズ、probe のタイムアウト、
+  デバイスエラーなど、送信元が見つかった後の失敗は
+  `Spout sender validation: failed (...)` と表示し、終了コード 1 に
+  なります。
 - `VRChat: not running` はプロセスが見つからない状態です。VRChat 音声を
   使う録画では起動と音声セッションが必要です。
 
-必須要素が欠けている、または既存の送信元が HDR / 非対応形式の場合は終了
-コード 1、それ以外は 0 です。`--check` はトレイ、設定画面、単一インスタンス
-のパイプを使いません。
+必須要素が欠けている場合、または送信元の probe / 検証に失敗した場合は
+終了コード 1、送信元が存在しないだけの場合は 0 です。`--check` はトレイ、
+設定画面、単一インスタンスのパイプを使いません。
 
 ## 11. `--test-source` で録画を確認する
 
@@ -279,6 +299,7 @@ SmartScreen をシステム全体で無効化しないでください。配布�
 |---|---|
 | SmartScreen が表示される | 署名なしのため想定どおり。「詳細情報」→「実行」。無効化はしない |
 | `Spout sender: unavailable` | VRChat のカメラと Stream Camera / Spout2 が有効か、送信名が `VRCSender1` か確認 |
+| `Spout sender validation: failed` | HDR / 10-bit、非対応形式・サイズ、GPU デバイス、probe タイムアウトを確認。エラー詳細を記録する |
 | 録画開始時に adapter エラー | VRChat とアプリを同じ AMD GPU に割り当てる。`--check` の LUID を確認 |
 | `VRChat audio session inactive` / 音声が無い | VRChat を起動し、実際に音声を再生しているか確認。既定の出力デバイスと音声セッションを見直す |
 | マイクが見つからない | Windows の入力デバイスとプライバシー設定を確認。設定画面で既定以外のデバイスを選ぶ |

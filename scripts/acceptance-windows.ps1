@@ -132,7 +132,7 @@ function Find-SenderPath {
             return $candidate
         }
     }
-    throw 'spout2-test-sender.exe was not found. Build it, pass -SenderPath, or use -SkipSender.'
+    throw 'spout2-test-sender.exe was not found. Build it with: cmake -S tools\spout2-test-sender -B build-spout2-sender -A x64; cmake --build build-spout2-sender --config Release. Or pass -SenderPath / -SkipSender.'
 }
 
 function Find-PluginDir([string]$App) {
