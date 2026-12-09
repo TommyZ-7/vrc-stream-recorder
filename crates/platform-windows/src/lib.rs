@@ -29,7 +29,8 @@ pub use audio::{
 pub use autostart::{WindowsAutostart, autostart_command};
 pub use console::install_quit_handler;
 pub use ipc::{
-    IpcError, IpcListener, IpcMessage, PIPE_NAME, default_socket_path, pipe_path, send_message,
+    IpcError, IpcListener, IpcMessage, PIPE_NAME_PREFIX, default_socket_path, pipe_name, pipe_path,
+    send_message,
 };
 pub use notify::WindowsNotifier;
 pub use os::{

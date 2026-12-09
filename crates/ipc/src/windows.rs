@@ -2,11 +2,17 @@
 
 //! Windows named-pipe implementation of the single-instance IPC.
 //!
-//! The server owns one message-mode pipe instance at a time and serves it from
-//! a dedicated thread. Every client connection carries exactly one JSON
-//! message, matching the Unix implementation's newline-terminated protocol.
-//! `PIPE_REJECT_REMOTE_CLIENTS` keeps the pipe local to the machine; the
-//! default security descriptor restricts it to the current user's token.
+//! The server keeps one message-mode pipe instance open for its whole life and
+//! reuses it with `DisconnectNamedPipe`/`ConnectNamedPipe`, so a second process
+//! never observes a "no pipe" gap between messages. Every client connection
+//! carries exactly one JSON message, matching the Unix implementation's
+//! newline-terminated protocol.
+//!
+//! The pipe name is suffixed with the current Windows session id, which keeps
+//! fast-user-switching sessions apart. `PIPE_REJECT_REMOTE_CLIENTS` blocks
+//! remote clients; the default process DACL is the second access-control layer.
+//! A stricter per-user SID security descriptor is not constructed here and is a
+//! documented limitation.
 
 use std::ffi::c_void;
 use std::io;
@@ -14,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
     ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
@@ -31,15 +37,16 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
 use windows::core::{Error as WindowsError, PCWSTR};
 
 use crate::{IpcError, IpcMessage};
 
-/// Name of the process-wide single-instance pipe.
-pub const PIPE_NAME: &str = r"\\.\pipe\vrc-stream-recorder";
+/// Base name of the per-session single-instance pipe.
+pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\vrc-stream-recorder";
 
 /// Maximum size of one JSON message, in bytes.
 const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
@@ -48,8 +55,13 @@ const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
 /// is discarded. This prevents a silent client from wedging the server.
 const READ_TIMEOUT_MS: u32 = 1_000;
 
-/// How long `send_message` waits for a busy pipe before giving up.
-const SEND_WAIT_MS: u32 = 500;
+/// Maximum time `send_message` spends retrying a busy pipe. This is longer than
+/// the server read timeout so a connection stuck with a silent client can be
+/// discarded and the new client retried.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One `WaitNamedPipeW` slice while retrying a busy pipe.
+const SEND_POLL_MS: u32 = 250;
 
 /// Listening end of the single-instance pipe.
 pub struct IpcListener {
@@ -60,20 +72,20 @@ pub struct IpcListener {
 }
 
 impl IpcListener {
-    /// Bind the named pipe, replacing no state because pipes vanish with their
-    /// last handle.
+    /// Bind the per-session named pipe.
     ///
-    /// `path` is used when it already names a pipe (`\\.\pipe\...`); otherwise
-    /// the fixed [`PIPE_NAME`] is used so callers can keep passing a runtime
-    /// directory derived path. A busy pipe means another instance owns the
+    /// `path` is used when it already names a pipe (`\\.\pipe\...`,
+    /// case-insensitive); otherwise the application's per-session
+    /// [`pipe_name`] is used so callers can keep passing a runtime-directory
+    /// derived path. A busy pipe means another instance owns the
     /// single-instance role and is reported as [`IpcError::AlreadyRunning`].
     pub fn bind(path: &Path) -> Result<IpcListener, IpcError> {
         let pipe_name = pipe_name_for(path);
         let listener_path = PathBuf::from(&pipe_name);
 
         // Ask an existing instance to come to the front. A missing pipe is the
-        // normal first-instance path; a busy pipe is resolved by the create
-        // call below.
+        // normal first-instance path; an unresponsive busy pipe is resolved by
+        // the create call below.
         if send_to_pipe(&pipe_name, IpcMessage::ShowSettings).unwrap_or(false) {
             return Err(IpcError::AlreadyRunning);
         }
@@ -128,24 +140,15 @@ impl IpcListener {
 
     /// Receives a queued message without blocking.
     pub fn try_recv(&self) -> Result<Option<IpcMessage>, IpcError> {
-        match self.receiver.try_recv() {
-            Ok(Ok(message)) => Ok(Some(message)),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Ok(None),
-        }
+        try_recv_channel(&self.receiver)
     }
 
     /// Waits up to `timeout` for the next message.
     ///
-    /// A timeout is reported as `Ok(None)`, and a closed listener behaves the
-    /// same way so shutdown does not surface a spurious error.
+    /// A timeout is reported as `Ok(None)`. A stopped listener thread is an
+    /// error so callers can log/recover instead of silently polling forever.
     pub fn recv_blocking(&self, timeout: Duration) -> Result<Option<IpcMessage>, IpcError> {
-        match self.receiver.recv_timeout(timeout) {
-            Ok(Ok(message)) => Ok(Some(message)),
-            Ok(Err(err)) => Err(err),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Ok(None),
-        }
+        recv_channel(&self.receiver, timeout)
     }
 
     /// Path of the named pipe.
@@ -170,32 +173,88 @@ impl Drop for IpcListener {
 
 /// Sends one message to the pipe at `path`.
 ///
-/// Returns `Ok(false)` when no listener is running.
+/// Returns `Ok(false)` only when no listener exists. A pipe that stays busy
+/// past the retry deadline returns [`IpcError::Timeout`], distinguishing a
+/// present-but-unresponsive server from an absent one.
 pub fn send_message(path: &Path, msg: IpcMessage) -> Result<bool, IpcError> {
     send_to_pipe(&pipe_name_for(path), msg)
 }
 
-/// Default pipe location. The runtime directory is ignored because Windows
-/// named pipes do not live on the filesystem.
+/// Default pipe location for this Windows session.
 pub fn default_socket_path(_runtime_dir: &Path) -> PathBuf {
-    PathBuf::from(PIPE_NAME)
+    PathBuf::from(pipe_name())
+}
+
+/// Per-session pipe name.
+///
+/// The suffix is the Windows session id (the same boundary fast user switching
+/// creates). If the session id cannot be read, session 0 is used as a stable
+/// fallback so same-user single-instance behavior still works.
+pub fn pipe_name() -> String {
+    format!("{PIPE_NAME_PREFIX}-session-{}", current_session_id())
+}
+
+fn current_session_id() -> u32 {
+    let mut session_id = 0u32;
+    // SAFETY: both calls take plain process identifiers/output pointers.
+    let pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: `session_id` is a valid output pointer.
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
+    if ok.is_ok() { session_id } else { 0 }
+}
+
+fn is_pipe_path(raw: &str) -> bool {
+    raw.get(..PIPE_NAME_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PIPE_NAME_PREFIX))
 }
 
 fn pipe_name_for(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\.\pipe\") {
-        raw.into_owned()
-    } else {
-        PIPE_NAME.to_owned()
+    // Non-UTF-8 paths cannot be valid pipe names (the pipe namespace is a
+    // Unicode object-manager path); fall back to the application default
+    // instead of manufacturing a lossy name.
+    match path.to_str() {
+        Some(raw) if is_pipe_path(raw) => raw.to_owned(),
+        _ => pipe_name(),
     }
+}
+
+fn try_recv_channel(
+    receiver: &Receiver<Result<IpcMessage, IpcError>>,
+) -> Result<Option<IpcMessage>, IpcError> {
+    match receiver.try_recv() {
+        Ok(Ok(message)) => Ok(Some(message)),
+        Ok(Err(err)) => Err(err),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => Err(listener_stopped()),
+    }
+}
+
+fn recv_channel(
+    receiver: &Receiver<Result<IpcMessage, IpcError>>,
+    timeout: Duration,
+) -> Result<Option<IpcMessage>, IpcError> {
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(message)) => Ok(Some(message)),
+        Ok(Err(err)) => Err(err),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(listener_stopped()),
+    }
+}
+
+fn listener_stopped() -> IpcError {
+    IpcError::Io(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "Windows IPC listener thread stopped",
+    ))
 }
 
 fn send_to_pipe(pipe_name: &str, msg: IpcMessage) -> Result<bool, IpcError> {
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
     let mut bytes = serde_json::to_vec(&msg)?;
     bytes.push(b'\n');
+    let deadline = Instant::now() + SEND_TIMEOUT;
 
-    for _ in 0..2 {
+    loop {
         // SAFETY: `wide` is a NUL-terminated pipe name and all other arguments
         // are valid for a blocking client handle.
         let opened = unsafe {
@@ -230,18 +289,39 @@ fn send_to_pipe(pipe_name: &str, msg: IpcMessage) -> Result<bool, IpcError> {
             Err(err) => match win32_code(&err) {
                 code if code == ERROR_FILE_NOT_FOUND.0 => return Ok(false),
                 code if code == ERROR_PIPE_BUSY.0 => {
-                    // SAFETY: `wide` is a valid pipe name.
-                    let ready = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), SEND_WAIT_MS) };
-                    if !ready.as_bool() {
-                        return Ok(false);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(IpcError::Timeout);
                     }
+                    let wait_ms =
+                        u32::try_from(remaining.as_millis().min(u128::from(SEND_POLL_MS)).max(1))
+                            .unwrap_or(SEND_POLL_MS);
+
+                    // SAFETY: `wide` is a valid pipe name.
+                    let ready = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), wait_ms) };
+                    if !ready.as_bool() {
+                        // SAFETY: reads the error from WaitNamedPipeW.
+                        let wait_error = unsafe { GetLastError() };
+                        if wait_error.0 == ERROR_FILE_NOT_FOUND.0 {
+                            return Ok(false);
+                        }
+                        if wait_error.0 == ERROR_ACCESS_DENIED.0 {
+                            return Err(IpcError::Io(io::Error::from_raw_os_error(
+                                wait_error.0 as i32,
+                            )));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(IpcError::Timeout);
+                        }
+                    }
+                    // Always retry CreateFileW after a successful wait; a
+                    // transient busy state must not end the loop.
+                    continue;
                 }
                 _ => return Err(IpcError::Io(io_error(err))),
             },
         }
     }
-
-    Ok(false)
 }
 
 /// Returns true when a bind failure means another instance owns the pipe.
@@ -257,7 +337,7 @@ fn create_pipe(pipe_name: &str) -> Result<HANDLE, IpcError> {
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated pipe name; the security descriptor is
     // the process default, which limits access to the current user, SYSTEM,
-    // and administrators.
+    // and administrators for this session-scoped name.
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
@@ -328,30 +408,45 @@ fn pipe_thread(
     control: Arc<PipeControl>,
 ) {
     let io_event = OwnedHandle::from_raw(io_event);
-    let mut next = Some(OwnedHandle::from_raw(initial_pipe));
+    let mut pipe = OwnedHandle::from_raw(initial_pipe);
 
-    loop {
+    'run: loop {
         if control.stop.load(Ordering::SeqCst) {
             break;
         }
 
-        let pipe = match next.take() {
-            Some(pipe) => pipe,
-            None => match create_pipe(&pipe_name) {
-                Ok(handle) => OwnedHandle(handle),
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
+        match serve(&pipe, &control, io_event.0, &sender) {
+            ServeOutcome::Continue => {}
+            ServeOutcome::Stop => break,
+            ServeOutcome::Recreate => {
+                drop(pipe);
+                loop {
+                    if control.stop.load(Ordering::SeqCst) {
+                        break 'run;
+                    }
+                    match create_pipe(&pipe_name) {
+                        Ok(handle) => {
+                            pipe = OwnedHandle(handle);
+                            break;
+                        }
+                        Err(err) => {
+                            if sender.send(Err(err)).is_err() {
+                                break 'run;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                 }
-            },
-        };
-
-        let keep_going = serve(&pipe, &control, io_event.0, &sender);
-        drop(pipe);
-        if !keep_going {
-            break;
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
+}
+
+enum ServeOutcome {
+    Continue,
+    Stop,
+    Recreate,
 }
 
 fn serve(
@@ -359,33 +454,37 @@ fn serve(
     control: &PipeControl,
     io_event: HANDLE,
     sender: &Sender<Result<IpcMessage, IpcError>>,
-) -> bool {
+) -> ServeOutcome {
     match connect(pipe.0, control, io_event) {
         ConnectResult::Connected => {}
-        ConnectResult::Stopped => return false,
-        ConnectResult::Failed => return true,
+        ConnectResult::Stopped => return ServeOutcome::Stop,
+        ConnectResult::Failed => return ServeOutcome::Recreate,
     }
 
     match read_message(pipe.0, control, io_event) {
         ReadResult::Message(Ok(message)) => {
             if sender.send(Ok(message)).is_err() {
-                return false;
+                return ServeOutcome::Stop;
             }
         }
         ReadResult::Message(Err(err)) => {
             if sender.send(Err(err)).is_err() {
-                return false;
+                return ServeOutcome::Stop;
             }
         }
         ReadResult::Empty | ReadResult::Timeout => {}
-        ReadResult::Stopped => return false,
+        ReadResult::Stopped => return ServeOutcome::Stop,
     }
 
-    // SAFETY: disconnects the client from a server instance we still own.
-    unsafe {
-        let _ = DisconnectNamedPipe(pipe.0);
+    // SAFETY: disconnects the client from the server instance we still own.
+    // Reusing this handle (instead of dropping it) leaves the pipe object
+    // present for the next ConnectNamedPipe, eliminating the reconnect gap.
+    match unsafe { DisconnectNamedPipe(pipe.0) } {
+        Ok(()) => {}
+        Err(err) if win32_code(&err) == ERROR_PIPE_NOT_CONNECTED.0 => {}
+        Err(_) => return ServeOutcome::Recreate,
     }
-    true
+    ServeOutcome::Continue
 }
 
 enum ConnectResult {
@@ -416,11 +515,7 @@ fn connect(pipe: HANDLE, control: &PipeControl, io_event: HANDLE) -> ConnectResu
                         cancel_and_drain(pipe, &overlapped);
                         ConnectResult::Stopped
                     }
-                    IoWait::Timeout => {
-                        cancel_and_drain(pipe, &overlapped);
-                        ConnectResult::Failed
-                    }
-                    IoWait::Failed => {
+                    IoWait::Timeout | IoWait::Failed => {
                         cancel_and_drain(pipe, &overlapped);
                         ConnectResult::Failed
                     }
@@ -458,6 +553,10 @@ enum ReadResult {
     Stopped,
 }
 
+fn is_pipe_closed(code: u32) -> bool {
+    code == ERROR_BROKEN_PIPE.0 || code == ERROR_PIPE_NOT_CONNECTED.0 || code == ERROR_NO_DATA.0
+}
+
 fn read_message(pipe: HANDLE, control: &PipeControl, io_event: HANDLE) -> ReadResult {
     let mut buffer = vec![0u8; PIPE_BUFFER_SIZE as usize];
     // SAFETY: `io_event` is a manual-reset event owned by the pipe thread.
@@ -474,8 +573,9 @@ fn read_message(pipe: HANDLE, control: &PipeControl, io_event: HANDLE) -> ReadRe
     // operation completes or is canceled.
     match unsafe { ReadFile(pipe, Some(&mut buffer), None, Some(&mut overlapped)) } {
         Ok(()) => {}
-        Err(err) => match win32_code(&err) {
-            code if code == ERROR_IO_PENDING.0 => {
+        Err(err) => {
+            let code = win32_code(&err);
+            if code == ERROR_IO_PENDING.0 {
                 match wait_for_io(io_event, control.event.0, READ_TIMEOUT_MS) {
                     IoWait::Ready => {}
                     IoWait::Stop => {
@@ -493,34 +593,40 @@ fn read_message(pipe: HANDLE, control: &PipeControl, io_event: HANDLE) -> ReadRe
                         ))));
                     }
                 }
-            }
-            code if code == ERROR_BROKEN_PIPE.0
-                || code == ERROR_PIPE_NOT_CONNECTED.0
-                || code == ERROR_NO_DATA.0 =>
-            {
+            } else if is_pipe_closed(code) || code == ERROR_MORE_DATA.0 {
+                // Oversized messages and clients that closed immediately are
+                // discarded without parsing a partial JSON document.
                 return ReadResult::Empty;
+            } else if code == ERROR_OPERATION_ABORTED.0 {
+                return if control.stop.load(Ordering::SeqCst) {
+                    ReadResult::Stopped
+                } else {
+                    ReadResult::Empty
+                };
+            } else {
+                return ReadResult::Message(Err(IpcError::Io(io_error(err))));
             }
-            _ => return ReadResult::Message(Err(IpcError::Io(io_error(err)))),
-        },
+        }
     }
 
     let mut read = 0u32;
     // SAFETY: `overlapped` belongs to the completed read operation.
     match unsafe { GetOverlappedResult(pipe, &overlapped, &mut read, false) } {
         Ok(()) => {}
-        Err(err) => match win32_code(&err) {
-            code if code == ERROR_BROKEN_PIPE.0
-                || code == ERROR_PIPE_NOT_CONNECTED.0
-                || code == ERROR_NO_DATA.0
-                || code == ERROR_MORE_DATA.0
-                || code == ERROR_OPERATION_ABORTED.0 =>
-            {
-                // Oversized messages are discarded rather than parsed
-                // partially, matching the "one full message" contract.
+        Err(err) => {
+            let code = win32_code(&err);
+            if is_pipe_closed(code) || code == ERROR_MORE_DATA.0 {
                 return ReadResult::Empty;
             }
-            _ => return ReadResult::Message(Err(IpcError::Io(io_error(err)))),
-        },
+            if code == ERROR_OPERATION_ABORTED.0 {
+                return if control.stop.load(Ordering::SeqCst) {
+                    ReadResult::Stopped
+                } else {
+                    ReadResult::Empty
+                };
+            }
+            return ReadResult::Message(Err(IpcError::Io(io_error(err))));
+        }
     }
 
     if read == 0 {
@@ -597,6 +703,7 @@ fn io_error(error: WindowsError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -612,24 +719,66 @@ mod tests {
         ))
     }
 
+    fn raw_send(path: &Path, bytes: &[u8]) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a valid pipe name and the handle is closed by
+        // `OwnedHandle`.
+        let handle = match unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            Ok(handle) => OwnedHandle(handle),
+            Err(_) => return false,
+        };
+        let mut written = 0u32;
+        // SAFETY: the pipe is connected and `bytes` lives through the call.
+        unsafe { WriteFile(handle.0, Some(bytes), Some(&mut written), None).is_ok() }
+    }
+
     #[test]
-    fn default_socket_path_is_the_fixed_pipe() {
+    fn default_socket_path_is_the_per_session_pipe() {
         assert_eq!(
             default_socket_path(Path::new(r"C:\Users\test\AppData\Local\Temp")),
-            PathBuf::from(PIPE_NAME)
+            PathBuf::from(pipe_name())
         );
     }
 
     #[test]
-    fn runtime_paths_resolve_to_the_fixed_pipe() {
+    fn pipe_name_is_stable_and_session_scoped() {
+        let first = pipe_name();
+        assert_eq!(first, pipe_name());
+        assert!(first.starts_with(PIPE_NAME_PREFIX));
+        assert!(first.contains("-session-"));
+    }
+
+    #[test]
+    fn runtime_paths_resolve_to_the_default_pipe() {
         assert_eq!(
             pipe_name_for(Path::new(r"C:\Users\test\runtime\vrc-stream-recorder.sock")),
-            PIPE_NAME
+            pipe_name()
         );
+    }
+
+    #[test]
+    fn explicit_pipe_paths_are_case_insensitive() {
         assert_eq!(
-            pipe_name_for(Path::new(r"\\.\pipe\custom-test-pipe")),
-            r"\\.\pipe\custom-test-pipe"
+            pipe_name_for(Path::new(r"\\.\PIPE\custom-test-pipe")),
+            r"\\.\PIPE\custom-test-pipe"
         );
+    }
+
+    #[test]
+    fn non_utf8_paths_fall_back_to_the_default_pipe() {
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&[0xD800]));
+        assert!(path.to_str().is_none());
+        assert_eq!(pipe_name_for(&path), pipe_name());
     }
 
     #[test]
@@ -643,6 +792,39 @@ mod tests {
             Some(IpcMessage::ShowSettings)
         );
         assert_eq!(listener.path(), path);
+    }
+
+    #[test]
+    fn back_to_back_messages_reuse_the_pipe_instance() {
+        let path = unique_pipe("reconnect");
+        let listener = IpcListener::bind(&path).unwrap();
+
+        for _ in 0..2 {
+            assert!(send_message(&path, IpcMessage::ShowSettings).unwrap());
+            assert_eq!(
+                listener.recv_blocking(Duration::from_secs(2)).unwrap(),
+                Some(IpcMessage::ShowSettings)
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_message_is_discarded_and_the_listener_recovers() {
+        let path = unique_pipe("oversized");
+        let listener = IpcListener::bind(&path).unwrap();
+
+        let oversized = vec![b'x'; PIPE_BUFFER_SIZE as usize + 1024];
+        let _ = raw_send(&path, &oversized);
+        assert_eq!(
+            listener.recv_blocking(Duration::from_millis(400)).unwrap(),
+            None
+        );
+
+        assert!(send_message(&path, IpcMessage::ShowSettings).unwrap());
+        assert_eq!(
+            listener.recv_blocking(Duration::from_secs(2)).unwrap(),
+            Some(IpcMessage::ShowSettings)
+        );
     }
 
     #[test]
@@ -676,5 +858,17 @@ mod tests {
         let path = unique_pipe("try");
         let listener = IpcListener::bind(&path).unwrap();
         assert_eq!(listener.try_recv().unwrap(), None);
+    }
+
+    #[test]
+    fn a_disconnected_listener_channel_is_an_error() {
+        let (sender, receiver) = crossbeam_channel::unbounded::<Result<IpcMessage, IpcError>>();
+        drop(sender);
+
+        assert!(matches!(try_recv_channel(&receiver), Err(IpcError::Io(_))));
+        assert!(matches!(
+            recv_channel(&receiver, Duration::from_millis(10)),
+            Err(IpcError::Io(_))
+        ));
     }
 }

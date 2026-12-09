@@ -38,4 +38,4 @@ pub use unix::{IpcListener, default_socket_path, send_message};
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{IpcListener, PIPE_NAME, default_socket_path, send_message};
+pub use windows::{IpcListener, PIPE_NAME_PREFIX, default_socket_path, pipe_name, send_message};

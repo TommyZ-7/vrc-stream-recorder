@@ -83,6 +83,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-platform-windows unit tests failed with exit code $LASTEXITCODE"
           }
+      - name: Test Windows named-pipe IPC
+        shell: pwsh
+        run: |
+          # The tests bind unique per-process pipe names and do not need
+          # VRChat or GStreamer.
+          cargo test -p vrc-ipc -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-ipc unit tests failed with exit code $LASTEXITCODE"
+          }
       - name: Compile app Windows tests
         shell: pwsh
         run: |

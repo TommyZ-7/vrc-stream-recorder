@@ -4,17 +4,18 @@
 //!
 //! The implementation lives in [`vrc_ipc`] because the command-line and
 //! application layers already depend on that crate. This module re-exports the
-//! named-pipe API together with the platform bundle's canonical pipe name.
+//! named-pipe API together with the platform bundle's per-session pipe name.
 
 use std::path::PathBuf;
 
 pub use vrc_ipc::{
-    IpcError, IpcListener, IpcMessage, PIPE_NAME, default_socket_path, send_message,
+    IpcError, IpcListener, IpcMessage, PIPE_NAME_PREFIX, default_socket_path, pipe_name,
+    send_message,
 };
 
 /// Filesystem-style path of the named pipe, for diagnostics and logging.
 pub fn pipe_path() -> PathBuf {
-    PathBuf::from(PIPE_NAME)
+    PathBuf::from(pipe_name())
 }
 
 #[cfg(test)]

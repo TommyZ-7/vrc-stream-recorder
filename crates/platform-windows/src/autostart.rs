@@ -39,31 +39,35 @@ impl WindowsAutostart {
         WindowsAutostart { exe: exe.into() }
     }
 
-    /// Whether the `Run` value exists.
+    /// Whether the application's `Run` value exists.
     ///
     /// A different value (for example from an older installation path) still
     /// counts as enabled; calling [`set(true)`](Self::set) rewrites it.
     pub fn is_enabled(&self) -> bool {
+        self.value_exists(VALUE_NAME)
+    }
+
+    /// Creates or removes the application's autostart entry.
+    pub fn set(&self, enabled: bool) -> Result<(), PlatformError> {
+        if enabled {
+            self.write_value(VALUE_NAME)
+        } else {
+            self.delete_value(VALUE_NAME)
+        }
+    }
+
+    fn value_exists(&self, value_name: &str) -> bool {
         let key = match open_key(KEY_QUERY_VALUE) {
             Ok(key) => key,
             Err(_) => return false,
         };
-        let value_name = HSTRING::from(VALUE_NAME);
+        let value_name = HSTRING::from(value_name);
         // SAFETY: `key` is an open registry key and the value name is valid.
         let status = unsafe { RegQueryValueExW(key.0, &value_name, None, None, None, None) };
         status == ERROR_SUCCESS
     }
 
-    /// Creates or removes the autostart entry.
-    pub fn set(&self, enabled: bool) -> Result<(), PlatformError> {
-        if enabled {
-            self.write_command()
-        } else {
-            self.remove_command()
-        }
-    }
-
-    fn write_command(&self) -> Result<(), PlatformError> {
+    fn write_value(&self, value_name: &str) -> Result<(), PlatformError> {
         let mut raw = HKEY::default();
         let subkey = HSTRING::from(RUN_KEY);
         // SAFETY: `raw` is a valid output pointer and the strings live through
@@ -92,19 +96,19 @@ impl WindowsAutostart {
         // the duration of the call.
         let bytes =
             unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 2) };
-        let value_name = HSTRING::from(VALUE_NAME);
+        let value_name = HSTRING::from(value_name);
         // SAFETY: `key` is open for writing and `bytes` lives through the call.
         let status = unsafe { RegSetValueExW(key.0, &value_name, None, REG_SZ, Some(bytes)) };
         check_status(status)
     }
 
-    fn remove_command(&self) -> Result<(), PlatformError> {
+    fn delete_value(&self, value_name: &str) -> Result<(), PlatformError> {
         let key = match open_key(KEY_SET_VALUE) {
             Ok(key) => key,
             Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) => return Ok(()),
             Err(err) => return Err(PlatformError::Io(err)),
         };
-        let value_name = HSTRING::from(VALUE_NAME);
+        let value_name = HSTRING::from(value_name);
         // SAFETY: `key` is open for writing and the value name is valid.
         let status = unsafe { RegDeleteValueW(key.0, &value_name) };
         if status == ERROR_FILE_NOT_FOUND {
@@ -179,12 +183,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes to HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"]
-    fn registry_entry_round_trips() {
+    #[ignore = "writes a test-named value under HKCU Run; run manually on Windows"]
+    fn registry_entry_round_trips_without_touching_the_real_value() {
+        // Never use VALUE_NAME here: an ignored test must not delete or
+        // overwrite a real installation's autostart entry.
+        let value_name = format!("VRCStreamRecorderTest-{}", std::process::id());
         let auto = WindowsAutostart::new(std::env::current_exe().unwrap());
-        auto.set(true).unwrap();
-        assert!(auto.is_enabled());
-        auto.set(false).unwrap();
-        assert!(!auto.is_enabled());
+
+        struct Cleanup<'a> {
+            auto: &'a WindowsAutostart,
+            value_name: &'a str,
+        }
+
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.auto.delete_value(self.value_name);
+            }
+        }
+
+        let cleanup = Cleanup {
+            auto: &auto,
+            value_name: &value_name,
+        };
+
+        auto.write_value(&value_name).unwrap();
+        assert!(auto.value_exists(&value_name));
+        auto.delete_value(&value_name).unwrap();
+        assert!(!auto.value_exists(&value_name));
+
+        drop(cleanup);
     }
 }

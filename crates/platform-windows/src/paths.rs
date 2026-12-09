@@ -109,15 +109,54 @@ impl AppPaths for WindowsPaths {
         };
 
         // ShellExecuteW returns a value <= 32 to signal an error.
-        if result.0 as isize <= 32 {
-            let source = io::Error::from_raw_os_error(result.0 as i32);
-            Err(PlatformError::Command {
-                command: "explorer.exe".to_owned(),
-                source,
-            })
+        let code = result.0 as usize;
+        if code <= 32 {
+            Err(shell_execute_error(code))
         } else {
             Ok(())
         }
+    }
+}
+
+/// Map ShellExecuteW's legacy `SE_ERR_*`/integer result to a descriptive error.
+fn shell_execute_error(code: usize) -> PlatformError {
+    let (kind, message) = match code {
+        0 => (
+            io::ErrorKind::OutOfMemory,
+            "the operating system ran out of memory",
+        ),
+        2 => (io::ErrorKind::NotFound, "the file was not found"),
+        3 => (io::ErrorKind::NotFound, "the path was not found"),
+        5 => (io::ErrorKind::PermissionDenied, "access was denied"),
+        8 => (
+            io::ErrorKind::OutOfMemory,
+            "there was not enough memory to complete the operation",
+        ),
+        26 => (
+            io::ErrorKind::InvalidInput,
+            "a file sharing violation occurred",
+        ),
+        27 => (
+            io::ErrorKind::InvalidInput,
+            "the file association is incomplete or invalid",
+        ),
+        28 => (io::ErrorKind::TimedOut, "the DDE transaction timed out"),
+        29 => (io::ErrorKind::Other, "the DDE transaction failed"),
+        30 => (io::ErrorKind::Other, "the DDE transaction is busy"),
+        31 => (io::ErrorKind::Other, "there is no association for the file"),
+        32 => (io::ErrorKind::Other, "the required DLL was not found"),
+        _ => (
+            io::ErrorKind::Other,
+            "an unknown ShellExecuteW error occurred",
+        ),
+    };
+
+    PlatformError::Command {
+        command: "explorer.exe".to_owned(),
+        source: io::Error::new(
+            kind,
+            format!("ShellExecuteW failed with code {code}: {message}"),
+        ),
     }
 }
 
@@ -178,5 +217,16 @@ mod tests {
         ] {
             assert!(directory.is_absolute(), "{directory:?} is not absolute");
         }
+    }
+
+    #[test]
+    fn shell_execute_errors_are_descriptive() {
+        let missing = shell_execute_error(3);
+        let text = missing.to_string();
+        assert!(text.contains("code 3"), "{text}");
+        assert!(text.contains("path was not found"), "{text}");
+
+        let unknown = shell_execute_error(99);
+        assert!(unknown.to_string().contains("unknown"), "{unknown}");
     }
 }
