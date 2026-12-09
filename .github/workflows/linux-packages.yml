@@ -1,9 +1,13 @@
 name: linux-packages
 
 on:
-  push:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   GSTREAMER_VERSION: "1.28.8"
@@ -12,7 +16,26 @@ env:
   UPDATE_PUBLIC_KEY: "OKJ++j6huQ95rOnBVSD7gD1tdzG+zgH9fALsDWgNOIg="
 
 jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle: ${{ steps.check.outputs.bundle }}
+    steps:
+      - id: check
+        env:
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "bundle=true" >> "$GITHUB_OUTPUT"
+          elif [[ ",${LABELS}," == *",bundle-check,"* ]]; then
+            echo "bundle=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bundle=false" >> "$GITHUB_OUTPUT"
+          fi
+
   gstreamer:
+    needs: gate
+    if: needs.gate.outputs.bundle == 'true'
     name: GStreamer 1.28.8 Linux prefix
     runs-on: ubuntu-24.04
     steps:
@@ -60,7 +83,8 @@ jobs:
 
   deb:
     name: Ubuntu 24.04 deb
-    needs: gstreamer
+    needs: [gate, gstreamer]
+    if: needs.gate.outputs.bundle == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -126,7 +150,8 @@ jobs:
 
   portable:
     name: AppImage and tar.gz
-    needs: gstreamer
+    needs: [gate, gstreamer]
+    if: needs.gate.outputs.bundle == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -183,6 +208,8 @@ jobs:
 
   arch:
     name: Arch Linux package
+    needs: gate
+    if: needs.gate.outputs.bundle == 'true'
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:

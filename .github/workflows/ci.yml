@@ -1,17 +1,31 @@
-name: ci
+name: CI
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'packaging/**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  linux:
+  test:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -25,9 +39,11 @@ jobs:
             libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
             libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             ffmpeg
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The real-GStreamer controller_split tests have a pre-existing
-      # parallel flake; keep the workspace suite single-threaded.
-      # TODO: add --locked once the lockfile policy is settled (Task 0 note).
-      - run: cargo test --workspace -- --test-threads=1
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The real-GStreamer controller_split tests have a known parallel
+      # flake; keep the workspace suite single-threaded.
+      - name: Test
+        run: cargo test --workspace --locked -- --test-threads=1

@@ -1,8 +1,19 @@
-name: windows
+name: Windows CI
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'packaging/**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -10,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install GStreamer 1.28
         shell: pwsh
         run: |
@@ -28,19 +40,19 @@ jobs:
           echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
       # Compile every target so Windows-only test code cannot rot. Linux-only
       # tests are cfg-gated and compile as empty crates on Windows.
-      - run: cargo check --workspace --all-targets
+      - run: cargo check --workspace --all-targets --locked
       - name: Compile Windows integration tests
         shell: pwsh
         run: |
           # `cargo check` does not link integration-test binaries. Compile the
           # gstpipe Windows tests (including the ignored AMD acceptance tests)
           # so Windows-only test code cannot rot.
-          cargo test -p vrc-gstpipe --no-run -- --test-threads=1
+          cargo test --locked -p vrc-gstpipe --no-run -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "gstpipe Windows integration tests did not compile: $LASTEXITCODE"
           }
       - name: Build spout2src GStreamer plugin
-        run: cargo build -p vrc-spout2src
+        run: cargo build --locked -p vrc-spout2src
       - name: Inspect spout2src plugin
         shell: pwsh
         run: |
@@ -67,7 +79,7 @@ jobs:
       - name: Test spout2src registration
         shell: pwsh
         run: |
-          cargo test -p vrc-spout2src --test inspect -- --test-threads=1
+          cargo test --locked -p vrc-spout2src --test inspect -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "spout2src inspect test failed with exit code $LASTEXITCODE"
           }
@@ -79,7 +91,7 @@ jobs:
           $pluginDir = Join-Path $PWD 'target\debug'
           $env:GST_PLUGIN_PATH = $pluginDir
           $env:GST_PLUGIN_PATH_1_0 = $pluginDir
-          cargo test -p vrc-platform-windows --lib
+          cargo test --locked -p vrc-platform-windows --lib
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-platform-windows unit tests failed with exit code $LASTEXITCODE"
           }
@@ -88,7 +100,7 @@ jobs:
         run: |
           # The tests bind unique per-process pipe names and do not need
           # VRChat or GStreamer.
-          cargo test -p vrc-ipc -- --test-threads=1
+          cargo test --locked -p vrc-ipc -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-ipc unit tests failed with exit code $LASTEXITCODE"
           }
@@ -97,7 +109,7 @@ jobs:
         run: |
           # Compile every app integration test, including the Windows-only
           # platform checks. Running them is a separate step below.
-          cargo test -p vrc-app --no-run
+          cargo test --locked -p vrc-app --no-run
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows tests did not compile: $LASTEXITCODE"
           }
@@ -106,7 +118,7 @@ jobs:
         run: |
           # The synthetic Windows sources live behind the app's test-source
           # feature. Compile them without running hardware paths.
-          cargo test -p vrc-app --features test-source --no-run
+          cargo test --locked -p vrc-app --features test-source --no-run
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app test-source build did not compile: $LASTEXITCODE"
           }
@@ -118,7 +130,7 @@ jobs:
           $pluginDir = Join-Path $PWD 'target\debug'
           $env:GST_PLUGIN_PATH = $pluginDir
           $env:GST_PLUGIN_PATH_1_0 = $pluginDir
-          cargo test -p vrc-app --test windows_platform -- --test-threads=1
+          cargo test --locked -p vrc-app --test windows_platform -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows platform checks failed with exit code $LASTEXITCODE"
           }
@@ -130,7 +142,7 @@ jobs:
           $pluginDir = Join-Path $PWD 'target\debug'
           $env:GST_PLUGIN_PATH = $pluginDir
           $env:GST_PLUGIN_PATH_1_0 = $pluginDir
-          cargo test -p vrc-app --test windows_platform --features test-source -- --test-threads=1
+          cargo test --locked -p vrc-app --test windows_platform --features test-source -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows test-source checks failed with exit code $LASTEXITCODE"
           }
@@ -142,7 +154,7 @@ jobs:
           $pluginDir = Join-Path $PWD 'target\debug'
           $env:GST_PLUGIN_PATH = $pluginDir
           $env:GST_PLUGIN_PATH_1_0 = $pluginDir
-          cargo test -p vrc-app --lib -- --test-threads=1
+          cargo test --locked -p vrc-app --lib -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app Windows unit tests failed with exit code $LASTEXITCODE"
           }
@@ -151,7 +163,7 @@ jobs:
         run: |
           # Run the AAC factory/property units and the other pure gstpipe
           # tests on the Windows GStreamer build. No hardware is required.
-          cargo test -p vrc-gstpipe --lib -- --test-threads=1
+          cargo test --locked -p vrc-gstpipe --lib -- --test-threads=1
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-gstpipe Windows unit tests failed with exit code $LASTEXITCODE"
           }
@@ -164,7 +176,7 @@ jobs:
           $pluginDir = Join-Path $PWD 'target\debug'
           $env:GST_PLUGIN_PATH = $pluginDir
           $env:GST_PLUGIN_PATH_1_0 = $pluginDir
-          cargo run -p vrc-app -- --check
+          cargo run --locked -p vrc-app -- --check
           if ($LASTEXITCODE -ne 0) {
             throw "Windows --check failed with exit code $LASTEXITCODE"
           }
@@ -174,7 +186,7 @@ jobs:
           # The receive test is #[ignore]d without a real Spout sender and
           # shared texture. Compile it here so the Windows-only test code
           # cannot rot; hardware receive remains a manual acceptance check.
-          cargo test -p vrc-spout2src --test receive --no-run
+          cargo test --locked -p vrc-spout2src --test receive --no-run
           if ($LASTEXITCODE -ne 0) {
             throw "spout2src receive test did not compile: $LASTEXITCODE"
           }
