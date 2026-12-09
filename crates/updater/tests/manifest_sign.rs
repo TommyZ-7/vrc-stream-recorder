@@ -4,10 +4,13 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use vrc_updater::{
-    UpdateAsset, UpdateManifest, UpdateTarget, default_public_key, manifest_bytes, sign_manifest,
-    verify_manifest,
+    TrustedKeys, UpdateAsset, UpdateManifest, UpdateTarget, default_public_key,
+    default_trusted_keys, manifest_bytes, parse_public_keys, sign_manifest, verify_manifest,
+    verify_manifest_with_keys,
 };
 
 fn sample_manifest() -> UpdateManifest {
@@ -89,6 +92,47 @@ fn manifest_bytes_are_stable_pretty_json() {
 #[test]
 fn default_public_key_is_usable() {
     default_public_key().expect("embedded dev public key must parse");
+    default_trusted_keys().expect("embedded dev trusted key set must parse");
+}
+
+#[test]
+fn trusted_key_set_accepts_old_and_new_keys() {
+    let bytes = manifest_bytes(&sample_manifest()).unwrap();
+    let old = SigningKey::from_bytes(&[1_u8; 32]);
+    let new = SigningKey::from_bytes(&[2_u8; 32]);
+    let signature = sign_manifest(&bytes, &new);
+
+    let both = TrustedKeys::new(vec![old.verifying_key(), new.verifying_key()]);
+    assert!(verify_manifest_with_keys(&bytes, &signature, &both).is_ok());
+
+    let old_only = TrustedKeys::from_key(old.verifying_key());
+    assert!(matches!(
+        verify_manifest_with_keys(&bytes, &signature, &old_only),
+        Err(vrc_updater::UpdateError::Signature)
+    ));
+    assert!(matches!(
+        TrustedKeys::default().verify(&bytes, &signature),
+        Err(vrc_updater::UpdateError::MissingPublicKey)
+    ));
+}
+
+#[test]
+fn parse_public_keys_accepts_comma_separated_set() {
+    let old = SigningKey::from_bytes(&[1_u8; 32]).verifying_key();
+    let new = SigningKey::from_bytes(&[2_u8; 32]).verifying_key();
+    let encoded = format!(
+        "{}, \n {}",
+        STANDARD.encode(old.to_bytes()),
+        STANDARD.encode(new.to_bytes())
+    );
+    let parsed = parse_public_keys(&encoded).expect("parse key set");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].to_bytes(), old.to_bytes());
+    assert_eq!(parsed[1].to_bytes(), new.to_bytes());
+    assert!(matches!(
+        parse_public_keys(" , "),
+        Err(vrc_updater::UpdateError::InvalidPublicKey)
+    ));
 }
 
 #[test]

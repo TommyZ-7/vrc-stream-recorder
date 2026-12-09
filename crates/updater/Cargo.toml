@@ -6,10 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Signed update manifest and update client for VRC Stream Recorder"
+build = "build.rs"
+
+[features]
+default = []
+# Local/release builds that intentionally use the checked-in development key.
+# Production release builds must set UPDATE_PUBLIC_KEY instead.
+dev-key = []
 
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true
+rustls.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

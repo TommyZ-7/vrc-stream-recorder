@@ -13,7 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use vrc_updater::{
-    default_public_key, parse_public_key, parse_signing_key, sign_manifest, verify_manifest,
+    TrustedKeys, default_trusted_keys, parse_public_keys, parse_signing_key, sign_manifest,
+    verify_manifest_with_keys,
 };
 
 const USAGE: &str = "\
@@ -21,16 +22,19 @@ usage: xtask <command> [options]
 
 commands:
   keygen --out <path> [--force]
-      Generate an Ed25519 signing key. Writes the base64 32-byte seed with
-      mode 0600 and prints the base64 public key. The private key must not be
-      committed.
+      Generate an Ed25519 signing key. Writes the base64 32-byte seed and
+      prints the base64 public key. On Unix the file mode is 0600; on Windows
+      the file inherits the directory ACL, so use an ACL-protected directory.
+      The private key must not be committed.
 
   sign-manifest --key <path> --in <path> --out <path>
       Sign the exact input bytes and write a base64 detached signature.
+      --out must not be the same file as --key or --in.
 
   verify-manifest --manifest <path> --sig <path> [--public-key <base64|path>]
-      Verify a detached signature. Without --public-key, use the key embedded
-      in vrc-updater at build time.
+      Verify a detached signature. --public-key may be one base64 key or a
+      comma-separated trusted set (for key rotation). Without it, use the keys
+      embedded in vrc-updater at build time.
 ";
 
 fn main() -> ExitCode {
@@ -86,6 +90,10 @@ fn keygen(options: &Options) -> Result<(), String> {
         .map_err(|err| format!("sync {}: {err}", out.display()))?;
     drop(file);
     restrict_permissions(&out)?;
+    #[cfg(windows)]
+    eprintln!(
+        "note: keygen does not set a Windows ACL; keep the key in an ACL-protected directory"
+    );
 
     println!("wrote signing key to {}", out.display());
     println!(
@@ -99,6 +107,11 @@ fn sign_manifest_command(options: &Options) -> Result<(), String> {
     let key_path = options.required("key")?;
     let input_path = options.required("in")?;
     let output_path = options.required("out")?;
+    for (option, path) in [("--key", key_path), ("--in", input_path)] {
+        if same_file(Path::new(output_path), Path::new(path)) {
+            return Err(format!("--out must not be the same file as {option}"));
+        }
+    }
 
     let key_text = fs::read_to_string(key_path)
         .map_err(|err| format!("read signing key {key_path}: {err}"))?;
@@ -117,7 +130,7 @@ fn verify_manifest_command(options: &Options) -> Result<(), String> {
     let manifest_path = options.required("manifest")?;
     let signature_path = options.required("sig")?;
 
-    let key = match options.get("public-key") {
+    let keys = match options.get("public-key") {
         Some(value) => {
             let encoded = if Path::new(value).is_file() {
                 fs::read_to_string(value)
@@ -125,20 +138,34 @@ fn verify_manifest_command(options: &Options) -> Result<(), String> {
             } else {
                 value.to_owned()
             };
-            parse_public_key(&encoded).map_err(|err| format!("parse public key: {err}"))?
+            TrustedKeys::new(
+                parse_public_keys(&encoded).map_err(|err| format!("parse public key: {err}"))?,
+            )
         }
-        None => default_public_key().map_err(|err| format!("load embedded public key: {err}"))?,
+        None => default_trusted_keys().map_err(|err| format!("load embedded public key: {err}"))?,
     };
 
     let bytes =
         fs::read(manifest_path).map_err(|err| format!("read manifest {manifest_path}: {err}"))?;
     let signature = fs::read_to_string(signature_path)
         .map_err(|err| format!("read signature {signature_path}: {err}"))?;
-    verify_manifest(&bytes, &signature, &key)
+    verify_manifest_with_keys(&bytes, &signature, &keys)
         .map_err(|err| format!("verify {manifest_path}: {err}"))?;
 
     println!("signature valid: {manifest_path}");
     Ok(())
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    if left.exists() && right.exists() {
+        if let (Ok(left), Ok(right)) = (fs::canonicalize(left), fs::canonicalize(right)) {
+            return left == right;
+        }
+    }
+    match (std::path::absolute(left), std::path::absolute(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn create_private_file(path: &Path, replace: bool) -> Result<File, String> {

@@ -4,18 +4,23 @@
 //!
 //! The release manifest (`latest.json`) is signed over its exact bytes with
 //! Ed25519. This crate verifies the signature before parsing the manifest and
-//! verifies every downloaded asset against its SHA-256 checksum.
+//! streams every downloaded asset into a temporary file while verifying its
+//! SHA-256 checksum.
 
 pub mod client;
 pub mod download;
 mod manifest;
 mod sign;
 
-pub use client::{HttpGet, UpdateClient, UpdateInfo, UreqHttpGet};
-pub use download::checksum_file;
+pub use client::{
+    DEFAULT_ASSET_TIMEOUT, DEFAULT_METADATA_TIMEOUT, HttpGet, MAX_ASSET_BYTES, UpdateClient,
+    UpdateInfo, UreqHttpGet,
+};
+pub use download::{checksum_file, cleanup_stale_temp_files};
 pub use manifest::{UpdateAsset, UpdateManifest, UpdateTarget, manifest_bytes};
 pub use sign::{
-    default_public_key, parse_public_key, parse_signing_key, sign_manifest, verify_manifest,
+    TrustedKeys, default_public_key, default_trusted_keys, parse_public_key, parse_public_keys,
+    parse_signing_key, sign_manifest, verify_manifest, verify_manifest_with_keys,
 };
 
 /// Why an update operation failed.
@@ -24,7 +29,7 @@ pub enum UpdateError {
     /// Fetching the manifest, signature, or an asset failed.
     #[error("network error: {0}")]
     Network(String),
-    /// The manifest signature is malformed or does not match the public key.
+    /// The manifest signature is malformed or does not match a trusted key.
     #[error("invalid update signature")]
     Signature,
     /// A downloaded asset does not match its manifest SHA-256 or size.
@@ -39,6 +44,9 @@ pub enum UpdateError {
     /// The manifest has no asset for the requested target.
     #[error("no update asset for this platform")]
     MissingAsset,
+    /// No trusted update public key is configured.
+    #[error("no trusted update public key is configured")]
+    MissingPublicKey,
     /// An embedded or supplied public key is not a valid Ed25519 key.
     #[error("invalid update public key")]
     InvalidPublicKey,
