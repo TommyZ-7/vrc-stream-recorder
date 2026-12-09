@@ -103,7 +103,10 @@ jobs:
       - name: Lint package
         run: |
           sudo apt-get install -y lintian
-          lintian --fail-on error dist/*.deb
+          # The private runtime intentionally lives in /opt/vrc-stream-recorder
+          # as required by the distribution policy. Lintian treats /opt as an
+          # error, so suppress only that tag.
+          lintian --fail-on error --suppress-tags dir-or-file-in-opt dist/*.deb
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
