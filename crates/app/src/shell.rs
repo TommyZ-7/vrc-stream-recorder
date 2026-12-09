@@ -461,7 +461,12 @@ fn localized_tray_labels(i18n: &I18n) -> TrayLabels {
     vrc_platform_linux::tray_labels(i18n)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn localized_tray_labels(i18n: &I18n) -> TrayLabels {
+    vrc_platform_windows::tray_labels(i18n)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn localized_tray_labels(i18n: &I18n) -> TrayLabels {
     TrayLabels {
         start: i18n.t("tray.start").to_owned(),
@@ -1845,6 +1850,7 @@ mod tests {
         drop(remote_tx);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sigterm_requests_quit_and_closes_the_settings_window() {
         let (commands_tx, commands_rx) = unbounded();

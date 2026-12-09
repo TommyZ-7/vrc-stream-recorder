@@ -9,6 +9,8 @@ pub mod commands;
 pub mod controller;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
+#[cfg(target_os = "windows")]
+pub mod platform_windows;
 pub mod shell;
 pub mod snapshot;
 

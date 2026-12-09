@@ -15,7 +15,8 @@ use vrc_platform::PlatformError;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, NTSTATUS};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::core::{s, w};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{PCWSTR, s, w};
 
 /// First Windows 11 build (21H2).
 pub const MIN_WINDOWS_11_BUILD: u32 = 22_000;
@@ -79,6 +80,32 @@ pub fn ensure_windows_11() -> Result<(), StartError> {
             "Windows 11 (build {MIN_WINDOWS_11_BUILD} or later) is required; this system is build {build}"
         )))
     }
+}
+
+/// Show a modal error dialog with `MessageBoxW`.
+///
+/// This is used before GStreamer and the shell exist, including when the
+/// Windows version is unsupported. It blocks until the user dismisses the
+/// dialog, which is intentional for a startup failure.
+pub fn show_error_dialog(title: &str, message: &str) {
+    let title = wide_z(title);
+    let message = wide_z(message);
+
+    // SAFETY: both buffers are NUL-terminated and live through the call; no
+    // output structure is used and this runs before other application threads.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// Encode `text` as a NUL-terminated UTF-16 buffer.
+fn wide_z(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Frees the `ntdll` module handle even when `RtlGetVersion` lookup fails.

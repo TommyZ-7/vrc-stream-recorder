@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(target_os = "linux")]
+
 //! Live PipeWire capture test for the VRChat audio input.
 //!
 //! This test is ignored by default because it needs a running PipeWire

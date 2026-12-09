@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Windows platform construction for the application shell.
+//!
+//! The shell, controller, tray bridge, OSC service, and settings window are
+//! shared with Linux. Only the recording inputs, notification transport,
+//! tray implementation, and autostart registry entry differ here.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::thread::JoinHandle;
+
+use crossbeam_channel::Sender;
+use vrc_core::config::Config;
+use vrc_core::encoder::Platform;
+use vrc_core::error::StartError;
+use vrc_gstpipe::engine::GstEngine;
+use vrc_platform::audio::{
+    AudioInput, Notification, Notifier, OscSink, RealDiskSpace, SystemClock,
+};
+use vrc_platform::video::VideoInput;
+use vrc_platform_windows::{
+    WindowsAutostart, WindowsMicInput, WindowsPaths, WindowsVideoInput, WindowsVrchatAudio,
+    bundled_plugin_dir, configure_plugin_path, expected_plugin_dir, find_vrchat_processes,
+    has_active_render_stream, has_spout2_plugin, install_quit_handler, plugin_search_paths,
+    probe_spout_sender, validate_sender,
+};
+use vrc_ui::SharedUiContext;
+
+use crate::commands::Command;
+use crate::controller::ControllerDeps;
+
+/// Build the controller's real Windows dependencies.
+///
+/// The shell owns notifications and OSC, so the controller receives no-op
+/// sinks that never touch the tray or the network.
+pub fn build_platform(
+    paths: WindowsPaths,
+    config: Config,
+    test_source: bool,
+) -> Result<ControllerDeps, StartError> {
+    if test_source && !cfg!(feature = "test-source") {
+        return Err(StartError::Other(
+            "--test-source requires a build with the `test-source` feature".to_owned(),
+        ));
+    }
+
+    Ok(ControllerDeps {
+        config,
+        paths: Box::new(paths),
+        video: select_video(test_source),
+        vrchat_audio: select_vrchat_audio(test_source),
+        mic_audio: select_mic_audio(test_source),
+        engine: Box::new(GstEngine::new()?),
+        notifier: Box::new(NoopNotifier),
+        osc: Box::new(NoopOsc),
+        clock: Box::new(SystemClock),
+        disk: Box::new(RealDiskSpace),
+    })
+}
+
+/// Autostart manager for the current executable.
+pub fn autostart(_paths: WindowsPaths) -> WindowsAutostart {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder.exe"));
+    WindowsAutostart::new(exe)
+}
+
+/// Apply the bundled GStreamer plugin directories before `gst::init`.
+pub fn configure_bundled_plugins() -> Option<PathBuf> {
+    configure_plugin_path()
+}
+
+/// Print the `--check` environment report for Windows.
+///
+/// Required elements come from [`vrc_gstpipe::check`]. A missing Spout2 sender
+/// or VRChat process is reported but does not fail the check because the user
+/// may run it before starting VRChat; an existing sender that fails validation
+/// does fail the check.
+pub fn check_command() -> ExitCode {
+    let report = vrc_gstpipe::check(Platform::Windows);
+
+    println!("Platform: Windows");
+    println!("GStreamer: {}", report.gstreamer_version);
+    println!("Missing: {:?}", report.missing_required);
+    println!("Optional: {:?}", report.missing_optional);
+    println!("Encoders: {:?}", report.encoders);
+    println!("AAC: {}", report.aac.as_deref().unwrap_or("none"));
+    print_plugin_paths();
+
+    let sender_state = print_spout_sender();
+    print_vrchat_processes();
+
+    if report.missing_required.is_empty() && sender_state != SenderState::Invalid {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Print bundled and configured plugin directories.
+fn print_plugin_paths() {
+    match bundled_plugin_dir() {
+        Some(dir) => println!(
+            "Bundled plugins: {} ({}: {})",
+            dir.display(),
+            vrc_platform_windows::SPOUT2_PLUGIN_FILE,
+            if has_spout2_plugin(&dir) { "yes" } else { "no" }
+        ),
+        None => {
+            let expected = expected_plugin_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| {
+                    format!("<exe>\\{}\\", vrc_platform_windows::BUNDLED_PLUGIN_SUBDIR)
+                });
+            println!("Bundled plugins: not found (expected {expected})");
+        }
+    }
+
+    let paths = plugin_search_paths();
+    if paths.is_empty() {
+        println!("Plugin search paths: none");
+    } else {
+        println!("Plugin search paths:");
+        for path in paths {
+            println!(
+                "  {} (exists: {}, gstspout2.dll: {})",
+                path.display(),
+                path.is_dir(),
+                has_spout2_plugin(&path)
+            );
+        }
+    }
+}
+
+/// Result of probing the configured Spout2 sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SenderState {
+    /// No sender is currently publishing `VRCSender1`.
+    Missing,
+    /// The sender exists but fails the recording preflight policy.
+    Invalid,
+    /// The sender exists and passes validation.
+    Valid,
+}
+
+/// Probe and print the VRChat Spout2 sender.
+fn print_spout_sender() -> SenderState {
+    match probe_spout_sender("VRCSender1") {
+        Ok(info) => {
+            println!(
+                "Spout sender: {} {}x{} {:?} adapter LUID 0x{:x}",
+                info.name, info.width, info.height, info.format, info.adapter_luid
+            );
+
+            match validate_sender(&info) {
+                Ok(()) => {
+                    println!("Spout sender validation: ok");
+                    SenderState::Valid
+                }
+                Err(err) => {
+                    println!("Spout sender validation: failed ({err})");
+                    SenderState::Invalid
+                }
+            }
+        }
+        Err(err) => {
+            println!("Spout sender: unavailable ({err})");
+            SenderState::Missing
+        }
+    }
+}
+
+/// Print VRChat processes and whether each has an active render session.
+fn print_vrchat_processes() {
+    let processes = find_vrchat_processes();
+    if processes.is_empty() {
+        println!("VRChat: not running");
+        return;
+    }
+
+    for process in processes {
+        match has_active_render_stream(process.pid) {
+            Ok(true) => println!(
+                "VRChat: {} (PID {}) audio session active",
+                process.name, process.pid
+            ),
+            Ok(false) => println!(
+                "VRChat: {} (PID {}) audio session inactive",
+                process.name, process.pid
+            ),
+            Err(err) => println!(
+                "VRChat: {} (PID {}) audio session unavailable ({err})",
+                process.name, process.pid
+            ),
+        }
+    }
+}
+
+/// Bridge Windows console control events to a graceful controller quit.
+///
+/// The returned thread is detached by [`std::mem::drop`] at process exit; the
+/// controller still gets the quit command and finalizes an active recording.
+pub fn spawn_signal_bridge(
+    commands: Sender<Command>,
+    ui_context: SharedUiContext,
+) -> Option<JoinHandle<()>> {
+    let events = match install_quit_handler() {
+        Ok(events) => events,
+        Err(err) => {
+            log::warn!("console shutdown handling is unavailable: {err}");
+            return None;
+        }
+    };
+
+    Some(std::thread::spawn(move || {
+        while events.recv().is_ok() {
+            log::info!("received a console control event; finalizing and quitting");
+            vrc_ui::request_close(&ui_context);
+            if commands.send(Command::Quit).is_err() {
+                break;
+            }
+        }
+    }))
+}
+
+#[cfg(feature = "test-source")]
+fn select_video(test_source: bool) -> Box<dyn VideoInput> {
+    if test_source {
+        Box::new(vrc_platform_windows::WindowsTestVideoInput::new())
+    } else {
+        Box::new(WindowsVideoInput::new())
+    }
+}
+
+#[cfg(not(feature = "test-source"))]
+fn select_video(_test_source: bool) -> Box<dyn VideoInput> {
+    Box::new(WindowsVideoInput::new())
+}
+
+#[cfg(feature = "test-source")]
+fn select_vrchat_audio(test_source: bool) -> Box<dyn AudioInput> {
+    if test_source {
+        Box::new(vrc_platform_windows::WindowsTestAudioInput::new("vrchat"))
+    } else {
+        Box::new(WindowsVrchatAudio::new())
+    }
+}
+
+#[cfg(not(feature = "test-source"))]
+fn select_vrchat_audio(_test_source: bool) -> Box<dyn AudioInput> {
+    Box::new(WindowsVrchatAudio::new())
+}
+
+#[cfg(feature = "test-source")]
+fn select_mic_audio(test_source: bool) -> Box<dyn AudioInput> {
+    if test_source {
+        Box::new(vrc_platform_windows::WindowsTestAudioInput::new("mic"))
+    } else {
+        Box::new(WindowsMicInput)
+    }
+}
+
+#[cfg(not(feature = "test-source"))]
+fn select_mic_audio(_test_source: bool) -> Box<dyn AudioInput> {
+    Box::new(WindowsMicInput)
+}
+
+/// Controller notifier placeholder: the shell applies `Notify` effects.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNotifier;
+
+impl Notifier for NoopNotifier {
+    fn notify(&self, _notification: &Notification) {}
+}
+
+/// OSC placeholder: the shell owns the real service.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopOsc;
+
+impl OscSink for NoopOsc {
+    fn set_record(&self, _on: bool) {}
+
+    fn chatbox(&self, _message: &str) {}
+}

@@ -38,6 +38,7 @@ const LINUX_REQUIRED: &[&str] = &[
 
 /// Core elements every recording pipeline needs on Windows.
 const WINDOWS_REQUIRED: &[&str] = &[
+    "spout2src",
     "wasapi2src",
     "d3d11convert",
     "d3d11download",
@@ -174,6 +175,7 @@ mod tests {
         assert!(required_elements(Platform::Windows).contains(&"wasapi2src"));
         assert!(required_elements(Platform::Windows).contains(&"d3d11convert"));
         assert!(required_elements(Platform::Windows).contains(&"d3d11download"));
+        assert!(required_elements(Platform::Windows).contains(&"spout2src"));
         assert!(!required_elements(Platform::Windows).contains(&"d3d11upload"));
     }
 

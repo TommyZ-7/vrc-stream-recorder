@@ -3949,6 +3949,7 @@ dependencies = [
  "vrc-osc",
  "vrc-platform",
  "vrc-platform-linux",
+ "vrc-platform-windows",
  "vrc-test-support",
  "vrc-ui",
 ]

@@ -12,7 +12,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-test-source = ["vrc-platform-linux/test-source", "dep:gstreamer"]
+test-source = [
+    "vrc-platform-linux/test-source",
+    "vrc-platform-windows/test-source",
+    "dep:gstreamer",
+]
 
 [dependencies]
 vrc-core = { path = "../core" }
@@ -31,6 +35,9 @@ sys-locale.workspace = true
 gstreamer = { workspace = true, optional = true }
 signal-hook = "0.3"
 vrc-platform-linux = { path = "../platform-linux" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+vrc-platform-windows = { path = "../platform-windows" }
 
 [dev-dependencies]
 eframe.workspace = true

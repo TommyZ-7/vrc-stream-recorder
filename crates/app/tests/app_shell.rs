@@ -30,6 +30,7 @@ use vrc_core::state::{
 use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
 use vrc_platform::audio::Notification;
 use vrc_platform::tray::{TrayCommand, TrayState};
+#[cfg(target_os = "linux")]
 use vrc_platform_linux::LinuxPaths;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
@@ -101,6 +102,7 @@ fn the_autostart_launch_flag_also_suppresses_first_run_settings() {
     assert!(!shell.should_open_settings_on_start());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_existing_config_does_not_open_settings() {
     let dir = tempfile::tempdir().unwrap();

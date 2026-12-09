@@ -10,11 +10,15 @@
 
 pub mod audio;
 pub mod autostart;
+pub mod console;
 pub mod ipc;
 pub mod notify;
 pub mod os;
 pub mod paths;
+pub mod plugins;
 pub mod spout;
+#[cfg(feature = "test-source")]
+pub mod test_source;
 pub mod tray;
 
 pub use audio::{
@@ -23,20 +27,24 @@ pub use audio::{
     list_input_devices,
 };
 pub use autostart::{WindowsAutostart, autostart_command};
+pub use console::install_quit_handler;
 pub use ipc::{
     IpcError, IpcListener, IpcMessage, PIPE_NAME, default_socket_path, pipe_path, send_message,
 };
 pub use notify::WindowsNotifier;
-pub use os::{MIN_WINDOWS_11_BUILD, ensure_windows_11, is_supported_build, windows_build_number};
+pub use os::{
+    MIN_WINDOWS_11_BUILD, ensure_windows_11, is_supported_build, show_error_dialog,
+    windows_build_number,
+};
 pub use paths::WindowsPaths;
+pub use plugins::{
+    BUNDLED_PLUGIN_SUBDIR, SPOUT2_PLUGIN_FILE, bundled_plugin_dir, configure_plugin_path,
+    expected_plugin_dir, has_spout2_plugin, plugin_search_paths,
+};
 pub use spout::{
     SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender, validate_sender,
 };
+#[cfg(feature = "test-source")]
+pub use test_source::{WindowsTestAudioInput, WindowsTestVideoInput};
 pub use tray::{Balloon, BalloonKind, BalloonSender, WindowsTray, tray_labels};
 pub use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel, TrayState};
-
-/// Platform bundle for Windows.
-///
-/// This is an empty shell until the application wires the Video, audio, tray,
-/// and notification implementations together.
-pub struct WindowsPlatform;
