@@ -7,7 +7,7 @@
 # so every binary release has a complete source offer.
 #
 # Usage:
-#   scripts/collect-third-party-source.sh --output dist --app-version 0.1.0
+#   scripts/collect-third-party-source.sh --output dist --app-version 0.2.0
 #   scripts/collect-third-party-source.sh --list
 #
 # The download step is intentionally not run by ordinary CI jobs; it runs only

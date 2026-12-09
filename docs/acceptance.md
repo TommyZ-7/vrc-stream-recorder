@@ -289,7 +289,7 @@ Windows 11 x86_64（build 22000 以降）と AMD GPU の実機で、リリース
 1. リリースから資産をダウンロードします。
 
    ```powershell
-   $tag = "v0.1.0"
+   $tag = "v0.2.0"
    $dir = Join-Path $env:USERPROFILE "Downloads\vrc-$tag"
    New-Item -ItemType Directory -Force $dir | Out-Null
    gh release download $tag --dir $dir
@@ -326,7 +326,7 @@ Windows 11 x86_64（build 22000 以降）と AMD GPU の実機で、リリース
 1. インストーラーを実行します。
 
    ```powershell
-   $version = "0.1.0"
+   $version = "0.2.0"
    $installer = Join-Path $dir "VRCStreamRecorder-$version-windows-x86_64-setup.exe"
    Start-Process -FilePath $installer -Wait
    ```

@@ -6,7 +6,7 @@
 # the installed package has no GStreamer runtime dependency.
 
 pkgname=vrc-stream-recorder
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="VRChat Stream Camera recorder"
 arch=('x86_64')
