@@ -182,6 +182,7 @@ impl Controller {
                 .available_update
                 .as_ref()
                 .map(|update| update.version.to_string()),
+            audio_vrchat_system_audio: self.config.audio.vrchat_system_audio,
         }
     }
 
@@ -249,8 +250,9 @@ impl Controller {
             }
             OscEvent::VrchatAudioSource(system_wide) => {
                 log::info!("OSC VRChat audio source: system_wide={system_wide}");
-                self.config.audio.vrchat_system_audio = system_wide;
-                vec![SideEffect::SnapshotChanged]
+                let mut config = self.config.clone();
+                config.audio.vrchat_system_audio = system_wide;
+                self.save_config(config)
             }
         }
     }
