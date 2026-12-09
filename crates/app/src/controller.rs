@@ -27,8 +27,10 @@ use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
 };
 use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
+use vrc_updater::UpdateInfo;
 
 use crate::commands::{Command, StartOrigin, StopOrigin};
+use crate::update::{self, UPDATE_CHECK_INTERVAL, UpdateBackend, next_check_delay};
 
 /// Bytes in one GiB.
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -61,6 +63,8 @@ pub struct ControllerDeps {
     pub clock: Box<dyn Clock>,
     /// Free-space probe.
     pub disk: Box<dyn DiskSpace>,
+    /// Signed update backend. `None` in tests and unsupported builds.
+    pub update: Option<Box<dyn UpdateBackend>>,
 }
 
 /// Something the app shell must do after handling a command.
@@ -104,11 +108,26 @@ pub struct Controller {
     encoders: Vec<ResolvedEncoder>,
     last_frame_at: Option<Instant>,
     last_disk_check: Option<Instant>,
+    update: Option<Box<dyn UpdateBackend>>,
+    available_update: Option<UpdateInfo>,
+    queued_update: Option<UpdateInfo>,
+    queued_check: bool,
+    next_update_check: Option<Instant>,
+    update_state_dir: PathBuf,
 }
 
 impl Controller {
     /// Create an idle controller from its dependencies.
     pub fn new(deps: ControllerDeps) -> Controller {
+        let update_state_dir = deps.paths.config_dir();
+        let next_update_check = if deps.config.system.auto_update && deps.update.is_some() {
+            let now = deps.clock.now();
+            let last = update::last_update_check(&update_state_dir);
+            next_check_delay(last, std::time::SystemTime::now()).map(|delay| now + delay)
+        } else {
+            None
+        };
+
         Controller {
             config: deps.config,
             paths: deps.paths,
@@ -127,6 +146,12 @@ impl Controller {
             encoders: Vec::new(),
             last_frame_at: None,
             last_disk_check: None,
+            update: deps.update,
+            available_update: None,
+            queued_update: None,
+            queued_check: false,
+            next_update_check,
+            update_state_dir,
         }
     }
 
@@ -140,7 +165,8 @@ impl Controller {
             Command::SaveConfig(config) => self.save_config(config),
             Command::ShowSettings => vec![SideEffect::ShowSettings],
             Command::OpenOutputFolder => vec![SideEffect::OpenFolder(self.output_dir())],
-            Command::CheckUpdate | Command::ApplyUpdate => Vec::new(),
+            Command::CheckUpdate => self.check_update(true),
+            Command::ApplyUpdate => self.apply_update(),
             Command::Tick => self.tick(),
         }
     }
@@ -152,7 +178,10 @@ impl Controller {
             last_error: self.last_error.clone(),
             resolved: self.resolved.clone(),
             language: self.config.system.language,
-            pending_update: None,
+            pending_update: self
+                .available_update
+                .as_ref()
+                .map(|update| update.version.to_string()),
         }
     }
 
@@ -442,6 +471,20 @@ impl Controller {
                     effects.push(SideEffect::Chatbox(self.localized("chatbox.stop")));
                 }
                 effects.push(SideEffect::SnapshotChanged);
+
+                if origin != StopOrigin::AppExit {
+                    if let Some(info) = self.queued_update.take() {
+                        log::info!("applying the update queued during recording");
+                        effects.extend(self.apply_update_info(info));
+                    } else if self.queued_check {
+                        self.queued_check = false;
+                        effects.extend(self.check_update(true));
+                        if let Some(info) = self.available_update.clone() {
+                            effects.extend(self.apply_update_info(info));
+                        }
+                    }
+                }
+
                 effects
             }
             Err(err) => self.fail_finalize(err),
@@ -482,8 +525,10 @@ impl Controller {
     }
 
     fn tick(&mut self) -> Vec<SideEffect> {
+        let mut effects = self.maybe_auto_check();
+
         if !self.state.is_recording() {
-            return Vec::new();
+            return effects;
         }
 
         for event in self.engine.poll_events() {
@@ -493,13 +538,14 @@ impl Controller {
                 }
                 EngineEvent::Error(detail) => {
                     log::error!("recording engine error: {detail}");
-                    let mut effects = vec![SideEffect::Notify(Notification::Other(detail))];
+                    effects.push(SideEffect::Notify(Notification::Other(detail)));
                     effects.extend(self.stop(StopOrigin::Auto(StopReason::PipelineError)));
                     return effects;
                 }
                 EngineEvent::ResolutionChanged { width, height } => {
                     log::info!("recording engine reported a resolution change to {width}x{height}");
-                    return self.split_resolution(width, height);
+                    effects.extend(self.split_resolution(width, height));
+                    return effects;
                 }
                 EngineEvent::Eos => {
                     log::info!("recording engine reported end of stream");
@@ -523,7 +569,8 @@ impl Controller {
             .and_then(|last| now.checked_duration_since(last))
             .unwrap_or_default();
         if since_last_frame >= INPUT_LOSS_TIMEOUT {
-            return self.auto_stop(StopReason::InputLost, Notification::InputLost);
+            effects.extend(self.auto_stop(StopReason::InputLost, Notification::InputLost));
+            return effects;
         }
 
         let since_disk_check = self
@@ -531,10 +578,10 @@ impl Controller {
             .and_then(|last| now.checked_duration_since(last))
             .unwrap_or(DISK_CHECK_INTERVAL);
         if since_disk_check >= DISK_CHECK_INTERVAL {
-            return self.check_disk(now);
+            effects.extend(self.check_disk(now));
         }
 
-        Vec::new()
+        effects
     }
 
     /// Continue recording into a new file after the source resolution changed.
@@ -681,7 +728,12 @@ impl Controller {
                 }
 
                 log::info!("config saved: {}", path.display());
+                let auto_update_changed =
+                    self.config.system.auto_update != config.system.auto_update;
                 self.config = config;
+                if auto_update_changed {
+                    self.reconfigure_update_schedule();
+                }
                 vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged]
             }
             Err(errors) => {
@@ -696,6 +748,203 @@ impl Controller {
                     self.localized("notify.invalid_config")
                 )))]
             }
+        }
+    }
+
+    /// Check for an update. Automatic checks stay quiet on errors and when the
+    /// application is already current; manual checks report both.
+    fn check_update(&mut self, manual: bool) -> Vec<SideEffect> {
+        if self.update.is_none() {
+            return if manual {
+                vec![SideEffect::Notify(Notification::Other(
+                    self.localized("notify.update_unavailable"),
+                ))]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let result = self.update.as_mut().expect("checked above").check();
+        self.record_update_check();
+
+        match result {
+            Ok(Some(info)) => {
+                let version = info.version.to_string();
+                log::info!("update available: {version}");
+                self.available_update = Some(info);
+                vec![
+                    SideEffect::Notify(Notification::Other(
+                        self.localized_tf("notify.update_available", &[("version", &version)]),
+                    )),
+                    SideEffect::SnapshotChanged,
+                ]
+            }
+            Ok(None) => {
+                log::info!("update check: the application is current");
+                if manual {
+                    vec![
+                        SideEffect::Notify(Notification::Other(
+                            self.localized("notify.update_up_to_date"),
+                        )),
+                        SideEffect::SnapshotChanged,
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(err) => {
+                log::warn!("update check failed: {err}");
+                if manual {
+                    vec![
+                        SideEffect::Notify(Notification::Other(self.localized_tf(
+                            "notify.update_check_failed",
+                            &[("detail", &err.to_string())],
+                        ))),
+                        SideEffect::SnapshotChanged,
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Handle an explicit apply request without ever interrupting a recording.
+    fn apply_update(&mut self) -> Vec<SideEffect> {
+        if self.update.is_none() {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_unavailable"),
+            ))];
+        }
+
+        if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_busy"),
+            ))];
+        }
+
+        if self.state.is_recording() {
+            if self.available_update.is_none() {
+                // Resolve the update only after the recording stops so the
+                // controller never blocks an active pipeline on the network.
+                self.queued_check = true;
+                log::info!("update requested; checking after the recording stops");
+            } else {
+                self.queued_update = self.available_update.clone();
+            }
+            log::info!("update queued until the recording stops");
+            return vec![
+                SideEffect::Notify(Notification::Other(self.localized("notify.update_queued"))),
+                SideEffect::SnapshotChanged,
+            ];
+        }
+
+        let Some(info) = self.available_update.clone() else {
+            return vec![
+                SideEffect::Notify(Notification::Other(
+                    self.localized("notify.update_up_to_date"),
+                )),
+                SideEffect::SnapshotChanged,
+            ];
+        };
+        self.apply_update_info(info)
+    }
+
+    /// Download and apply one verified update, then quit so the new version can
+    /// run. The downloaded installer is removed on failure and after apply
+    /// unless the portable helper owns it.
+    fn apply_update_info(&mut self, info: UpdateInfo) -> Vec<SideEffect> {
+        let Some(backend) = self.update.as_mut() else {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_unavailable"),
+            ))];
+        };
+
+        let version = info.version.to_string();
+        log::info!("downloading update {version}");
+        let installer = match backend.download(&info) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("update download failed: {err}");
+                return vec![
+                    SideEffect::Notify(Notification::Other(
+                        self.localized_tf("notify.update_failed", &[("detail", &err.to_string())]),
+                    )),
+                    SideEffect::SnapshotChanged,
+                ];
+            }
+        };
+
+        log::info!("applying update {version}");
+        let removes_installer = backend.removes_installer_on_success();
+        let result = backend.apply(&info, &installer);
+        if result.is_err() || removes_installer {
+            let _ = std::fs::remove_file(&installer);
+        }
+
+        match result {
+            Ok(()) => {
+                self.available_update = None;
+                self.queued_update = None;
+                vec![
+                    SideEffect::Notify(Notification::Other(
+                        self.localized_tf("notify.update_applying", &[("version", &version)]),
+                    )),
+                    SideEffect::SnapshotChanged,
+                    SideEffect::Quit,
+                ]
+            }
+            Err(err) => {
+                log::warn!("update apply failed: {err}");
+                vec![
+                    SideEffect::Notify(Notification::Other(
+                        self.localized_tf("notify.update_failed", &[("detail", &err.to_string())]),
+                    )),
+                    SideEffect::SnapshotChanged,
+                ]
+            }
+        }
+    }
+
+    /// Run the automatic 10-second/24-hour schedule from [`Command::Tick`].
+    fn maybe_auto_check(&mut self) -> Vec<SideEffect> {
+        if self.update.is_none() || !self.config.system.auto_update {
+            return Vec::new();
+        }
+        if matches!(
+            &self.state,
+            State::Starting(_) | State::Recording(_) | State::Stopping(_)
+        ) {
+            // The check is synchronous; never block an active recording on the
+            // network. It runs on the next tick after the recorder settles.
+            return Vec::new();
+        }
+        let now = self.clock.now();
+        if !self.next_update_check.is_some_and(|next| now >= next) {
+            return Vec::new();
+        }
+
+        self.next_update_check = Some(now + UPDATE_CHECK_INTERVAL);
+        self.check_update(false)
+    }
+
+    fn record_update_check(&mut self) {
+        if let Err(err) = update::record_update_check(&self.update_state_dir) {
+            log::warn!("failed to persist the update check time: {err}");
+        }
+        if self.config.system.auto_update && self.update.is_some() {
+            self.next_update_check = Some(self.clock.now() + UPDATE_CHECK_INTERVAL);
+        }
+    }
+
+    fn reconfigure_update_schedule(&mut self) {
+        if self.config.system.auto_update && self.update.is_some() {
+            let now = self.clock.now();
+            let last = update::last_update_check(&self.update_state_dir);
+            self.next_update_check =
+                next_check_delay(last, std::time::SystemTime::now()).map(|delay| now + delay);
+        } else {
+            self.next_update_check = None;
         }
     }
 

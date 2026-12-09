@@ -58,7 +58,7 @@ const IPC_SHOW_COALESCE: Duration = Duration::from_millis(500);
 const REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Startup flags accepted by the application binary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppArgs {
     /// Launched by the desktop autostart entry.
     pub autostart: bool,
@@ -70,6 +70,19 @@ pub struct AppArgs {
     pub test_source: bool,
     /// Echo diagnostics to stderr. `GST_DEBUG` is left untouched.
     pub debug: bool,
+    /// Portable-update helper mode, started by the previous application.
+    pub apply_update: Option<ApplyUpdateArgs>,
+}
+
+/// Arguments for the detached portable-update helper.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyUpdateArgs {
+    /// Downloaded tar.gz archive.
+    pub archive: PathBuf,
+    /// Portable installation root to replace.
+    pub target: PathBuf,
+    /// Process ID the helper must wait for before touching the files.
+    pub wait_pid: u32,
 }
 
 impl AppArgs {
@@ -84,8 +97,9 @@ impl AppArgs {
         S: Into<OsString>,
     {
         let mut parsed = AppArgs::default();
+        let mut args = args.into_iter().skip(1);
 
-        for raw in args.into_iter().skip(1) {
+        while let Some(raw) = args.next() {
             let raw = raw.into();
             let Some(arg) = raw.to_str() else {
                 return Err(AppArgsError::UnknownArgument(
@@ -99,8 +113,43 @@ impl AppArgs {
                 "--show-settings" => parsed.show_settings = true,
                 "--test-source" => parsed.test_source = true,
                 "--debug" => parsed.debug = true,
+                "--apply-update" => {
+                    parsed.apply_update = Some(ApplyUpdateArgs {
+                        archive: PathBuf::from(next_value(&mut args, arg)?),
+                        ..ApplyUpdateArgs::default()
+                    });
+                }
+                "--target" => {
+                    let update = parsed
+                        .apply_update
+                        .as_mut()
+                        .ok_or_else(|| AppArgsError::MissingOption("--apply-update".to_owned()))?;
+                    update.target = PathBuf::from(next_value(&mut args, arg)?);
+                }
+                "--wait-pid" => {
+                    let update = parsed
+                        .apply_update
+                        .as_mut()
+                        .ok_or_else(|| AppArgsError::MissingOption("--apply-update".to_owned()))?;
+                    let value = next_value(&mut args, arg)?;
+                    update.wait_pid = value
+                        .parse()
+                        .map_err(|_| AppArgsError::InvalidValue(arg.to_owned(), value))?;
+                }
                 "--help" | "-h" => return Err(AppArgsError::Help),
                 other => return Err(AppArgsError::UnknownArgument(other.to_owned())),
+            }
+        }
+
+        if let Some(update) = &parsed.apply_update {
+            if update.archive.as_os_str().is_empty() {
+                return Err(AppArgsError::MissingOption("--apply-update".to_owned()));
+            }
+            if update.target.as_os_str().is_empty() {
+                return Err(AppArgsError::MissingOption("--target".to_owned()));
+            }
+            if update.wait_pid == 0 {
+                return Err(AppArgsError::MissingOption("--wait-pid".to_owned()));
             }
         }
 
@@ -121,11 +170,27 @@ impl AppArgs {
     }
 }
 
+/// Read the value following an option.
+fn next_value<I, S>(args: &mut I, option: &str) -> Result<String, AppArgsError>
+where
+    I: Iterator<Item = S>,
+    S: Into<OsString>,
+{
+    args.next()
+        .map(Into::into)
+        .and_then(|value| value.to_str().map(str::to_owned))
+        .ok_or_else(|| AppArgsError::MissingOption(option.to_owned()))
+}
+
 /// Why [`AppArgs::parse_from`] rejected the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppArgsError {
     /// An argument outside the documented flag set.
     UnknownArgument(String),
+    /// An option was missing its value.
+    MissingOption(String),
+    /// An option had a value of the wrong type.
+    InvalidValue(String, String),
     /// `--help` or `-h` was requested.
     Help,
 }
@@ -134,6 +199,10 @@ impl fmt::Display for AppArgsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AppArgsError::UnknownArgument(arg) => write!(f, "unknown argument: {arg}"),
+            AppArgsError::MissingOption(option) => write!(f, "missing value for {option}"),
+            AppArgsError::InvalidValue(option, value) => {
+                write!(f, "invalid value for {option}: {value}")
+            }
             AppArgsError::Help => write!(f, "help requested"),
         }
     }

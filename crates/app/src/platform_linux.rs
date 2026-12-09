@@ -9,6 +9,7 @@ use vrc_core::config::Config;
 use vrc_core::encoder::Platform;
 use vrc_core::error::StartError;
 use vrc_gstpipe::engine::GstEngine;
+use vrc_platform::AppPaths;
 use vrc_platform::audio::{
     AudioInput, Notification, Notifier, OscSink, RealDiskSpace, SystemClock,
 };
@@ -37,6 +38,8 @@ pub fn build_platform(
         ));
     }
 
+    let update = crate::update::platform_backend(paths.cache_dir());
+
     Ok(ControllerDeps {
         config,
         paths: Box::new(paths),
@@ -48,6 +51,7 @@ pub fn build_platform(
         osc: Box::new(NoopOsc),
         clock: Box::new(SystemClock),
         disk: Box::new(RealDiskSpace),
+        update,
     })
 }
 

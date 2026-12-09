@@ -585,6 +585,33 @@ impl SettingsApp {
                 );
                 ui.end_row();
 
+                ui.label(i18n.t("settings.system.version"));
+                ui.monospace(env!("CARGO_PKG_VERSION"));
+                ui.end_row();
+
+                ui.label(i18n.t("settings.diagnostics.update"));
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(i18n.t("settings.diagnostics.check_update"))
+                        .clicked()
+                    {
+                        self.send(UiAction::CheckUpdate);
+                    }
+                    if let Some(version) = self.model.update.clone() {
+                        ui.label(i18n.tf(
+                            "settings.diagnostics.update_available",
+                            &[("version", &version)],
+                        ));
+                        if ui
+                            .button(i18n.t("settings.diagnostics.apply_update"))
+                            .clicked()
+                        {
+                            self.send(UiAction::ApplyUpdate);
+                        }
+                    }
+                });
+                ui.end_row();
+
                 let enabled = self.field_enabled(Field::Language);
                 let previous = self.model.draft.system.language;
                 let mut language = previous;

@@ -171,6 +171,7 @@ impl TestHarness {
             osc: Box::new(osc),
             clock: Box::new(clock.clone()),
             disk: Box::new(disk.clone()),
+            update: None,
         };
 
         Self {

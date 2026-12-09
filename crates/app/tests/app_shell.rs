@@ -85,6 +85,57 @@ fn help_is_reported_separately_from_invalid_arguments() {
 }
 
 #[test]
+fn parses_the_portable_update_helper_arguments() {
+    let args = AppArgs::parse_from([
+        "vrc-stream-recorder",
+        "--apply-update",
+        "/tmp/update.tar.gz",
+        "--target",
+        "/opt/VRCStreamRecorder",
+        "--wait-pid",
+        "4242",
+    ])
+    .unwrap();
+
+    let update = args.apply_update.expect("helper arguments");
+    assert_eq!(
+        update.archive,
+        std::path::PathBuf::from("/tmp/update.tar.gz")
+    );
+    assert_eq!(
+        update.target,
+        std::path::PathBuf::from("/opt/VRCStreamRecorder")
+    );
+    assert_eq!(update.wait_pid, 4242);
+}
+
+#[test]
+fn incomplete_portable_update_helper_arguments_are_rejected() {
+    assert_eq!(
+        AppArgs::parse_from([
+            "vrc-stream-recorder",
+            "--apply-update",
+            "/tmp/update.tar.gz"
+        ])
+        .unwrap_err(),
+        AppArgsError::MissingOption("--target".to_owned())
+    );
+    assert_eq!(
+        AppArgs::parse_from([
+            "vrc-stream-recorder",
+            "--apply-update",
+            "/tmp/update.tar.gz",
+            "--target",
+            "/opt/VRCStreamRecorder",
+            "--wait-pid",
+            "not-a-pid",
+        ])
+        .unwrap_err(),
+        AppArgsError::InvalidValue("--wait-pid".to_owned(), "not-a-pid".to_owned())
+    );
+}
+
+#[test]
 fn first_run_without_config_opens_settings() {
     let dir = tempfile::tempdir().unwrap();
     let shell = Shell::for_test(dir.path(), false);
@@ -491,6 +542,7 @@ fn startable_controller(
         osc: Box::new(FakeOsc::default()),
         clock: Box::new(FakeClock::new(Instant::now())),
         disk: Box::new(FakeDisk::with_gb(10.0)),
+        update: None,
     })
 }
 
@@ -508,6 +560,7 @@ fn test_controller() -> Controller {
         osc: Box::new(FakeOsc::default()),
         clock: Box::new(FakeClock::new(Instant::now())),
         disk: Box::new(FakeDisk::with_gb(10.0)),
+        update: None,
     })
 }
 

@@ -7,11 +7,16 @@
 //! streams every downloaded asset into a temporary file while verifying its
 //! SHA-256 checksum.
 
+pub mod apply;
 pub mod client;
 pub mod download;
 mod manifest;
 mod sign;
 
+pub use apply::{
+    AppImageApplier, ArchApplier, CommandRunner, DebApplier, SystemCommandRunner, TarApplier,
+    UpdateApplier, WindowsInstallerApplier, portable_install_dir,
+};
 pub use client::{
     DEFAULT_ASSET_TIMEOUT, DEFAULT_METADATA_TIMEOUT, HttpGet, MAX_ASSET_BYTES, UpdateClient,
     UpdateInfo, UreqHttpGet,
@@ -53,4 +58,13 @@ pub enum UpdateError {
     /// A supplied signing key is not a valid Ed25519 seed.
     #[error("invalid update signing key")]
     InvalidSigningKey,
+    /// An installer or package-manager command failed.
+    #[error("update command failed: {0}")]
+    CommandFailed(String),
+    /// The installation directory is not writable by this user.
+    #[error("update target is not writable: {0}")]
+    NotWritable(String),
+    /// The running package format cannot apply this update.
+    #[error("unsupported update operation: {0}")]
+    Unsupported(String),
 }

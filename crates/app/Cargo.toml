@@ -26,14 +26,19 @@ vrc-ui = { path = "../ui" }
 vrc-ipc = { path = "../ipc" }
 vrc-diagnostics = { path = "../diagnostics" }
 vrc-osc = { path = "../osc" }
+vrc-updater = { path = "../updater" }
 chrono.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
+semver.workspace = true
 sys-locale.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2.workspace = true
 gstreamer = { workspace = true, optional = true }
 signal-hook = "0.3"
+tar.workspace = true
+tempfile.workspace = true
 vrc-platform-linux = { path = "../platform-linux" }
 
 [target.'cfg(target_os = "windows")'.dependencies]

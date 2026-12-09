@@ -13,8 +13,12 @@ pub mod platform_linux;
 pub mod platform_windows;
 pub mod shell;
 pub mod snapshot;
+pub mod update;
+#[cfg(target_os = "linux")]
+pub mod update_helper;
 
 pub use commands::{Command, StartOrigin, StopOrigin};
 pub use controller::{Controller, ControllerDeps, SideEffect};
 pub use shell::{AppArgs, AppArgsError, Shell, ShellEvent, spawn_controller};
 pub use snapshot::AppSnapshot;
+pub use update::{ClientUpdateBackend, UpdateBackend};

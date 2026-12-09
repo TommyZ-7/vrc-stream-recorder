@@ -134,6 +134,7 @@ impl TestHarness {
             osc: Box::new(FakeOsc::default()),
             clock: Box::new(clock),
             disk: Box::new(disk),
+            update: None,
         };
 
         Self {

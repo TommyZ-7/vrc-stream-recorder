@@ -70,6 +70,7 @@ impl RealHarness {
             osc: Box::new(osc.clone()),
             clock: Box::new(SystemClock),
             disk: Box::new(FakeDisk::with_gb(10.0)),
+            update: None,
         };
 
         Self {

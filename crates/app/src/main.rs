@@ -4,7 +4,7 @@
 
 use std::process::ExitCode;
 
-use vrc_app::shell::{AppArgs, AppArgsError};
+use vrc_app::shell::{AppArgs, AppArgsError, ApplyUpdateArgs};
 
 fn main() -> ExitCode {
     let args = match AppArgs::parse_from(std::env::args_os()) {
@@ -20,7 +20,28 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Some(update) = &args.apply_update {
+        return run_update_helper(update);
+    }
+
     run_app(args)
+}
+
+#[cfg(target_os = "linux")]
+fn run_update_helper(args: &ApplyUpdateArgs) -> ExitCode {
+    match vrc_app::update_helper::run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("update helper failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_update_helper(_args: &ApplyUpdateArgs) -> ExitCode {
+    eprintln!("portable updates are supported only on Linux");
+    ExitCode::FAILURE
 }
 
 #[cfg(target_os = "linux")]

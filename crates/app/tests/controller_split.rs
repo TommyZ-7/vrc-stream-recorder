@@ -82,6 +82,7 @@ impl RealHarness {
             osc: Box::new(osc.clone()),
             clock: Box::new(FakeClock::new(Instant::now())),
             disk: Box::new(disk),
+            update: None,
         };
 
         let controller = HarnessController {
