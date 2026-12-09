@@ -66,7 +66,7 @@ chmod 0644 "$stage/DEBIAN/md5sums"
 
 mkdir -p "$root/dist"
 if command -v dpkg-deb >/dev/null 2>&1; then
-    dpkg-deb --build --root-owner-group --compression=xz "$stage" "$output"
+    dpkg-deb --build --root-owner-group -Zxz "$stage" "$output"
     dpkg-deb --info "$output" >/dev/null
     dpkg-deb --contents "$output" >/dev/null
 else
