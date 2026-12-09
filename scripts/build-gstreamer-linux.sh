@@ -23,6 +23,8 @@
 #
 # This script is intended for Ubuntu 24.04 CI. It is not executed by local
 # development package builds, which may stage the host 1.28.8 prefix instead.
+# Requires Meson >= 1.4; Ubuntu 24.04 apt ships 1.3.2, so CI installs Meson
+# >= 1.7 in a venv and the --check-deps path enforces the version.
 
 set -euo pipefail
 
@@ -55,6 +57,9 @@ options:
   --check-deps       Check tools, pkg-config modules, and plugin sources, then
                      exit without building.
   --no-package       Build the prefix but do not create the .tar.xz.
+
+Requires Meson >= 1.4 (Ubuntu 24.04 apt has 1.3.2; CI installs Meson >= 1.7
+in a venv). --check-deps reports the detected Meson version.
 
 The prefix layout is:
   bin/gst-inspect-1.0
@@ -150,6 +155,12 @@ check_deps() {
     for tool in curl tar xz sha256sum meson ninja pkg-config cc c++ python3 make; do
         require_tool "$tool"
     done
+    local meson_version
+    meson_version="$(meson --version)"
+    if ! printf '1.4\n%s\n' "$meson_version" | sort -V -C; then
+        die "Meson >= 1.4 is required (found $meson_version); Ubuntu 24.04's 1.3.2 is too old. Install with: python3 -m venv ... && pip install 'meson>=1.7,<2'"
+    fi
+    echo "    meson: $meson_version (>= 1.4)"
 
     local module
     for module in \

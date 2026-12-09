@@ -17,6 +17,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/linux-runtime.sh
+source "$root/scripts/lib/linux-runtime.sh"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vrc-linux-packages.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -150,6 +152,59 @@ check_no_fakeroot() {
         return 1
     fi
     pass "$label: no libfakeroot in the private runtime"
+}
+
+check_private_elf_closure() {
+    local label=$1
+    local libdir=$2
+    shift 2
+    local -a roots=()
+    local lib elf out path name arg
+    for arg in "$@"; do
+        if [[ -d "$arg" ]]; then
+            while IFS= read -r -d '' elf; do
+                roots+=("$elf")
+            done < <(find "$arg" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+        elif [[ -e "$arg" ]]; then
+            roots+=("$arg")
+        fi
+    done
+
+    for lib in "$libdir"/*.so*; do
+        [[ -e "$lib" ]] && roots+=("$lib")
+    done
+
+    for elf in "${roots[@]}"; do
+        [[ -e "$elf" ]] || continue
+        out="$(env -u LD_PRELOAD -u LD_AUDIT \
+            LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ldd "$elf" 2>&1)" || {
+            fail "$label: ldd failed for $elf"
+            printf '%s\n' "$out" >&2
+            return 1
+        }
+        if printf '%s\n' "$out" | grep -q 'not found'; then
+            fail "$label: unresolved dependency in $elf"
+            printf '%s\n' "$out" >&2
+            return 1
+        fi
+        while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            name="${path##*/}"
+            if vrc_is_excluded_library "$name"; then
+                continue
+            fi
+            if [[ "$path" == "$libdir/"* ]]; then
+                continue
+            fi
+            fail "$label: dependency resolves outside the private runtime: $path (from $(basename "$elf"))"
+            return 1
+        done < <(printf '%s\n' "$out" | awk '
+            /=> \// { print $3 }
+            /^[[:space:]]*\/.*\(0x/ { print $1 }
+        ')
+    done
+    pass "$label: all non-excluded ELF dependencies resolve under the private runtime"
 }
 
 check_private_files() {
@@ -295,6 +350,10 @@ verify_deb() {
     check_private_ldd "$name" "$prefix/vrc-stream-recorder" "$prefix/lib"
     check_plugin_ldd "$name" "$prefix/lib/gstreamer-1.0" "$prefix/lib"
     check_no_fakeroot "$name" "$prefix/lib"
+    check_private_elf_closure "$name" "$prefix/lib" \
+        "$prefix/vrc-stream-recorder" \
+        "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner" \
+        "$prefix/lib/gstreamer-1.0" "$prefix/spa-0.2"
     if [[ ! -x "$dest/root/usr/bin/vrc-stream-recorder" ]]; then
         fail "$name: /usr/bin/vrc-stream-recorder wrapper missing"
         return 0
@@ -326,6 +385,10 @@ verify_appimage() {
     check_plugin_ldd "$name" "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
         "$appdir/usr/lib/x86_64-linux-gnu"
     check_no_fakeroot "$name" "$appdir/usr/lib/x86_64-linux-gnu"
+    check_private_elf_closure "$name" "$appdir/usr/lib/x86_64-linux-gnu" \
+        "$appdir/usr/bin/vrc-stream-recorder" \
+        "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/spa-0.2"
     run_private_check "$name" "$appdir/AppRun" "$appdir" 1
 }
 
@@ -352,6 +415,10 @@ verify_tar() {
     check_plugin_ldd "$name" "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
         "$appdir/usr/lib/x86_64-linux-gnu"
     check_no_fakeroot "$name" "$appdir/usr/lib/x86_64-linux-gnu"
+    check_private_elf_closure "$name" "$appdir/usr/lib/x86_64-linux-gnu" \
+        "$appdir/usr/bin/vrc-stream-recorder" \
+        "$appdir/usr/lib/x86_64-linux-gnu/gstreamer-1.0" \
+        "$appdir/usr/lib/spa-0.2"
     run_private_check "$name" "$appdir/vrc-stream-recorder" "$appdir" 1
 }
 
@@ -379,6 +446,10 @@ verify_arch() {
     check_private_ldd "$name" "$prefix/vrc-stream-recorder" "$prefix/lib"
     check_plugin_ldd "$name" "$prefix/lib/gstreamer-1.0" "$prefix/lib"
     check_no_fakeroot "$name" "$prefix/lib"
+    check_private_elf_closure "$name" "$prefix/lib" \
+        "$prefix/vrc-stream-recorder" \
+        "$prefix/libexec/gstreamer-1.0/gst-plugin-scanner" \
+        "$prefix/lib/gstreamer-1.0" "$prefix/spa-0.2"
     if [[ ! -x "$dest/usr/bin/vrc-stream-recorder" ]]; then
         fail "$name: /usr/bin/vrc-stream-recorder wrapper missing"
         return 0

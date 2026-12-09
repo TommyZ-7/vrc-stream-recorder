@@ -36,6 +36,9 @@ vrc_assert_safe_rm_prefix() {
 # Print the GStreamer install prefix. Fails when no prefix is supplied.
 linux_gstreamer_prefix() {
     local prefix="${GSTREAMER_PREFIX:-}"
+    if [[ -z "$prefix" && "${VRC_NATIVE_GSTREAMER_PREFIX:-0}" == 1 ]]; then
+        prefix=/usr
+    fi
     if [[ -z "$prefix" && "${VRC_DEV_ALLOW_SYSTEM_GSTREAMER:-0}" == 1 ]]; then
         prefix=/usr
     fi
@@ -188,7 +191,7 @@ vrc_is_excluded_library() {
         libXcursor.so*|libXrandr.so*|libXi.so*|libXfixes.so*|libXrender.so*|\
         libXinerama.so*|libXxf86vm.so*|libxkbcommon*|libwayland-*.so*|\
         libGL.so*|libGLX.so*|libGLdispatch.so*|libOpenGL.so*|libEGL.so*|\
-        libgbm.so*|libfakeroot*.so*)
+        libgbm.so*|libvulkan.so*|libmvec.so*|libfakeroot*.so*)
             return 0
             ;;
         *)

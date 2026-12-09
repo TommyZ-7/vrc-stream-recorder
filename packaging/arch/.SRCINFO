@@ -20,6 +20,7 @@ pkgbase = vrc-stream-recorder
 	makedepends = gst-plugins-bad
 	makedepends = gst-plugins-ugly
 	makedepends = gst-plugin-pipewire
+	makedepends = gst-plugin-va
 	makedepends = libpipewire
 	makedepends = libva
 	makedepends = vulkan-icd-loader

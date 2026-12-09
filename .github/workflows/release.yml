@@ -115,7 +115,7 @@ jobs:
           sudo add-apt-repository -y multiverse
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential meson ninja-build pkg-config python3 curl xz-utils \
+            build-essential ninja-build pkg-config python3 python3-venv curl xz-utils \
             libglib2.0-dev liborc-0.4-dev libcap-dev libunwind-dev libdw-dev \
             libx11-dev libxext-dev libxfixes-dev libxi-dev libxrandr-dev libxv-dev \
             libwayland-dev wayland-protocols libdrm-dev libgbm-dev \
@@ -128,6 +128,13 @@ jobs:
             libjpeg-dev libpng-dev libvpx-dev libflac-dev libspeex-dev \
             libmpg123-dev libtag1-dev libwavpack-dev libsoup-3.0-dev \
             libv4l-dev libudev-dev libjson-glib-dev libxml2-dev libssl-dev
+
+      - name: Install Meson >= 1.7 (Ubuntu 24.04 apt has 1.3.2)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/meson-venv"
+          "$RUNNER_TEMP/meson-venv/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/meson-venv/bin/pip" install "meson>=1.7,<2"
+          echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build portable prefix
         run: |
@@ -253,6 +260,9 @@ jobs:
             libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfuse2t64 squashfs-tools file ffmpeg python3
 
+      - name: Check the test-source feature
+        run: cargo check -p vrc-app --features test-source
+
       - name: Build deb
         env:
           UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
@@ -315,7 +325,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed base-devel git rust cargo pkgconf clang \
             gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
-            gst-plugins-ugly gst-plugin-pipewire pipewire pipewire-pulse \
+            gst-plugins-ugly gst-plugin-pipewire gst-plugin-va pipewire pipewire-pulse \
             libpipewire libnotify libva vulkan-icd-loader libxkbcommon wayland libx11 \
             libxcursor libxrandr libxi libxcb mesa libglvnd
           useradd -m builder
@@ -422,6 +432,7 @@ jobs:
           set -euo pipefail
           cp LICENSE dist/LICENSE
           cp packaging/linux/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-linux.txt
+          cp packaging/linux/BUNDLED_LIBRARIES.txt dist/BUNDLED_LIBRARIES-linux.txt
           cp packaging/windows/THIRD_PARTY_LICENSES.txt dist/THIRD_PARTY_LICENSES-windows.txt
           cp packaging/licenses/LGPL-2.1.txt dist/LICENSE-GStreamer-LGPL-2.1.txt
           cp packaging/licenses/LGPL-2.1-glib.txt dist/LICENSE-glib-LGPL-2.1.txt

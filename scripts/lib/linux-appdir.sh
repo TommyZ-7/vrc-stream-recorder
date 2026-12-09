@@ -29,7 +29,8 @@ stage_linux_appdir() {
         if ! prefix="$(linux_gstreamer_prefix)"; then
             return 1
         fi
-        if [[ "$prefix" == /usr || "$prefix" == /usr/local ]]; then
+        if [[ "$prefix" == /usr || "$prefix" == /usr/local ]] &&
+            [[ "${VRC_NATIVE_GSTREAMER_PREFIX:-0}" != 1 ]]; then
             _vrc_warn_dev_prefix "$prefix"
         fi
     fi

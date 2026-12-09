@@ -39,6 +39,7 @@ copy_linux_licenses() {
     install -d "$dest"
     install -m 0644 "$root/LICENSE" "$dest/LICENSE"
     install -m 0644 "$root/packaging/linux/THIRD_PARTY_LICENSES.txt" "$dest/THIRD_PARTY_LICENSES.txt"
+    install -m 0644 "$root/packaging/linux/BUNDLED_LIBRARIES.txt" "$dest/BUNDLED_LIBRARIES.txt"
     install -m 0644 "$root/packaging/licenses/LGPL-2.1.txt" "$dest/LICENSE-GStreamer-LGPL-2.1.txt"
     install -m 0644 "$root/packaging/licenses/LGPL-2.1-glib.txt" "$dest/LICENSE-glib-LGPL-2.1.txt"
     install -m 0644 "$root/packaging/licenses/LGPL-2.1-libpulse.txt" "$dest/LICENSE-libpulse-LGPL-2.1.txt"

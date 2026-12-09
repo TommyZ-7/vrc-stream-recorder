@@ -1,0 +1,88 @@
+VRC Stream Recorder - bundled distro ELF library inventory
+==========================================================
+
+This inventory covers the non-GStreamer distro libraries copied into the
+private runtime by the Linux package staging. The portable Ubuntu 24.04 prefix
+and the Arch native package use the same library families, with distro-specific
+SONAMEs/versions. GStreamer 1.28.8 core/plugin sources are included in
+third-party-source.tar.gz.
+
+Columns: bundled library | Arch package | Ubuntu 24.04 source package |
+license | upstream/source URL.
+
+libFLAC.so.14                         flac                         flac                     BSD-3-Clause, GPL-2.0-or-later      https://xiph.org/flac/
+libasound.so.2                        alsa-lib                     alsa-lib                 LGPL-2.1-or-later                  https://www.alsa-project.org
+libasyncns.so.0                       libasyncns                   libasyncns               LGPL                               https://0pointer.net/lennart/projects/libasyncns/
+libblkid.so.1, libmount.so.1          util-linux-libs              util-linux               BSD/LGPL-2.1-or-later/ISC          https://github.com/util-linux/util-linux
+libbluetooth.so.3                     bluez-libs                   bluez                    LGPL-2.1-or-later                  http://www.bluez.org/
+libbz2.so.1.0                         bzip2                        bzip2                    BSD                                https://sourceware.org/bzip2/
+libdbus-1.so.3                        dbus                         dbus                     AFL-2.1 OR GPL-2.0-or-later        https://www.freedesktop.org/wiki/Software/dbus/
+libdeflate.so.0                       libdeflate                   libdeflate               MIT                                https://github.com/ebiggers/libdeflate
+libdrm.so.2                           libdrm                       libdrm                   MIT                                https://dri.freedesktop.org/
+libdw.so.1, libelf.so.1               libelf                       elfutils                 GPL-2.0-or-later OR LGPL-3.0      https://sourceware.org/elfutils/
+libebur128.so.1                       libebur128                   libebur128               MIT                                https://github.com/jiixyj/libebur128
+libexpat.so.1                         expat                        expat                    MIT                                https://libexpat.github.io/
+libfdk-aac.so.2                       libfdk-aac                   fdk-aac                  FDK AAC Codec Library              https://sourceforge.net/projects/opencore-amr/
+libffi.so.8                           libffi                       libffi                   MIT                                https://sourceware.org/libffi/
+libfftw3f.so.3                        fftw                         fftw3                    GPL-2.0-or-later                   http://www.fftw.org/
+libfreeaptx.so.0                      libfreeaptx                  libfreeaptx             LGPL-2.1-or-later                  https://github.com/regularhunter/libfreeaptx
+libgio-2.0.so.0, libglib-2.0.so.0     glib2                        glib2.0                  LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/glib
+libgmodule-2.0.so.0, libgobject-2.0.so.0 glib2                      glib2.0                  LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/glib
+libgudev-1.0.so.0                     libgudev                     libgudev                 LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/libgudev
+libjbig.so.2.2                        jbigkit                      jbigkit                  GPL-2.0-or-later                   https://www.cl.cam.ac.uk/~mgk25/jbigkit/
+libjpeg.so.8                          libjpeg-turbo                libjpeg-turbo            BSD-3-Clause/IJG                   https://libjpeg-turbo.org/
+liblc3.so.1                           liblc3                       liblc3                   Apache-2.0                         https://github.com/google/liblc3
+libldacBT_abr.so.2, libldacBT_enc.so.2 libldac                     libldac                  Apache-2.0                         https://github.com/EHfive/ldacBT
+liblilv-0.so.0                        lilv                         lilv                     ISC/0BSD                           https://gitlab.com/lv2/lilv
+liblzma.so.5                          xz                           xz-utils                 GPL/LGPL/custom                    https://tukaani.org/xz/
+libmp3lame.so.0                       lame                         lame                     LGPL-2.0-only                      http://lame.sourceforge.net/
+libmpg123.so.0                        mpg123                       mpg123                   LGPL-2.1-only                      https://mpg123.de/
+libmysofa.so.1                        libmysofa                    libmysofa                BSD-3-Clause                       https://github.com/hoene/libmysofa/
+libogg.so.0                           libogg                       libogg                   BSD                                https://www.xiph.org/ogg/
+libopus.so.0                          opus                         opus                     BSD-3-Clause                       https://www.opus-codec.org/
+liborc-0.4.so.0                       orc                          orc                      BSD-3-Clause                       https://gstreamer.freedesktop.org/modules/orc.html
+libpcre2-8.so.0                       pcre2                        pcre2                    BSD-2/3-Clause                     https://github.com/PCRE2Project/pcre2
+libpipewire-0.3.so.0                  libpipewire                  pipewire                 MIT                                https://pipewire.org
+libpulse.so.0, libpulsecommon        libpulse                     pulseaudio               LGPL-2.1-or-later                  https://www.freedesktop.org/wiki/Software/PulseAudio/
+libsbc.so.1                           sbc                          sbc                      GPL-2.0-or-later OR LGPL-2.1       https://git.kernel.org/pub/scm/bluetooth/sbc.git
+libserd-0.so.0                        serd                         serd                     ISC/BSD/0BSD                       https://drobilla.net/software/serd.html
+libsharpyuv.so.0, libwebp.so.7        libwebp                      libwebp                  BSD-3-Clause                       https://developers.google.com/speed/webp/
+libsndfile.so.1                       libsndfile                   libsndfile               LGPL-2.1-or-later                  https://libsndfile.github.io/libsndfile/
+libsord-0.so.0                        sord                         sord                     ISC                                https://drobilla.net/software/sord.html
+libspandsp.so.2                       spandsp                      spandsp                  LGPL-2.1-only                      https://www.soft-switch.org/
+libsratom-0.so.0                      sratom                       sratom                   ISC                                https://drobilla.net/software/sratom.html
+libsystemd.so.0, libudev.so.1         systemd-libs                 systemd                  LGPL-2.1-or-later/CC0/GPL-2.0     https://www.github.com/systemd/systemd
+libtiff.so.6                          libtiff                      tiff                     libtiff                            http://www.simplesystems.org/libtiff/
+libunwind.so.8                        libunwind                    libunwind                MIT                                https://www.nongnu.org/libunwind/
+libusb-1.0.so.0                       libusb                       libusb-1.0               LGPL-2.1-or-later                  https://libusb.info/
+libva.so.2, libva-drm.so.2            libva                        libva                    MIT                                https://intel.github.io/libva/
+libvorbis.so.0, libvorbisenc.so.2     libvorbis                    libvorbis                BSD-3-Clause                       https://www.xiph.org/vorbis/
+libwebrtc-audio-processing-1.so.3     webrtc-audio-processing-1    webrtc-audio-processing  BSD-3-Clause                       https://freedesktop.org/software/pulseaudio/webrtc-audio-processing/
+libx264.so.165                        x264                         x264 (multiverse)        GPL-2.0-only                       https://www.videolan.org/developers/x264.html
+libz.so.1                             zlib-ng-compat               zlib                     Zlib                               https://github.com/zlib-ng/zlib-ng
+libzix-0.so.0                         zix                          zix                      0BSD OR ISC                        https://gitlab.com/drobilla/zix
+libzstd.so.1                          zstd                         libzstd                  BSD-3-Clause/GPL-2.0               https://facebook.github.io/zstd/
+
+GStreamer support libraries (libgst*.so) are LGPL-2.1-or-later and come from
+the GStreamer 1.28.8 source tarballs included in third-party-source.tar.gz:
+libgstreamer-1.0, libgstbase-1.0, libgstapp-1.0, libgstaudio-1.0,
+libgstvideo-1.0, libgstpbutils-1.0, libgstallocators-1.0, libgstfft-1.0,
+libgstriff-1.0, libgstrtp-1.0, libgsttag-1.0, libgstcodecparsers-1.0,
+libgstcodecs-1.0, libgstgl-1.0, libgstcuda-1.0, libgstva-1.0,
+libgstvulkan-1.0.
+
+Host-provided, not bundled in the private runtime:
+- glibc (libc, libm, libmvec, libpthread, libdl, librt, ld-linux, libgcc_s,
+  libstdc++) and the X11/Wayland/GL/GBM stack.
+- libvulkan.so.1 / Vulkan ICD loader: the host GPU driver/Vulkan loader
+  (Arch runtime dependency `vulkan-icd-loader`; no libvulkan is packaged under
+  /opt). Ubuntu portable prefix does not include the Vulkan plugin.
+- PipeWire daemon, GPU drivers, kernel/udev services.
+
+The Ubuntu source package names above refer to the Ubuntu 24.04 archive
+(https://packages.ubuntu.com/noble/SOURCE). Arch package names refer to the
+Arch Linux package repository (https://archlinux.org/packages/). Exact
+versions and source packages for a release should be taken from the matching
+build-host package database; this file is the complete linked-library
+inventory, not a claim that every transitive distro source tarball is stored
+inside third-party-source.tar.gz.

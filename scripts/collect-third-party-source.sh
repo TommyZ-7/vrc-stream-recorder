@@ -124,7 +124,7 @@ print_inventory() {
     echo "  x264:"
     echo "    $x264_url"
     echo "    fallback: $x264_fallback_url"
-    echo "  licenses: packaging/licenses, LICENSE, THIRD_PARTY_LICENSES.txt"
+    echo "  licenses: packaging/licenses, LICENSE, THIRD_PARTY_LICENSES.txt, BUNDLED_LIBRARIES.txt"
 }
 
 if [[ "$list_only" == 1 ]]; then
@@ -193,6 +193,7 @@ cp "$work/downloads/$x264_file" "$stage/x264/$x264_file"
 # License texts shipped with the release assets.
 cp "$root/LICENSE" "$stage/licenses/LICENSE"
 cp "$root/packaging/linux/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY_LICENSES-linux.txt"
+cp "$root/packaging/linux/BUNDLED_LIBRARIES.txt" "$stage/licenses/BUNDLED_LIBRARIES-linux.txt"
 cp "$root/packaging/windows/THIRD_PARTY_LICENSES.txt" "$stage/licenses/THIRD_PARTY_LICENSES-windows.txt"
 cp "$root/packaging/licenses/LGPL-2.1.txt" "$stage/licenses/LICENSE-GStreamer-LGPL-2.1.txt"
 cp "$root/packaging/licenses/LGPL-2.1-glib.txt" "$stage/licenses/LICENSE-glib-LGPL-2.1.txt"
@@ -211,21 +212,28 @@ VRC Stream Recorder ${app_version} - distro-provided bundled libraries
 ======================================================================
 
 The portable Linux prefix (deb / AppImage / tar.gz) is built on Ubuntu 24.04.
-Its non-excluded ELF dependencies are copied from the Ubuntu 24.04 build host:
-glib/GObject/GIO/GModule, libpulse, libpipewire/libspa, libfdk-aac, libva,
-libdrm, and transitive dependencies (for example libffi, pcre2, zlib, mount).
-
+Its non-excluded ELF dependencies are copied from the Ubuntu 24.04 build host.
 The Arch package is built natively in an Arch Linux container and stages the
 same kind of private runtime from Arch's GStreamer 1.28.8 and dependency
 packages.
 
-Those distro libraries are unmodified distribution binaries. Their
-corresponding source is available from the matching Ubuntu 24.04 archive or
-Arch Linux package repository package versions. It is not duplicated in
-third-party-source.tar.gz. The GStreamer 1.28.8 and x264 sources are included.
+The complete inventory with Arch package names, Ubuntu 24.04 source package
+names, license identifiers, and upstream source URLs is
+licenses/BUNDLED_LIBRARIES-linux.txt (also installed in each package as
+/usr/share/doc/vrc-stream-recorder/BUNDLED_LIBRARIES.txt). It covers glib,
+libpulse, libpipewire/libspa, libfdk-aac, libx264, systemd/libudev, libdrm,
+libsndfile, lame, mpg123, opus, vorbis, FLAC, libasyncns, alsa-lib, bluez,
+fftw, tiff, webp, webrtc-audio-processing, and the other linked distro
+libraries.
 
-This file is a provenance statement, not a claim that distro source tarballs
-are present in this archive.
+Those libraries are unmodified distribution binaries. Their source packages
+are identified by the exact package names/URLs in that inventory and are
+available from the matching Ubuntu 24.04 archive or Arch Linux repository
+versions. They are not duplicated in third-party-source.tar.gz; the
+GStreamer 1.28.8 and x264 sources are included.
+
+This file is a provenance statement and package inventory, not a claim that
+every distro source tarball is present in this archive.
 EOF
 
 cat > "$stage/README.txt" <<EOF
@@ -286,13 +294,16 @@ module states otherwise. x264 is GPL-2.0-or-later. The Linux packages bundle
 GStreamer and do not use a distribution GStreamer runtime.
 
 The archive includes the GStreamer and x264 corresponding source. Other
-bundled ELF libraries (glib, libpulse, libpipewire/libspa, libfdk-aac, libva,
-and transitive dependencies) are unmodified binaries from the Ubuntu 24.04
-archive for the portable prefix, or from the Arch Linux package repository for
-the Arch package. Their corresponding source is available from those
-distributions under the same package versions; it is not duplicated here.
-This is an explicit distro-source provenance statement, not a claim that those
-distro source tarballs are inside this archive.
+bundled ELF libraries (glib, libpulse, libpipewire/libspa, libfdk-aac,
+libx264, systemd/libudev, libdrm, libsndfile, lame, mpg123, opus, vorbis, FLAC,
+libasyncns, and the rest of the linked distro libraries) are unmodified
+binaries from the matching Ubuntu 24.04 archive (portable prefix) or Arch
+Linux package repository (Arch package). Their complete package/source
+inventory is in licenses/BUNDLED_LIBRARIES-linux.txt, with package names,
+licenses, and upstream URLs. Their exact distro source packages are available
+from Ubuntu/Arch under the listed package names and are not duplicated here.
+This is a concrete distro-source provenance offer, not a claim that those
+source tarballs are inside this archive.
 
 The archives are also available from this GitHub release. If you received a
 binary without the source archive, open an issue at

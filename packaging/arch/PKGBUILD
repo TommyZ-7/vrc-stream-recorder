@@ -38,7 +38,12 @@ makedepends=(
     'gst-plugins-good'
     'gst-plugins-bad'
     'gst-plugins-ugly'
+    # Arch split packages: gst-plugin-va provides libgstva.so/vah264enc,
+    # gst-plugin-pipewire provides libgstpipewire.so, gst-plugins-good
+    # provides libgstpulseaudio.so, and gst-plugins-bad provides
+    # libgstfdkaac.so.
     'gst-plugin-pipewire'
+    'gst-plugin-va'
     'libpipewire'
     'libva'
     'vulkan-icd-loader'

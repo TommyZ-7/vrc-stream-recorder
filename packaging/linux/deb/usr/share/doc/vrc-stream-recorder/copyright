@@ -28,6 +28,17 @@ License: OFL-1.1
  .
  The font is embedded in the application binary by the Rust build.
 
+Files: opt/vrc-stream-recorder/lib/libgst* opt/vrc-stream-recorder/lib/gstreamer-1.0/* opt/vrc-stream-recorder/libexec/gstreamer-1.0/*
+Copyright: 1999-2026 The GStreamer team
+License: LGPL-2.1-or-later
+ The complete license text is installed as
+ /usr/share/doc/vrc-stream-recorder/LICENSE-GStreamer-LGPL-2.1.txt.
+ .
+ The package bundles a private GStreamer 1.28.8 runtime. The GStreamer source
+ is included in the release's third-party-source.tar.gz. Other bundled ELF
+ dependencies are distro binaries; see BUNDLED_LIBRARIES.txt and
+ THIRD_PARTY_LICENSES.txt for the explicit package/source provenance.
+
 Files: opt/vrc-stream-recorder/lib/libx264.so* opt/vrc-stream-recorder/lib/gstreamer-1.0/libgstx264.so
 Copyright: 2003-2026 x264 project authors
 License: GPL-2.0-or-later
@@ -79,14 +90,3 @@ Copyright: 2007-2026 Intel Corporation and contributors
 License: MIT
  libva is an unmodified Ubuntu 24.04 or Arch package binary. Its source is
  available from the matching distribution source package.
-
-Files: opt/vrc-stream-recorder/lib/libgst* opt/vrc-stream-recorder/lib/gstreamer-1.0/* opt/vrc-stream-recorder/libexec/gstreamer-1.0/*
-Copyright: 1999-2026 The GStreamer team
-License: LGPL-2.1-or-later
- The complete license text is installed as
- /usr/share/doc/vrc-stream-recorder/LICENSE-GStreamer-LGPL-2.1.txt.
- .
- The package bundles a private GStreamer 1.28.8 runtime. The GStreamer source
- is included in the release's third-party-source.tar.gz. Other bundled ELF
- dependencies are distro binaries; see THIRD_PARTY_LICENSES.txt for the
- explicit distro source provenance.

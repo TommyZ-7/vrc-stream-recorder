@@ -79,11 +79,14 @@ layout.
 
 Source provenance: the release's third-party-source.tar.gz contains the
 GStreamer 1.28.8 and x264 upstream source tarballs plus the license texts
-above. The other bundled ELF libraries are unmodified binaries from the
-Ubuntu 24.04 archive (portable prefix) or the Arch Linux package repository
-(Arch package); their corresponding source is available from those
-distributions under the same package versions, and is not duplicated in the
-release source archive. See SOURCE-OFFER.txt for the exact offer.
+above. The complete inventory of bundled distro ELF libraries, with Arch
+package names, Ubuntu 24.04 source package names, licenses, and upstream
+source URLs, is in BUNDLED_LIBRARIES.txt (installed beside this file and
+included in the source archive). Those libraries are unmodified binaries from
+the matching Ubuntu/Arch package versions; their exact distro source packages
+are identified there. See SOURCE-OFFER.txt for the offer. Vulkan,
+X11/Wayland/GL, glibc, and the PipeWire daemon are host-provided and not part
+of the private runtime.
 
 No warranty is provided by the copyright holders. See the license texts for
 the exact terms.
