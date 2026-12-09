@@ -18,10 +18,22 @@ use gstreamer as gst;
 /// `cargo build` writes `gstspout2.dll` to the profile directory, while
 /// `cargo test` writes it to the `deps` directory next to the test executable.
 fn plugin_search_path() -> OsString {
+    // The integration-test executable lives under target/<profile>/build,
+    // not target/<profile>/deps, so walk up until the built plugin is found.
     let exe = std::env::current_exe().expect("current test executable");
+    let mut dir = exe.parent().expect("test executable directory");
+    for _ in 0..8 {
+        if dir.join("gstspout2.dll").is_file() {
+            return dir.as_os_str().to_owned();
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        dir = parent;
+    }
+
     let deps_dir = exe.parent().expect("test executable directory");
     let profile_dir = deps_dir.parent().expect("target profile directory");
-
     std::env::join_paths([deps_dir, profile_dir]).expect("join plugin search path")
 }
 
