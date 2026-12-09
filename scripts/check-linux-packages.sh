@@ -286,23 +286,23 @@ run_private_check() {
         fail "$label: --check exited $rc"
         return 1
     fi
-    if ! printf '%s\n' "$output" | grep -q '^GStreamer: 1\.28\.8'; then
-        fail "$label: --check did not report GStreamer 1.28.8"
+    if ! printf '%s\n' "$output" | grep -q '^GStreamer: 1\.28\.'; then
+        fail "$label: --check did not report GStreamer 1.28.x"
         return 1
     fi
     if ! printf '%s\n' "$output" | grep -q '^Missing: \[\]'; then
         fail "$label: --check reported missing required elements"
         return 1
     fi
-    if ! printf '%s\n' "$output" | grep -Eq '^Encoders: .*vah264enc'; then
-        fail "$label: --check did not report vah264enc"
+    if ! printf '%s\n' "$output" | grep -Eq '^Encoders: .*x264enc'; then
+        fail "$label: --check did not report x264enc"
         return 1
     fi
     if ! printf '%s\n' "$output" | grep -Eq '^AAC: (fdkaacenc|aacenc)$'; then
         fail "$label: --check did not report a required AAC encoder"
         return 1
     fi
-    pass "$label: --check reports GStreamer 1.28.8, Missing: [], VA and AAC"
+    pass "$label: --check reports GStreamer 1.28.x, Missing: [], x264 and AAC"
 }
 
 extract_deb() {

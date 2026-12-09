@@ -88,8 +88,28 @@ pub fn check_command() -> ExitCode {
     }
 }
 
+/// Whether the process has a runtime socket to talk to a PipeWire daemon.
+fn pipewire_available() -> bool {
+    std::env::var_os("PIPEWIRE_REMOTE").is_some() || runtime_socket("pipewire-0")
+}
+
+/// Whether the process has a PulseAudio/PipeWire-Pulse endpoint.
+fn pulse_available() -> bool {
+    std::env::var_os("PULSE_SERVER").is_some() || runtime_socket("pulse/native")
+}
+
+/// Check for a socket under `XDG_RUNTIME_DIR`.
+fn runtime_socket(name: &str) -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .is_some_and(|dir| dir.join(name).exists())
+}
+
 /// Describe the VRChat camera node, if PipeWire exposes it.
 fn pipewire_video() -> Option<String> {
+    if !pipewire_available() {
+        return None;
+    }
     let nodes = PipeWireVideoInput::new(SystemCommandRunner)
         .discover_nodes()
         .ok()?;
@@ -105,6 +125,9 @@ fn pipewire_video() -> Option<String> {
 
 /// Name of the default PulseAudio-compatible capture device, if any.
 fn pulseaudio_mic() -> Option<String> {
+    if !pulse_available() {
+        return None;
+    }
     let devices = vrc_platform_linux::list_input_devices().ok()?;
     devices
         .iter()

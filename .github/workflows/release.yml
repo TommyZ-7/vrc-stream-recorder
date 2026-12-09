@@ -330,8 +330,8 @@ jobs:
             libxcursor libxrandr libxi libxcb mesa libglvnd
           useradd -m builder
           installed="$(gst-inspect-1.0 --version | sed -n 's/^GStreamer //p' | head -n 1)"
-          if [[ "$installed" != "$GSTREAMER_VERSION" ]]; then
-            echo "::error::Arch GStreamer is $installed; expected $GSTREAMER_VERSION"
+          if [[ ! "$installed" =~ ^1\.28\. ]]; then
+            echo "::error::Arch GStreamer is $installed; expected 1.28.x (1.28.8 or newer patch)"
             exit 1
           fi
           echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"
@@ -351,9 +351,8 @@ jobs:
           # pkgver cannot contain a hyphen, so a prerelease version is mapped
           # from 0.1.1-test to 0.1.1_test for the package only.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git archive --format=tar.gz \
-            --prefix="vrc-stream-recorder-$arch_version/" \
-            -o "$work/vrc-stream-recorder-$arch_version.tar.gz" HEAD
+          (cd "$GITHUB_WORKSPACE" && tar --exclude=.git -czf "$work/vrc-stream-recorder-$arch_version.tar.gz" \
+            --transform "s,^\\./,vrc-stream-recorder-$arch_version/," .)
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
           sed -i "s/^pkgver=.*/pkgver=$arch_version/" "$work/PKGBUILD"
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-$arch_version.tar.gz\")|" "$work/PKGBUILD"

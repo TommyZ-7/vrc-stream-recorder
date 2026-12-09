@@ -35,6 +35,12 @@ install -Dm755 "$root/target/release/vrc-stream-recorder" "$private_root/vrc-str
 if command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "$private_root/vrc-stream-recorder"
 fi
+# The runtime stage only walks plugin/scanner dependencies. The application
+# binary links glib/gio directly, so copy its private closure too.
+vrc_copy_elf_dependencies "$private_root/vrc-stream-recorder"
+# Debian's lintian requires shared objects to be non-executable. GStreamer's
+# install tree marks plugins 0755; dlopen does not need the executable bit.
+find "$private_root" -type f -name '*.so*' -exec chmod 0644 {} +
 install_linux_private_launcher "$root" "$stage/usr/bin/vrc-stream-recorder"
 
 # Static package payload: desktop entry, icon, copyright, changelog template.
@@ -66,7 +72,7 @@ chmod 0644 "$stage/DEBIAN/md5sums"
 
 mkdir -p "$root/dist"
 if command -v dpkg-deb >/dev/null 2>&1; then
-    dpkg-deb --build --root-owner-group --compression=xz "$stage" "$output"
+    dpkg-deb --build --root-owner-group -Zxz "$stage" "$output"
     dpkg-deb --info "$output" >/dev/null
     dpkg-deb --contents "$output" >/dev/null
 else

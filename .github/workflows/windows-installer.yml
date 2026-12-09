@@ -50,7 +50,11 @@ jobs:
           echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
 
       - name: Build application and Spout2 plugin
-        run: cargo build --release -p vrc-app -p vrc-spout2src
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          if (-not $env:UPDATE_PUBLIC_KEY) { throw 'UPDATE_PUBLIC_KEY is required for release builds.' }
+          cargo build --release -p vrc-app -p vrc-spout2src
 
       - name: Stage the trimmed runtime
         shell: pwsh

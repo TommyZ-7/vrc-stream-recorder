@@ -135,13 +135,13 @@ CI は venv に Meson >= 1.7 を導入して PATH に追加します。ローカ
 prefix をビルドする場合も `meson --version` が 1.4 以上であることを
 `--check-deps` が確認します。deb / AppImage / tar.gz ジョブはこの artifact
 を展開して `GSTREAMER_PREFIX` に設定します。Arch ジョブは artifact を使わず、
-Arch コンテナのネイティブ GStreamer 1.28.8 を検証して
+Arch コンテナのネイティブ GStreamer 1.28.x（リリース時点は 1.28.9）を検証して
 `GSTREAMER_PREFIX=/usr VRC_NATIVE_GSTREAMER_PREFIX=1` でパッケージします
 （Ubuntu の libx264/libfdk-aac とは ABI が異なるため）。Arch では
 `gst-plugin-va` が `libgstva.so`、`gst-plugin-pipewire` が
 `libgstpipewire.so`、`gst-plugins-good` が `libgstpulseaudio.so`、
 `gst-plugins-bad` が `libgstfdkaac.so` を提供します。ローカル開発でホストの
-1.28.8 を使う場合は明示的に `GSTREAMER_PREFIX=/usr` を設定できますが、
+1.28.x を使う場合は明示的に `GSTREAMER_PREFIX=/usr` を設定できますが、
 それは dev build であり Ubuntu 24.04 の受け入れではありません。Ubuntu
 portable prefix は Vulkan Video を無効化しています。
 
@@ -288,7 +288,7 @@ gh release edit v0.1.0 --draft=false --latest
 ## 6. GPL 対応ソースとライセンス
 
 アプリ本体は GPL-3.0-or-later です。Windows インストーラーとすべての Linux
-パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 を同梱します。
+deb / AppImage / tar.gz は GStreamer 1.28.8、Arch はネイティブ 1.28.x を同梱します。
 x264 は `x264enc` として使います。Linux パッケージは GStreamer のシステム
 ランタイムに依存しません。
 
