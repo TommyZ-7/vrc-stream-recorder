@@ -1,0 +1,26 @@
+# GStreamer 1.24 plugins bundled in the AppImage and tar.gz packages.
+#
+# One .so file name per line. Files are copied from the build host's
+# gstreamer-1.0 plugin directory. The list covers every element required by
+# vrc_gstpipe::check(Platform::Linux):
+#   pipewiresrc, videoconvert, videoscale, videorate, x264enc, audioconvert,
+#   audioresample, audiomixer, volume, audiodynamic, audiotestsrc, pulsesrc,
+#   h264parse, aacparse, mp4mux, filesink, appsrc, appsink
+# videotestsrc is included for test-source builds.
+libgstcoreelements.so
+libgstapp.so
+libgstaudioconvert.so
+libgstaudioresample.so
+libgstaudiomixer.so
+libgstaudiotestsrc.so
+libgstvideotestsrc.so
+libgstvolume.so
+libgstaudiofx.so
+libgstvideoconvertscale.so
+libgstvideorate.so
+libgstisomp4.so
+libgstx264.so
+libgstvideoparsersbad.so
+libgstaudioparsers.so
+libgstpipewire.so
+libgstpulseaudio.so

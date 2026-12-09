@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# AppImage entry point (also reused as the portable tar.gz launcher).
+set -eu
+
+if [ -n "${APPDIR:-}" ]; then
+    HERE="$APPDIR"
+else
+    HERE="$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)"
+fi
+
+LIBDIR="$HERE/usr/lib/x86_64-linux-gnu"
+PLUGINS="$LIBDIR/gstreamer-1.0"
+
+export LD_LIBRARY_PATH="$LIBDIR:$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Use only the bundled plugin set. GStreamer checks the versioned variables
+# first, so set both names.
+export GST_PLUGIN_SYSTEM_PATH="$PLUGINS"
+export GST_PLUGIN_SYSTEM_PATH_1_0="$PLUGINS"
+export GST_PLUGIN_PATH="$PLUGINS"
+export GST_PLUGIN_PATH_1_0="$PLUGINS"
+
+if [ -x "$PLUGINS/gst-plugin-scanner" ]; then
+    export GST_PLUGIN_SCANNER="$PLUGINS/gst-plugin-scanner"
+fi
+if [ -d "$HERE/usr/lib/spa-0.2" ]; then
+    export SPA_PLUGIN_DIR="$HERE/usr/lib/spa-0.2"
+fi
+
+exec "$HERE/usr/bin/vrc-stream-recorder" "$@"

@@ -54,3 +54,52 @@ jobs:
           name: linux-deb
           path: dist/VRCStreamRecorder-*-linux-x86_64.deb
           if-no-files-found: error
+
+  portable:
+    name: AppImage and tar.gz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang libclang-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
+            libpipewire-0.3-dev libdbus-1-dev libnotify-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfuse2t64 squashfs-tools file ffmpeg
+
+      - name: Build AppImage
+        run: ./scripts/build-appimage.sh
+
+      - name: Build portable tar.gz
+        env:
+          VRC_SKIP_BUILD: "1"
+        run: ./scripts/build-tarball.sh
+
+      - name: Check AppImage
+        run: ./dist/VRCStreamRecorder-*-linux-x86_64.AppImage --check
+
+      - name: Check portable tar.gz
+        run: |
+          mkdir -p /tmp/vrc-tar
+          tar -xzf dist/VRCStreamRecorder-*-linux-x86_64.tar.gz -C /tmp/vrc-tar
+          /tmp/vrc-tar/VRCStreamRecorder/vrc-stream-recorder --check
+
+      - name: Upload AppImage and tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable
+          path: |
+            dist/VRCStreamRecorder-*-linux-x86_64.AppImage
+            dist/VRCStreamRecorder-*-linux-x86_64.tar.gz
+          if-no-files-found: error
