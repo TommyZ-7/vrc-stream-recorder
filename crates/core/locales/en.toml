@@ -130,6 +130,7 @@
 "settings.osc.record_param" = "Record parameter"
 "settings.osc.mic_param" = "Microphone parameter"
 "settings.osc.vrchat_audio_param" = "VRChat audio parameter"
+"settings.osc.vrchat_audio_source_param" = "VRChat audio source parameter"
 "settings.osc.chatbox" = "Send chatbox notifications"
 "settings.osc.note" = "The app sends to port 9000 and listens on port 9001."
 

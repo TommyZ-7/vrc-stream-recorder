@@ -541,6 +541,10 @@ impl SettingsApp {
                         "settings.osc.vrchat_audio_param",
                         &mut self.model.draft.osc.vrchat_audio_param,
                     ),
+                    (
+                        "settings.osc.vrchat_audio_source_param",
+                        &mut self.model.draft.osc.vrchat_audio_source_param,
+                    ),
                 ] {
                     ui.label(i18n.t(label));
                     ui.add_enabled(
@@ -1004,6 +1008,29 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
             assert!(!output.shapes.is_empty(), "{tab:?} should paint");
         }
+    }
+
+    #[test]
+    fn osc_audio_source_parameter_is_localized_and_rendered() {
+        for language in [Language::En, Language::Ja] {
+            let i18n = I18n::new(language);
+            assert_ne!(
+                i18n.t("settings.osc.vrchat_audio_source_param"),
+                "settings.osc.vrchat_audio_source_param"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        assert_eq!(
+            app.model.draft.osc.vrchat_audio_source_param,
+            "VRCStreamCam_SystemAudio"
+        );
+
+        app.tab = Tab::Osc;
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        assert!(!output.shapes.is_empty(), "the OSC tab should paint");
     }
 
     #[test]
