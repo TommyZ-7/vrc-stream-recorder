@@ -254,7 +254,7 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
   deb / Arch のメタデータに GStreamer ランタイム依存はありません。
   `scripts/check-linux-packages.sh --all dist` は 34 passed, 0 failed。
   dev 成果物サイズは deb 37,949,162 / AppImage 36,350,456 / tar.gz
-  37,959,867 / Arch 34,611,837 bytes です。
+  37,959,850 / Arch 34,616,097 bytes です。
 - `scripts/acceptance-linux.sh --check-only` が `--check` を実行して成功する
   ことを確認しました。
 - `scripts/make-latest-json.sh` の生成・照合と、`vrc-xtask` の一時鍵による
