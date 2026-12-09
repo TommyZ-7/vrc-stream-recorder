@@ -1,0 +1,10 @@
+# Optional Windows GStreamer plugins copied when the installed 1.28 package
+# provides them. Missing files are reported but do not fail staging.
+#
+# AMF / NVENC / QSV are hardware paths probed at runtime. fdkaac is an
+# alternative AAC encoder; Media Foundation's mfaacenc is the default on the
+# official GStreamer Windows build.
+gstamfcodec.dll
+gstnvcodec.dll
+gstqsv.dll
+gstfdkaac.dll

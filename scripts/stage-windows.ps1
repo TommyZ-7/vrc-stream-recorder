@@ -108,9 +108,11 @@ Copy-RequiredFile -Source $spoutPlugin -Destination (Join-Path $pluginDist 'gsts
 
 $dllList = Read-NameList -Path (Join-Path $repoRoot 'packaging\windows\gstreamer-dlls.txt')
 $pluginList = Read-NameList -Path (Join-Path $repoRoot 'packaging\windows\gstreamer-plugins.txt')
+$optionalPluginList = Read-NameList -Path (Join-Path $repoRoot 'packaging\windows\gstreamer-plugins-optional.txt')
 
 $copiedRuntime = New-Object System.Collections.Generic.List[string]
 $copiedPlugins = New-Object System.Collections.Generic.List[string]
+$copiedOptionalPlugins = New-Object System.Collections.Generic.List[string]
 
 foreach ($name in $dllList) {
     $source = Join-Path $gstBin $name
@@ -124,6 +126,17 @@ foreach ($name in $pluginList) {
     $copiedPlugins.Add((Join-Path $pluginDist $name))
 }
 
+foreach ($name in $optionalPluginList) {
+    $source = Join-Path $gstPlugins $name
+    if (Test-Path -LiteralPath $source -PathType Leaf) {
+        $destination = Join-Path $pluginDist $name
+        Copy-Item -LiteralPath $source -Destination $destination -Force
+        $copiedOptionalPlugins.Add($destination)
+    } else {
+        Write-Host "    optional plugin not present: $name"
+    }
+}
+
 # Copy non-system dependencies that dumpbin reports. The official GStreamer
 # package keeps most transitive dependencies in bin; plugins in particular
 # must never resolve against a separately installed GStreamer runtime.
@@ -131,7 +144,7 @@ $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
 if ($dumpbin) {
     $queue = New-Object System.Collections.Generic.Queue[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($file in @($appExe, $spoutPlugin) + $copiedRuntime + $copiedPlugins) {
+    foreach ($file in @($appExe, $spoutPlugin) + $copiedRuntime + $copiedPlugins + $copiedOptionalPlugins) {
         $queue.Enqueue($file)
     }
 
@@ -207,8 +220,14 @@ if ($forbidden) {
 
 $runtimeBytes = ($copiedRuntime | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
 $pluginBytes = ($copiedPlugins | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
+$optionalBytes = if ($copiedOptionalPlugins.Count -gt 0) {
+    ($copiedOptionalPlugins | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
+} else {
+    0
+}
 
 Write-Host ("Staged {0}" -f $distDir)
 Write-Host ("  runtime DLLs: {0} ({1:N1} MiB)" -f $copiedRuntime.Count, ($runtimeBytes / 1MB))
 Write-Host ("  plugins:      {0} ({1:N1} MiB)" -f $copiedPlugins.Count, ($pluginBytes / 1MB))
+Write-Host ("  optional:     {0} ({1:N1} MiB)" -f $copiedOptionalPlugins.Count, ($optionalBytes / 1MB))
 Write-Host "Next: .\scripts\check-windows-stage.ps1"
