@@ -204,6 +204,7 @@ jobs:
             exit 1
           fi
           echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"
+          echo "VRC_NATIVE_GSTREAMER_PREFIX=1" >> "$GITHUB_ENV"
 
       - name: Validate PKGBUILD and generated .SRCINFO
         run: |
@@ -227,7 +228,17 @@ jobs:
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-0.1.0.tar.gz\")|" "$work/PKGBUILD"
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
           chown -R builder:builder "$work"
-          su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' UPDATE_PUBLIC_KEY='$UPDATE_PUBLIC_KEY' makepkg -f --nocheck"
+          log="$work/makepkg.log"
+          if ! su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' VRC_NATIVE_GSTREAMER_PREFIX='$VRC_NATIVE_GSTREAMER_PREFIX' UPDATE_PUBLIC_KEY='$UPDATE_PUBLIC_KEY' makepkg -f --nocheck > '$log' 2>&1"; then
+            cat "$log" >&2
+            exit 1
+          fi
+          if grep -q 'using development GStreamer prefix' "$log"; then
+            cat "$log" >&2
+            echo "error: Arch native package was staged as a development build" >&2
+            exit 1
+          fi
+          tail -n 40 "$log"
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
           install -m 0644 "$work"/vrc-stream-recorder-0.1.0-1-x86_64.pkg.tar.zst \

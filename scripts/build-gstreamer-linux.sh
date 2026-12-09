@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Build a portable GStreamer 1.28.8 prefix on Ubuntu 24.04 for all Linux
-# packages. The prefix is consumed by deb, AppImage, tar.gz, and Arch builds;
-# release packaging never uses the host GStreamer.
+# Build a portable GStreamer 1.28.8 prefix on Ubuntu 24.04 for the Linux
+# packages. The prefix is consumed by deb, AppImage, and tar.gz packaging;
+# Arch stages its native GStreamer 1.28.8 prefix instead. Release packaging
+# never uses the host GStreamer.
 #
 # The upstream GStreamer 1.28 tarballs no longer ship libgstpipewire.so. The
 # PipeWire project builds that plugin (versioned with PipeWire, not GStreamer),
