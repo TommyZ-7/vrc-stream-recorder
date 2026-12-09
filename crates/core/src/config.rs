@@ -118,6 +118,8 @@ pub struct OscConfig {
     pub record_param: String,
     pub mic_param: String,
     pub vrchat_audio_param: String,
+    /// Selects app-only (`false`) or system-wide (`true`) VRChat audio.
+    pub vrchat_audio_source_param: String,
     pub chatbox: bool,
 }
 
@@ -130,6 +132,7 @@ impl Default for OscConfig {
             record_param: "VRCStreamCam_Record".to_string(),
             mic_param: "VRCStreamCam_Mic".to_string(),
             vrchat_audio_param: "VRCStreamCam_VRChatAudio".to_string(),
+            vrchat_audio_source_param: "VRCStreamCam_SystemAudio".to_string(),
             chatbox: true,
         }
     }
@@ -477,15 +480,30 @@ impl Config {
             ));
         }
 
-        for (field, value) in [
+        let parameters = [
             ("osc.record_param", &self.osc.record_param),
             ("osc.mic_param", &self.osc.mic_param),
             ("osc.vrchat_audio_param", &self.osc.vrchat_audio_param),
-        ] {
+            (
+                "osc.vrchat_audio_source_param",
+                &self.osc.vrchat_audio_source_param,
+            ),
+        ];
+
+        for (index, (field, value)) in parameters.iter().enumerate() {
             if !is_valid_param_name(value) {
                 errors.push(ConfigFieldError::new(
                     field,
                     "parameter name must match [A-Za-z0-9_]+",
+                ));
+            }
+            if parameters[..index]
+                .iter()
+                .any(|(_, previous)| *previous == *value)
+            {
+                errors.push(ConfigFieldError::new(
+                    field,
+                    format!("parameter names must be unique (duplicate `{value}`)"),
                 ));
             }
         }
@@ -540,6 +558,7 @@ mod tests {
         assert_eq!(c.audio.vrchat_volume_db, 0.0);
         assert_eq!(c.osc.vrchat_input_port, 9000);
         assert_eq!(c.osc.listen_port, 9001);
+        assert_eq!(c.osc.vrchat_audio_source_param, "VRCStreamCam_SystemAudio");
         assert!(c.osc.enabled);
         assert_eq!(c.system.disk_threshold_gb, 5);
         assert!(!c.system.autostart);
@@ -554,6 +573,7 @@ mod tests {
         c.output.resolution_cap = ResolutionCap::P1080;
         c.audio.track_layout = TrackLayout::Three;
         c.osc.record_param = "MyRecord".into();
+        c.osc.vrchat_audio_source_param = "MyAudioSource".into();
         let text = c.to_toml().unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded, c);
@@ -593,6 +613,58 @@ mod tests {
         let loaded: Config = toml::from_str(&text).unwrap();
 
         assert!(!loaded.audio.vrchat_system_audio);
+    }
+
+    #[test]
+    fn missing_audio_source_param_keeps_the_default() {
+        let text = Config::default()
+            .to_toml()
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("vrchat_audio_source_param"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded: Config = toml::from_str(&text).unwrap();
+
+        assert_eq!(
+            loaded.osc.vrchat_audio_source_param,
+            "VRCStreamCam_SystemAudio"
+        );
+        assert!(loaded.validate().is_ok());
+    }
+
+    #[test]
+    fn duplicate_osc_parameter_names_are_rejected() {
+        let mut c = Config::default();
+        c.osc.vrchat_audio_source_param = c.osc.record_param.clone();
+
+        let errors = c.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|e| {
+                e.field == "osc.vrchat_audio_source_param" && e.message.contains("must be unique")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn audio_source_param_defaults_and_validates() {
+        let default = Config::default();
+        assert_eq!(
+            default.osc.vrchat_audio_source_param,
+            "VRCStreamCam_SystemAudio"
+        );
+        assert!(default.validate().is_ok());
+
+        let mut c = Config::default();
+        c.osc.vrchat_audio_source_param = "not valid!".into();
+        let errors = c.validate().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "osc.vrchat_audio_source_param"),
+            "{errors:?}"
+        );
     }
 
     #[test]

@@ -123,6 +123,8 @@ pub struct AppSnapshot {
     pub resolved: Option<ResolvedPath>,
     pub language: Language,
     pub pending_update: Option<String>,
+    /// Whether the next recording captures system-wide VRChat audio.
+    pub audio_vrchat_system_audio: bool,
 }
 
 impl Default for AppSnapshot {
@@ -133,6 +135,7 @@ impl Default for AppSnapshot {
             resolved: None,
             language: Language::Auto,
             pending_update: None,
+            audio_vrchat_system_audio: false,
         }
     }
 }
@@ -201,6 +204,7 @@ mod tests {
         assert!(snapshot.resolved.is_none());
         assert_eq!(snapshot.language, Language::Auto);
         assert!(snapshot.pending_update.is_none());
+        assert!(!snapshot.audio_vrchat_system_audio);
     }
 
     #[test]

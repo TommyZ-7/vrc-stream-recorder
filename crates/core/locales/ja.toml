@@ -130,6 +130,7 @@
 "settings.osc.record_param" = "録画パラメーター"
 "settings.osc.mic_param" = "マイクパラメーター"
 "settings.osc.vrchat_audio_param" = "VRChat 音声パラメーター"
+"settings.osc.vrchat_audio_source_param" = "VRChat 音声取得先パラメーター"
 "settings.osc.chatbox" = "チャットボックス通知を送信"
 "settings.osc.note" = "アプリは 9000 番へ送信し、9001 番で受信します。"
 

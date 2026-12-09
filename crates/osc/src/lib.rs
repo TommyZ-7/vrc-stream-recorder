@@ -26,6 +26,8 @@ pub enum OscEvent {
     Mic(bool),
     /// The VRChat audio parameter changed.
     VrchatAudio(bool),
+    /// The VRChat audio capture source changed: `true` means system-wide.
+    VrchatAudioSource(bool),
 }
 
 /// OSC service failure.
@@ -60,12 +62,13 @@ const ERROR_BACKOFF: Duration = Duration::from_millis(200);
 /// Default initial grace period before parameter changes are acted on.
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 
-/// The three VRChat parameters the controller consumes.
+/// The four VRChat parameters the controller consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrackedParameter {
     Record,
     Mic,
     VrchatAudio,
+    VrchatAudioSource,
 }
 
 impl TrackedParameter {
@@ -75,6 +78,7 @@ impl TrackedParameter {
             "record" => Some(Self::Record),
             "mic" => Some(Self::Mic),
             "vrchat_audio" => Some(Self::VrchatAudio),
+            "vrchat_audio_source" => Some(Self::VrchatAudioSource),
             _ => None,
         }
     }
@@ -88,6 +92,8 @@ impl TrackedParameter {
             Some(Self::Mic)
         } else if name == config.vrchat_audio_param {
             Some(Self::VrchatAudio)
+        } else if name == config.vrchat_audio_source_param {
+            Some(Self::VrchatAudioSource)
         } else {
             None
         }
@@ -99,6 +105,7 @@ impl TrackedParameter {
             Self::Record => "record",
             Self::Mic => "mic",
             Self::VrchatAudio => "vrchat_audio",
+            Self::VrchatAudioSource => "vrchat_audio_source",
         }
     }
 
@@ -108,12 +115,13 @@ impl TrackedParameter {
             Self::Record => 0,
             Self::Mic => 1,
             Self::VrchatAudio => 2,
+            Self::VrchatAudioSource => 3,
         }
     }
 
     /// The initial value VRChat reports for this parameter.
     fn initial(self) -> bool {
-        !matches!(self, Self::Record)
+        !matches!(self, Self::Record | Self::VrchatAudioSource)
     }
 
     /// Build the application event for a changed value.
@@ -122,6 +130,7 @@ impl TrackedParameter {
             Self::Record => OscEvent::Record(value),
             Self::Mic => OscEvent::Mic(value),
             Self::VrchatAudio => OscEvent::VrchatAudio(value),
+            Self::VrchatAudioSource => OscEvent::VrchatAudioSource(value),
         }
     }
 }
@@ -136,15 +145,23 @@ impl TrackedParameter {
 pub struct EdgeTracker {
     grace: Duration,
     started_at: Option<Instant>,
-    last: [bool; 3],
+    last: [bool; 4],
 }
 
 impl EdgeTracker {
-    /// Create a tracker with defaults record=false and mic/VRChat audio=true.
+    /// Create a tracker with defaults record=false, mic/VRChat audio=true, and
+    /// app-only VRChat audio.
     pub fn new(grace: Duration) -> EdgeTracker {
-        let mut last = [false; 3];
+        Self::with_initial(grace, false)
+    }
+
+    /// Create a tracker whose initial VRChat audio source matches the running
+    /// configuration. `vrchat_system_audio` is `true` for system-wide audio.
+    pub fn with_initial(grace: Duration, vrchat_system_audio: bool) -> EdgeTracker {
+        let mut last = [false; 4];
         last[TrackedParameter::Mic.index()] = TrackedParameter::Mic.initial();
         last[TrackedParameter::VrchatAudio.index()] = TrackedParameter::VrchatAudio.initial();
+        last[TrackedParameter::VrchatAudioSource.index()] = vrchat_system_audio;
         EdgeTracker {
             grace,
             started_at: None,
@@ -185,19 +202,35 @@ pub struct OscService {
 impl OscService {
     /// Bind the listener and sender, then start the listener thread.
     ///
+    /// This is the app-only compatibility path. Production uses
+    /// [`OscService::start_with_source`] so the initial VRChat audio mode
+    /// matches the configuration; this keeps working for callers that want the
+    /// historical default and for tests.
+    ///
     /// A bind failure, including a port conflict, is returned as
     /// [`OscError::Bind`]. The listener socket is bound before the thread is
     /// spawned, so a successful return means the port is owned.
     pub fn start(config: OscConfig, tx: Sender<OscEvent>) -> Result<OscService, OscError> {
-        Self::start_with_grace(config, tx, DEFAULT_GRACE)
+        Self::start_with_source(config, tx, false)
     }
 
-    /// Start with a custom grace period. Production always uses two seconds;
-    /// tests use this to avoid sleeping.
-    fn start_with_grace(
+    /// Start and initialize the VRChat audio source edge tracker from the
+    /// current configuration (`true` = system-wide).
+    pub fn start_with_source(
+        config: OscConfig,
+        tx: Sender<OscEvent>,
+        vrchat_system_audio: bool,
+    ) -> Result<OscService, OscError> {
+        Self::start_with_grace_and_source(config, tx, DEFAULT_GRACE, vrchat_system_audio)
+    }
+
+    /// Start with a custom grace period and initial VRChat audio source.
+    /// Production always uses two seconds; tests use this to avoid sleeping.
+    fn start_with_grace_and_source(
         config: OscConfig,
         tx: Sender<OscEvent>,
         grace: Duration,
+        vrchat_system_audio: bool,
     ) -> Result<OscService, OscError> {
         let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.listen_port));
         let listener_socket = UdpSocket::bind(listen_addr).map_err(|source| OscError::Bind {
@@ -215,7 +248,16 @@ impl OscService {
         let thread_config = config.clone();
         let listener = thread::Builder::new()
             .name("vrc-osc-listener".into())
-            .spawn(move || listen_loop(listener_socket, thread_config, tx, thread_stop, grace))?;
+            .spawn(move || {
+                listen_loop(
+                    listener_socket,
+                    thread_config,
+                    tx,
+                    thread_stop,
+                    grace,
+                    vrchat_system_audio,
+                )
+            })?;
 
         Ok(OscService {
             config,
@@ -302,8 +344,9 @@ fn listen_loop(
     tx: Sender<OscEvent>,
     stop: Arc<AtomicBool>,
     grace: Duration,
+    vrchat_system_audio: bool,
 ) {
-    let mut tracker = EdgeTracker::new(grace);
+    let mut tracker = EdgeTracker::with_initial(grace, vrchat_system_audio);
     let mut buffer = vec![0_u8; 65_535];
 
     while !stop.load(Ordering::SeqCst) {
@@ -492,8 +535,53 @@ mod tests {
         assert_eq!(tracker.observe("mic", true, now), None);
         assert_eq!(tracker.observe("vrchat_audio", true, now), None);
         assert_eq!(tracker.observe("record", false, now), None);
+        assert_eq!(tracker.observe("vrchat_audio_source", false, now), None);
         assert_eq!(tracker.observe("unknown", true, now), None);
         assert_eq!(tracker.observe("record", true, now), Some(true));
+    }
+
+    #[test]
+    fn audio_source_tracker_starts_from_the_configured_mode() {
+        let now = Instant::now();
+
+        let mut app_only = EdgeTracker::with_initial(Duration::ZERO, false);
+        assert_eq!(app_only.observe("vrchat_audio_source", false, now), None);
+        assert_eq!(
+            app_only.observe("vrchat_audio_source", true, now),
+            Some(true)
+        );
+        assert_eq!(
+            app_only.observe("vrchat_audio_source", false, now),
+            Some(false)
+        );
+
+        let mut system = EdgeTracker::with_initial(Duration::ZERO, true);
+        assert_eq!(system.observe("vrchat_audio_source", true, now), None);
+        assert_eq!(
+            system.observe("vrchat_audio_source", false, now),
+            Some(false)
+        );
+        assert_eq!(system.observe("vrchat_audio_source", true, now), Some(true));
+    }
+
+    #[test]
+    fn audio_source_change_during_grace_is_not_an_edge() {
+        let mut tracker = EdgeTracker::with_initial(Duration::from_secs(2), true);
+        let start = Instant::now();
+
+        assert_eq!(
+            tracker.observe("vrchat_audio_source", false, start),
+            None,
+            "the initial value must only update the tracked state"
+        );
+        assert_eq!(
+            tracker.observe("vrchat_audio_source", false, start + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            tracker.observe("vrchat_audio_source", true, start + Duration::from_secs(4)),
+            Some(true)
+        );
     }
 
     #[test]
@@ -520,7 +608,8 @@ mod tests {
     fn udp_round_trip_maps_parameters_and_suppresses_repeats() {
         let (tx, rx) = unbounded();
         let config = test_config();
-        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
         let port = service.local_addr().port();
 
         send_packet(
@@ -560,6 +649,15 @@ mod tests {
             Some(OscEvent::VrchatAudio(false))
         );
 
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_SystemAudio", OscType::Bool(true)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::VrchatAudioSource(true))
+        );
+
         // Integer 0/1 is accepted for compatibility with VRChat avatars that
         // drive parameter toggles as ints.
         send_packet(
@@ -576,10 +674,40 @@ mod tests {
     }
 
     #[test]
+    fn service_uses_the_configured_audio_source_parameter_and_initial_mode() {
+        let (tx, rx) = unbounded();
+        let mut config = test_config();
+        config.vrchat_audio_source_param = "CustomAudioSource".into();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, true).unwrap();
+        let port = service.local_addr().port();
+
+        // The service starts in system mode, so the matching initial value is
+        // not an edge.
+        send_packet(
+            port,
+            &parameter_message("CustomAudioSource", OscType::Bool(true)),
+        );
+        assert_eq!(receive_event(&rx, Duration::from_millis(150)), None);
+
+        send_packet(
+            port,
+            &parameter_message("CustomAudioSource", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::VrchatAudioSource(false))
+        );
+
+        service.shutdown();
+    }
+
+    #[test]
     fn bundles_are_processed_and_bad_packets_are_ignored() {
         let (tx, rx) = unbounded();
         let config = test_config();
-        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
         let port = service.local_addr().port();
 
         send_raw(port, b"this is not an OSC packet");
@@ -631,7 +759,7 @@ mod tests {
         let (tx, rx) = unbounded();
         let config = test_config();
         let grace = Duration::from_millis(200);
-        let service = OscService::start_with_grace(config, tx, grace).unwrap();
+        let service = OscService::start_with_grace_and_source(config, tx, grace, false).unwrap();
         let port = service.local_addr().port();
 
         send_packet(
@@ -663,7 +791,8 @@ mod tests {
         let (tx, _rx) = unbounded();
         let mut config = test_config();
         config.vrchat_input_port = receiver.local_addr().unwrap().port();
-        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
 
         service.set_record(true);
         let (addr, args) = message_addr_and_args(receive_packet(&receiver));
@@ -700,7 +829,8 @@ mod tests {
         let mut config = test_config();
         config.chatbox = false;
         config.vrchat_input_port = receiver.local_addr().unwrap().port();
-        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
 
         service.chatbox("must not be sent");
         let mut buffer = [0_u8; 512];
@@ -727,7 +857,8 @@ mod tests {
         let mut config = test_config();
         config.enabled = false;
         config.vrchat_input_port = receiver.local_addr().unwrap().port();
-        let service = OscService::start_with_grace(config, tx, Duration::ZERO).unwrap();
+        let service =
+            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
 
         service.set_record(true);
         service.chatbox("must not be sent");

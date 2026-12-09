@@ -881,7 +881,7 @@ impl Shell {
                 SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {
                     log::debug!("shell main thread ignored a remote effect: {effect:?}");
                 }
-                SideEffect::ConfigSaved => {}
+                SideEffect::ConfigSaved => self.reload_config(),
                 // A snapshot follows every effect list.
                 SideEffect::SnapshotChanged => {}
                 SideEffect::ShowSettings => self.open_settings(),
@@ -995,12 +995,12 @@ impl Shell {
         if self.quit {
             return;
         }
-        self.reload_config_after_window();
+        self.reload_config();
         if self.drain_queued_after_window() {
             // A ConfigSaved effect queued just as the window closed may have
             // arrived after the acknowledgement wait. Reload once more so the
             // shell never keeps the old language/OSC/autostart settings.
-            self.reload_config_after_window();
+            self.reload_config();
         }
         // The UI bridge may have forwarded a late save just after the drain.
         // Wait once more (bounded) and reload so rapid Save+Close sequences
@@ -1008,7 +1008,7 @@ impl Shell {
         if self.save_requested.swap(false, Ordering::SeqCst) {
             self.await_config_save_ack();
             if !self.quit {
-                self.reload_config_after_window();
+                self.reload_config();
             }
         }
     }
@@ -1062,20 +1062,28 @@ impl Shell {
         config_saved
     }
 
-    fn reload_config_after_window(&mut self) {
+    /// Reload the persisted configuration without opening the settings window.
+    ///
+    /// Autostart is only reapplied when the persisted value changed, so
+    /// repeated reloads from save acknowledgements or an OSC update do not
+    /// touch the desktop entry again.
+    fn reload_config(&mut self) {
         match Config::load(&config_path(self.paths.as_ref())) {
             Ok(config) => {
+                let autostart_changed = self.config.system.autostart != config.system.autostart;
                 self.config = config;
                 let language = resolve_language(self.config.system.language);
                 self.i18n
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .set_language(language);
-                self.apply_autostart(self.config.system.autostart);
+                if autostart_changed {
+                    self.apply_autostart(self.config.system.autostart);
+                }
                 self.restart_osc_if_changed();
             }
             Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => log::warn!("failed to reload config after settings: {err}"),
+            Err(err) => log::warn!("failed to reload config: {err}"),
         }
 
         self.refresh_tray_from_snapshot();
@@ -1123,19 +1131,20 @@ impl Shell {
 
         let new_config = self.config.osc.clone();
         let old_config = self.osc_config.clone();
+        let source = self.config.audio.vrchat_system_audio;
         let same_listen_port = new_config.listen_port == old_config.listen_port;
         let old_service = self.current_osc();
 
         if same_listen_port && old_service.is_some() {
             self.stop_osc_service();
-            match OscService::start(new_config.clone(), tx.clone()) {
+            match OscService::start_with_source(new_config.clone(), tx.clone(), source) {
                 Ok(service) => {
                     self.replace_osc(Some(service));
                     self.osc_config = new_config;
                 }
                 Err(err) => {
                     self.notify_osc_error(&err);
-                    match OscService::start(old_config.clone(), tx) {
+                    match OscService::start_with_source(old_config.clone(), tx, source) {
                         Ok(service) => {
                             log::info!("restored the previous OSC configuration");
                             self.replace_osc(Some(service));
@@ -1150,7 +1159,7 @@ impl Shell {
             return;
         }
 
-        match OscService::start(new_config.clone(), tx) {
+        match OscService::start_with_source(new_config.clone(), tx, source) {
             Ok(service) => {
                 if let Some(old) = self.replace_osc(Some(service)) {
                     old.shutdown();
@@ -1660,6 +1669,7 @@ mod tests {
         osc_tx.send(OscEvent::Record(true)).unwrap();
         osc_tx.send(OscEvent::Mic(false)).unwrap();
         osc_tx.send(OscEvent::VrchatAudio(false)).unwrap();
+        osc_tx.send(OscEvent::VrchatAudioSource(true)).unwrap();
         drop(osc_tx);
 
         handle.join().unwrap();
@@ -1669,6 +1679,7 @@ mod tests {
                 Command::Osc(OscEvent::Record(true)),
                 Command::Osc(OscEvent::Mic(false)),
                 Command::Osc(OscEvent::VrchatAudio(false)),
+                Command::Osc(OscEvent::VrchatAudioSource(true)),
             ]
         );
     }
@@ -1699,6 +1710,30 @@ mod tests {
             "待機中",
             "the shell must reload the just-saved language"
         );
+    }
+
+    #[test]
+    fn config_saved_effect_reloads_source_and_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut shell, _events_tx) = Shell::for_test_with_events(dir.path(), false);
+        assert!(!shell.config.audio.vrchat_system_audio);
+
+        let mut saved = Config::default();
+        saved.audio.vrchat_system_audio = true;
+        saved.system.language = Language::Ja;
+        saved
+            .save_atomic(&config_path(shell.paths.as_ref()))
+            .unwrap();
+
+        let saw_saved = shell.apply_shell_events(vec![ShellEvent::Effects(vec![
+            SideEffect::ConfigSaved,
+            SideEffect::SnapshotChanged,
+        ])]);
+
+        assert!(saw_saved);
+        assert!(shell.config.audio.vrchat_system_audio);
+        assert_eq!(shell.config.system.language, Language::Ja);
+        assert_eq!(shell.i18n.read().unwrap().language(), Language::Ja);
     }
 
     #[test]
