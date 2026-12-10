@@ -50,5 +50,14 @@ license texts are shipped in the gst\ directory of the installed application.
    License: SIL Open Font License 1.1. See LICENSE-NotoSansJP-OFL-1.1.txt.
    Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
 
+7. Microsoft Visual C++ Runtime
+   vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll
+   App-local deployment of the Microsoft Visual C++ Redistributable runtime.
+   Redistribution is governed by the Microsoft Visual Studio license terms.
+   Redistributable download and terms:
+   https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
+   These files are staged next to vrc-stream-recorder.exe and in gst\bin so a
+   clean Windows 11 install does not need a machine-wide VC++ installation.
+
 No warranty is provided by the copyright holders. See the license texts for
 the exact terms.

@@ -15,9 +15,9 @@ use vrc_platform::audio::{
 };
 #[cfg(feature = "test-source")]
 use vrc_platform::audio::{AudioProbe, AudioSourceConfig, AudioSourceSpec};
-use vrc_platform::video::VideoInput;
+use vrc_platform::video::{VideoInput, VideoNode};
 use vrc_platform_linux::{
-    LinuxAutostart, LinuxMicInput, LinuxPaths, LinuxVrchatInput, PipeWireVideoInput,
+    AudioDevice, LinuxAutostart, LinuxMicInput, LinuxPaths, LinuxVrchatInput, PipeWireVideoInput,
     SystemCommandRunner,
 };
 
@@ -57,26 +57,62 @@ pub fn build_platform(
 
 /// Autostart manager for the current executable.
 ///
-/// Packaged Linux builds keep the real binary under `/opt` and expose a
-/// wrapper in `/usr/bin` that sets the bundled GStreamer environment. An
-/// autostart entry must invoke the wrapper, not the private binary directly.
+/// The entry must invoke a stable launcher rather than a versioned or private
+/// binary. AppImages expose `$APPIMAGE`; packaged `/opt` builds use the
+/// `/usr/bin` wrapper; portable tarballs keep their root launcher next to the
+/// private `usr/bin` binary. Source builds use the current executable.
 pub fn autostart(paths: LinuxPaths) -> LinuxAutostart {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder"));
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let wrapper = PathBuf::from("/usr/bin/vrc-stream-recorder");
+    let portable = portable_launcher(&exe, Path::is_file);
+
     LinuxAutostart {
         paths,
-        exe: packaged_launcher(exe, wrapper.exists()),
+        exe: autostart_launcher(exe, appimage, wrapper.is_file(), portable),
     }
 }
 
-/// Choose the installed wrapper for a packaged private executable.
-fn packaged_launcher(exe: PathBuf, wrapper_exists: bool) -> PathBuf {
-    let private_prefix = Path::new("/opt/vrc-stream-recorder");
-    if wrapper_exists && exe.starts_with(private_prefix) {
-        PathBuf::from("/usr/bin/vrc-stream-recorder")
-    } else {
-        exe
+/// Choose the executable written to the autostart entry.
+///
+/// `portable` is the already-resolved root launcher for a tarball install.
+fn autostart_launcher(
+    exe: PathBuf,
+    appimage: Option<PathBuf>,
+    wrapper_exists: bool,
+    portable: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(appimage) = appimage {
+        return appimage;
     }
+
+    if wrapper_exists && exe.starts_with("/opt/vrc-stream-recorder") {
+        return PathBuf::from("/usr/bin/vrc-stream-recorder");
+    }
+
+    portable.unwrap_or(exe)
+}
+
+/// Resolve the stable root launcher of a portable tar install.
+///
+/// Portable builds place the real binary at `<root>/usr/bin/vrc-stream-recorder`
+/// and a launcher at `<root>/vrc-stream-recorder` that sets up the bundled
+/// runtime. Only that exact layout is recognized, so a source build under
+/// `target/release` is never mistaken for a portable install.
+fn portable_launcher(exe: &Path, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let file_name = exe.file_name()?;
+    if file_name != "vrc-stream-recorder" {
+        return None;
+    }
+    let bin = exe.parent()?;
+    let usr = bin.parent()?;
+    if bin.file_name()? != "bin" || usr.file_name()? != "usr" {
+        return None;
+    }
+    let root = usr.parent()?;
+    let launcher = root.join("vrc-stream-recorder");
+
+    (is_file(&launcher) && launcher != exe).then_some(launcher)
 }
 
 /// Print the `--check` environment report.
@@ -90,19 +126,33 @@ pub fn check_command() -> ExitCode {
     println!("Optional: {:?}", report.missing_optional);
     println!("Encoders: {:?}", report.encoders);
     println!("AAC: {}", report.aac.as_deref().unwrap_or("none"));
-    println!(
-        "PipeWire video: {}",
-        pipewire_video().unwrap_or_else(|| "none".to_owned())
-    );
-    println!(
-        "PulseAudio mic: {}",
-        pulseaudio_mic().unwrap_or_else(|| "none".to_owned())
-    );
+    println!("PipeWire runtime: {}", runtime_status(pipewire_available()));
+    println!("PipeWire video: {}", pipewire_video_status());
+    println!("PulseAudio runtime: {}", runtime_status(pulse_available()));
+    println!("PulseAudio mic: {}", pulseaudio_mic_status());
 
-    if report.missing_required.is_empty() {
+    if check_report_passes(&report) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Whether `--check` may report success.
+///
+/// The recording pipeline always builds an AAC track, so a missing AAC encoder
+/// must fail the check even when every element name in the required list
+/// exists.
+fn check_report_passes(report: &vrc_gstpipe::CheckReport) -> bool {
+    report.missing_required.is_empty() && report.aac.is_some()
+}
+
+/// Human-readable runtime-socket availability.
+fn runtime_status(available: bool) -> &'static str {
+    if available {
+        "available"
+    } else {
+        "unavailable (no runtime socket)"
     }
 }
 
@@ -123,17 +173,23 @@ fn runtime_socket(name: &str) -> bool {
         .is_some_and(|dir| dir.join(name).exists())
 }
 
-/// Describe the VRChat camera node, if PipeWire exposes it.
-fn pipewire_video() -> Option<String> {
+/// Describe the VRChat camera node truthfully, including why it is absent.
+fn pipewire_video_status() -> String {
     if !pipewire_available() {
-        return None;
+        return "unavailable (no PipeWire runtime socket)".to_owned();
     }
-    let nodes = PipeWireVideoInput::new(SystemCommandRunner)
-        .discover_nodes()
-        .ok()?;
 
+    match PipeWireVideoInput::new(SystemCommandRunner).discover_nodes() {
+        Ok(nodes) => describe_camera(&nodes)
+            .unwrap_or_else(|| "none (no Spout2PW/VRChat camera node)".to_owned()),
+        Err(err) => format!("unavailable ({err})"),
+    }
+}
+
+/// Render the selected camera node from a discovery result.
+fn describe_camera(nodes: &[VideoNode]) -> Option<String> {
     nodes
-        .into_iter()
+        .iter()
         .find(|node| {
             let text = format!("{} {}", node.name, node.description).to_lowercase();
             text.contains("vrcsender1") || text.contains("spout2pw")
@@ -141,17 +197,27 @@ fn pipewire_video() -> Option<String> {
         .map(|node| format!("{} ({})", node.name, node.description))
 }
 
-/// Name of the default PulseAudio-compatible capture device, if any.
-fn pulseaudio_mic() -> Option<String> {
+/// Describe the default microphone truthfully, including why it is absent.
+fn pulseaudio_mic_status() -> String {
     if !pulse_available() {
-        return None;
+        return "unavailable (no PulseAudio/PipeWire-Pulse runtime socket)".to_owned();
     }
-    let devices = vrc_platform_linux::list_input_devices().ok()?;
+
+    match vrc_platform_linux::list_input_devices() {
+        Ok(devices) => {
+            describe_mic(&devices).unwrap_or_else(|| "none (no capture devices)".to_owned())
+        }
+        Err(err) => format!("unavailable ({err})"),
+    }
+}
+
+/// Render the default (or first) capture device from a discovery result.
+fn describe_mic(devices: &[AudioDevice]) -> Option<String> {
     devices
         .iter()
         .find(|device| device.is_default)
         .or_else(|| devices.first())
-        .map(|device| device.name.clone())
+        .map(|device| format!("{} ({})", device.name, device.id))
 }
 
 #[cfg(feature = "test-source")]
@@ -262,9 +328,11 @@ mod tests {
     #[test]
     fn packaged_private_binary_uses_the_installed_wrapper() {
         assert_eq!(
-            packaged_launcher(
+            autostart_launcher(
                 PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
-                true
+                None,
+                true,
+                None,
             ),
             PathBuf::from("/usr/bin/vrc-stream-recorder")
         );
@@ -273,13 +341,164 @@ mod tests {
     #[test]
     fn uninstalled_or_source_binary_is_kept() {
         let source = PathBuf::from("/home/user/target/release/vrc-stream-recorder");
-        assert_eq!(packaged_launcher(source.clone(), true), source);
+        assert_eq!(autostart_launcher(source.clone(), None, true, None), source);
         assert_eq!(
-            packaged_launcher(
+            autostart_launcher(
                 PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
-                false
+                None,
+                false,
+                None,
             ),
             PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder")
         );
+    }
+
+    #[test]
+    fn appimage_path_wins_over_packaged_and_portable_launchers() {
+        let appimage = PathBuf::from("/home/user/Apps/VRC Stream Recorder.AppImage");
+
+        assert_eq!(
+            autostart_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                Some(appimage.clone()),
+                true,
+                Some(PathBuf::from("/portable/vrc-stream-recorder")),
+            ),
+            appimage
+        );
+    }
+
+    #[test]
+    fn portable_launcher_wins_over_the_private_binary() {
+        let private = PathBuf::from("/home/user/VRCStreamRecorder/usr/bin/vrc-stream-recorder");
+        let launcher = PathBuf::from("/home/user/VRCStreamRecorder/vrc-stream-recorder");
+
+        assert_eq!(
+            autostart_launcher(private, None, false, Some(launcher.clone())),
+            launcher
+        );
+    }
+
+    #[test]
+    fn portable_launcher_is_only_recognized_for_the_usr_bin_layout() {
+        let root = Path::new("/home/user/VRCStreamRecorder");
+        let private = root.join("usr/bin/vrc-stream-recorder");
+        let launcher = root.join("vrc-stream-recorder");
+
+        assert_eq!(
+            portable_launcher(&private, |path| path == launcher),
+            Some(launcher)
+        );
+        assert_eq!(
+            portable_launcher(&private, |_| false),
+            None,
+            "a missing root launcher must not be used"
+        );
+        assert_eq!(
+            portable_launcher(
+                Path::new("/home/user/target/release/vrc-stream-recorder"),
+                |_| true
+            ),
+            None,
+            "source builds must not be treated as portable installs"
+        );
+    }
+
+    #[test]
+    fn appimage_exec_line_is_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let appimage = PathBuf::from("/home/user/My Apps/VRC Stream Recorder.AppImage");
+        let auto = LinuxAutostart {
+            paths: LinuxPaths::for_test(dir.path()),
+            exe: autostart_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                Some(appimage),
+                true,
+                None,
+            ),
+        };
+
+        auto.set(true).unwrap();
+
+        let text = std::fs::read_to_string(auto.desktop_path()).unwrap();
+        assert!(
+            text.contains("Exec=\"/home/user/My Apps/VRC Stream Recorder.AppImage\" --autostart"),
+            "Exec line was not quoted: {text}"
+        );
+    }
+
+    #[test]
+    fn check_reports_runtime_availability_without_crashing() {
+        assert_eq!(runtime_status(true), "available");
+        assert_eq!(runtime_status(false), "unavailable (no runtime socket)");
+    }
+
+    #[test]
+    fn check_fails_when_no_aac_encoder_is_available() {
+        let mut report = vrc_gstpipe::CheckReport {
+            gstreamer_version: "1.24.0".to_owned(),
+            missing_required: Vec::new(),
+            missing_optional: Vec::new(),
+            encoders: vec!["x264enc".to_owned()],
+            aac: None,
+        };
+        assert!(
+            !check_report_passes(&report),
+            "a missing AAC encoder must not report --check success"
+        );
+
+        report.aac = Some("aacenc".to_owned());
+        assert!(check_report_passes(&report));
+
+        report.missing_required.push("mp4mux".to_owned());
+        assert!(!check_report_passes(&report));
+    }
+
+    #[test]
+    fn camera_status_prefers_the_spout2pw_node() {
+        let nodes = vec![
+            VideoNode {
+                id: 1,
+                name: "Desktop".to_owned(),
+                description: "Screen capture".to_owned(),
+            },
+            VideoNode {
+                id: 2,
+                name: "VRCSender1".to_owned(),
+                description: "VRChat camera".to_owned(),
+            },
+        ];
+
+        assert_eq!(
+            describe_camera(&nodes),
+            Some("VRCSender1 (VRChat camera)".to_owned())
+        );
+        assert_eq!(describe_camera(&nodes[..1]), None);
+    }
+
+    #[test]
+    fn mic_status_prefers_the_default_device() {
+        let devices = vec![
+            AudioDevice {
+                id: "alsa_input.first".to_owned(),
+                name: "First".to_owned(),
+                is_default: false,
+            },
+            AudioDevice {
+                id: "alsa_input.default".to_owned(),
+                name: "Default".to_owned(),
+                is_default: true,
+            },
+        ];
+
+        assert_eq!(
+            describe_mic(&devices),
+            Some("Default (alsa_input.default)".to_owned())
+        );
+        assert_eq!(
+            describe_mic(&devices[..1]),
+            Some("First (alsa_input.first)".to_owned())
+        );
+        assert_eq!(describe_mic(&[]), None);
     }
 }

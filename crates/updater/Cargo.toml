@@ -17,6 +17,7 @@ dev-key = []
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true
+log.workspace = true
 rustls.workspace = true
 semver.workspace = true
 serde.workspace = true

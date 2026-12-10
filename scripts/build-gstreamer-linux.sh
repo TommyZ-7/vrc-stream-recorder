@@ -3,7 +3,7 @@
 #
 # Build a portable GStreamer 1.28.8 prefix on Ubuntu 24.04 for the Linux
 # packages. The prefix is consumed by deb, AppImage, and tar.gz packaging;
-# Arch stages its native GStreamer 1.28.8 prefix instead. Release packaging
+# Arch stages its native GStreamer 1.28.x prefix instead. Release packaging
 # never uses the host GStreamer.
 #
 # The upstream GStreamer 1.28 tarballs no longer ship libgstpipewire.so. The

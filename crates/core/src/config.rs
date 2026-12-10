@@ -382,14 +382,31 @@ impl Config {
                 "config path has no file name",
             )
         })?;
-        let tmp = path.with_file_name(format!("{}.tmp", file_name.to_string_lossy()));
+        // A fixed `<name>.tmp` lets two processes (or two saves in one process)
+        // overwrite each other's partial file. Use a unique sibling instead.
+        static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            sequence
+        ));
 
         {
             use std::io::Write;
 
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            if let Err(err) = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
         }
 
         match std::fs::rename(&tmp, path) {
@@ -717,6 +734,39 @@ mod tests {
             fs::read_to_string(&path)
                 .unwrap()
                 .contains("schema_version = 1")
+        );
+        assert!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+            "a successful save must not leave a temporary file behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_saves_use_unique_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| Config::default().save_atomic(&path).unwrap());
+            }
+        });
+
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+        assert!(
+            fs::read_dir(dir.path()).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+            "concurrent saves must not collide on a fixed temp name"
         );
     }
 }

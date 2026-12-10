@@ -5,7 +5,7 @@ VRC Stream Recorder itself is licensed under GPL-3.0-or-later. The complete
 license text is in LICENSE.
 
 Every Linux package (deb, AppImage, tar.gz, Arch) bundles a private GStreamer
-1.28.8 runtime. The deb and Arch packages place it under
+1.28.x runtime. The deb and Arch packages place it under
 /opt/vrc-stream-recorder; the AppImage and tar.gz use the AppDir tree. No
 system GStreamer runtime is used or required.
 
@@ -13,10 +13,11 @@ The portable Ubuntu 24.04 prefix is built from the GStreamer 1.28.8 tarballs,
 the distro PipeWire GStreamer plugin/SPA plugins, and the non-excluded ELF
 dependencies from the Ubuntu 24.04 build host (glib, libpulse, libpipewire,
 libx264, libfdk-aac, libva, and their transitive libraries). The Arch package
-is built natively against Arch's GStreamer 1.28.8 and stages the same private
-layout.
+is built natively against the Arch Linux GStreamer 1.28.x package (for example
+1.28.9) and stages the same private layout; it does not bundle the portable
+1.28.8 prefix.
 
-1. GStreamer 1.28.8
+1. GStreamer 1.28.x
    Copyright (C) 1999-2026 The GStreamer team.
    License: LGPL-2.1-or-later for the core and bundled plugins, except where a
    plugin states otherwise. See LICENSE-GStreamer-LGPL-2.1.txt.
@@ -38,7 +39,7 @@ layout.
    Copyright (C) 1995-2020 Fraunhofer-Gesellschaft zur Foerderung der
    angewandten Forschung e.V.
    License: FDK AAC Codec Library for Android. See LICENSE-FDK-AAC.txt.
-   The application uses the FDK AAC plugin bundled in the GStreamer 1.28.8
+   The application uses the FDK AAC plugin bundled in the GStreamer 1.28.x
    runtime. VisualOn AAC (libgstvoaacenc.so / voaacenc) may also be present
    under Apache-2.0; see LICENSE-Apache-2.0.txt.
 
@@ -78,15 +79,17 @@ layout.
    Project: https://fonts.google.com/noto/specimen/Noto+Sans+JP
 
 Source provenance: the release's third-party-source.tar.gz contains the
-GStreamer 1.28.8 and x264 upstream source tarballs plus the license texts
+GStreamer source matching each package (1.28.8 for the Windows and Ubuntu
+portable packages; the Arch Linux native version (all GStreamer module sources) plus its Arch
+packaging archive for the Arch package) and the x264 source, plus the license texts
 above. The complete inventory of bundled distro ELF libraries, with Arch
 package names, Ubuntu 24.04 source package names, licenses, and upstream
 source URLs, is in BUNDLED_LIBRARIES.txt (installed beside this file and
 included in the source archive). Those libraries are unmodified binaries from
 the matching Ubuntu/Arch package versions; their exact distro source packages
-are identified there. See SOURCE-OFFER.txt for the offer. Vulkan,
-X11/Wayland/GL, glibc, and the PipeWire daemon are host-provided and not part
-of the private runtime.
+are identified there. See SOURCE-OFFER.txt inside third-party-source.tar.gz
+for the offer. Vulkan, X11/Wayland/GL, glibc, and the PipeWire daemon are
+host-provided and not part of the private runtime.
 
 No warranty is provided by the copyright holders. See the license texts for
 the exact terms.

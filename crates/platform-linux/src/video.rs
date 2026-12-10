@@ -7,9 +7,11 @@
 //! node, and probes its negotiated caps so the recording pipeline can be
 //! planned before playback starts.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -27,38 +29,122 @@ const SPOUT2PW_MATCH: &str = "spout2pw";
 /// Maximum time `probe` waits for the source to negotiate caps.
 const PROBE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
+/// Maximum time a discovery helper such as `pw-dump` may run.
+///
+/// `pw-dump` talks to the PipeWire daemon and can block indefinitely when the
+/// socket exists but the daemon is wedged. Start, Stop, and Quit must never
+/// hang on discovery, so the child is killed after this bound.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval for waiting on a child process.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Runs helper programs through [`std::process::Command`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, PlatformError> {
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|source| PlatformError::Command {
-                command: program.to_owned(),
-                source,
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.trim();
-            let message = if detail.is_empty() {
-                format!("exited with {}", output.status)
-            } else {
-                format!("exited with {}: {detail}", output.status)
-            };
-            return Err(PlatformError::Command {
-                command: program.to_owned(),
-                source: std::io::Error::other(message),
-            });
-        }
-
-        String::from_utf8(output.stdout).map_err(|err| {
-            PlatformError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-        })
+        run_command(program, args, COMMAND_TIMEOUT)
     }
+}
+
+/// Run `program` with a hard timeout and captured output.
+///
+/// Stdout and stderr are drained on helper threads so a large `pw-dump` reply
+/// cannot fill a pipe and deadlock the child. On timeout the child is killed;
+/// the reader threads then observe EOF and finish on their own.
+fn run_command(program: &str, args: &[&str], timeout: Duration) -> Result<String, PlatformError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| PlatformError::Command {
+            command: program.to_owned(),
+            source,
+        })?;
+
+    let stdout = child.stdout.take().ok_or_else(|| {
+        PlatformError::Io(std::io::Error::other(format!(
+            "{program}: stdout pipe was not created"
+        )))
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        PlatformError::Io(std::io::Error::other(format!(
+            "{program}: stderr pipe was not created"
+        )))
+    })?;
+    let stdout_reader = thread::spawn(move || read_all(stdout));
+    let stderr_reader = thread::spawn(move || read_all(stderr));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Command {
+                    command: program.to_owned(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out after {timeout:?}"),
+                    ),
+                });
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Io(source));
+            }
+        }
+    };
+
+    let stdout = join_reader(stdout_reader, program)?;
+    let stderr = join_reader(stderr_reader, program)?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let detail = stderr.trim();
+        let message = if detail.is_empty() {
+            format!("exited with {status}")
+        } else {
+            format!("exited with {status}: {detail}")
+        };
+        return Err(PlatformError::Command {
+            command: program.to_owned(),
+            source: std::io::Error::other(message),
+        });
+    }
+
+    String::from_utf8(stdout)
+        .map_err(|err| PlatformError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+}
+
+/// Read a child pipe to EOF.
+fn read_all(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Join a reader thread and surface its I/O error.
+fn join_reader(
+    reader: thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    program: &str,
+) -> Result<Vec<u8>, PlatformError> {
+    let result = reader.join().map_err(|_| {
+        PlatformError::Io(std::io::Error::other(format!(
+            "{program}: output reader thread panicked"
+        )))
+    })?;
+    result.map_err(PlatformError::from)
 }
 
 /// PipeWire-backed video input for the Spout2PW camera.
@@ -945,6 +1031,39 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, PlatformError::Command { .. }));
+    }
+
+    #[test]
+    fn command_timeout_kills_a_wedged_helper() {
+        let started = Instant::now();
+
+        let error = run_command("sh", &["-c", "sleep 5"], Duration::from_millis(50)).unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "run_command blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&error, PlatformError::Command { command, source }
+                if command == "sh" && source.kind() == std::io::ErrorKind::TimedOut),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn command_timeout_keeps_large_output_intact() {
+        let output = run_command(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do printf x; i=$((i+1)); done",
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        assert_eq!(output.len(), 20_000);
     }
 
     #[cfg(feature = "test-source")]

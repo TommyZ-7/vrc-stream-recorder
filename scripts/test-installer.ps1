@@ -7,8 +7,11 @@
     Exercises the installer on a disposable user profile (normally a GitHub
     Actions windows-latest runner):
 
+      - statically checks that the installer relaunches after a silent install;
       - installs with /VERYSILENT and the optional autostart task;
       - checks the installed files and HKCU Run value;
+      - waits for the silent install to leave the application running, rechecks
+        the Run value after startup, then terminates the smoke instance;
       - runs the installed vrc-stream-recorder.exe --check against only the
         bundled GStreamer runtime;
       - uninstalls and verifies the application files, Start menu group, and
@@ -75,6 +78,85 @@ function Get-RunValue {
     return $item.$runValueName
 }
 
+function Assert-SilentRelaunchEntry {
+    $script = Join-Path $repoRoot 'packaging\windows\installer.iss'
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
+        throw "installer script not found: $script"
+    }
+
+    $inRun = $false
+    $runLines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in Get-Content -LiteralPath $script) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inRun = ($Matches[1] -ieq 'Run')
+            continue
+        }
+        if ($inRun -and $trimmed) {
+            if (-not $trimmed.StartsWith(';')) {
+                $runLines.Add($trimmed)
+            }
+        }
+    }
+
+    if ($runLines.Count -eq 0) {
+        throw 'installer.iss has no [Run] section'
+    }
+    if (($runLines -join "`n") -match 'skipifsilent') {
+        throw 'installer.iss [Run] still uses skipifsilent; silent updates would not relaunch'
+    }
+    $silent = $runLines | Where-Object {
+        $_ -match 'vrc-stream-recorder\.exe' -and $_ -match 'WizardSilent' -and $_ -match 'nowait'
+    }
+    if (-not $silent) {
+        throw 'installer.iss has no nowait silent relaunch entry'
+    }
+    $interactive = $runLines | Where-Object {
+        $_ -match 'not WizardSilent' -and $_ -match 'postinstall'
+    }
+    if (-not $interactive) {
+        throw 'installer.iss has no interactive launch entry'
+    }
+}
+
+function Get-InstalledAppProcesses {
+    return @(Get-Process -Name 'vrc-stream-recorder' -ErrorAction SilentlyContinue | Where-Object {
+        $process = $_
+        try {
+            $process.MainModule.FileName -eq $exe
+        } catch {
+            $false
+        }
+    })
+}
+
+function Wait-InstalledApp {
+    param([int]$TimeoutSeconds = 30)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $apps = @(Get-InstalledAppProcesses)
+        if ($apps.Count -gt 0) {
+            return $apps
+        }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    return @()
+}
+
+function Stop-InstalledApp {
+    param([System.Diagnostics.Process]$Process)
+
+    Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Process -Id $Process.Id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue) {
+        throw "application did not exit after Stop-Process: $($Process.Id)"
+    }
+}
+
 function Invoke-Installer {
     param([string]$Path, [string[]]$Arguments)
 
@@ -86,7 +168,10 @@ function Invoke-Installer {
 }
 
 $createdSentinels = New-Object System.Collections.Generic.List[string]
+$launchedApp = $null
 try {
+    Assert-SilentRelaunchEntry
+
     if (Test-Path -LiteralPath $InstallDir) {
         throw "install directory already exists: $InstallDir (uninstall the existing copy or run on a disposable profile)"
     }
@@ -117,22 +202,57 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'gst\plugins\gstspout2.dll') -PathType Leaf)) {
         throw 'installed gstspout2.dll is missing'
     }
+    foreach ($name in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $name) -PathType Leaf)) {
+            throw "installed Visual C++ runtime DLL is missing: $name"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "gst\bin\$name") -PathType Leaf)) {
+            throw "installed gst\bin Visual C++ runtime DLL is missing: $name"
+        }
+    }
     $runValue = Get-RunValue
     if (-not $runValue -or $runValue -notmatch 'vrc-stream-recorder\.exe') {
         throw "autostart Run value was not created: $runValue"
+    }
+
+    # Silent installs must leave the application running. The installer starts
+    # it through the [Run] section after setup finishes; before the audit fix
+    # skipifsilent made this process disappear. Recheck the Run value after the
+    # app's startup path has run so an installer or app-side deletion is caught.
+    $apps = @(Wait-InstalledApp -TimeoutSeconds 30)
+    if ($apps.Count -eq 0) {
+        throw 'silent install did not leave the application running'
+    }
+    if ($apps.Count -gt 1) {
+        throw "silent install launched $($apps.Count) application instances"
+    }
+    $launchedApp = $apps[0]
+    Start-Sleep -Seconds 5
+    if (-not (Get-Process -Id $launchedApp.Id -ErrorAction SilentlyContinue)) {
+        throw 'the application launched by the installer exited during startup'
+    }
+    $runValueAfterStart = Get-RunValue
+    if (-not $runValueAfterStart -or $runValueAfterStart -notmatch 'vrc-stream-recorder\.exe') {
+        throw "autostart Run value disappeared after application startup: $runValueAfterStart"
+    }
+    Stop-InstalledApp -Process $launchedApp
+    $launchedApp = $null
+    if (@(Get-InstalledAppProcesses).Count -ne 0) {
+        throw 'an installed application process survived the smoke-test shutdown'
     }
 
     # Run --check against only the installed runtime. Clear any developer
     # GStreamer variables and use a fresh registry so the check cannot pass by
     # loading a separately installed GStreamer.
     $saved = @{}
-    foreach ($variable in @('GST_PLUGIN_PATH', 'GST_PLUGIN_PATH_1_0', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0', 'GST_REGISTRY')) {
+    foreach ($variable in @('GST_PLUGIN_PATH', 'GST_PLUGIN_PATH_1_0', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0', 'GST_REGISTRY', 'GST_REGISTRY_1_0')) {
         $saved[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
         [Environment]::SetEnvironmentVariable($variable, $null, 'Process')
     }
     $registry = Join-Path $env:TEMP ("vrc-installed-check-{0}.bin" -f $PID)
     try {
         [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
+        [Environment]::SetEnvironmentVariable('GST_REGISTRY_1_0', $registry, 'Process')
         $output = & $exe --check 2>&1
         $checkCode = $LASTEXITCODE
         $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
@@ -184,8 +304,11 @@ try {
         }
     }
 
-    Write-Host 'Installer smoke test passed: silent install, bundled --check, silent uninstall, no leftover Run value.'
+    Write-Host 'Installer smoke test passed: silent install + relaunch, autostart retained, bundled --check, silent uninstall, no leftover Run value.'
 } finally {
+    if ($launchedApp -and (Get-Process -Id $launchedApp.Id -ErrorAction SilentlyContinue)) {
+        Stop-Process -Id $launchedApp.Id -Force -ErrorAction SilentlyContinue
+    }
     foreach ($sentinel in $createdSentinels) {
         if (Test-Path -LiteralPath $sentinel) {
             Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue

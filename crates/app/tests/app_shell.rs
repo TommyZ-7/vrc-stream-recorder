@@ -27,7 +27,7 @@ use vrc_core::state::{
     AppSnapshot, ErrorKind, ErrorState, RecordingSession, ResolvedPath, StartStep, State,
     StopReason,
 };
-use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_platform::audio::Notification;
 use vrc_platform::tray::{TrayCommand, TrayState};
 #[cfg(target_os = "linux")]
@@ -456,6 +456,87 @@ fn blocking_start_publishes_starting_before_completion() {
 }
 
 #[test]
+fn normal_quit_requests_the_settings_window_to_close() {
+    vrc_gstpipe::init().unwrap();
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (remote_tx, _remote_rx) = crossbeam_channel::unbounded();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let closed = Arc::new(AtomicBool::new(false));
+    let ui_context = vrc_ui::new_context_handle();
+    let egui_context = eframe::egui::Context::default();
+    let repaint = closed.clone();
+    egui_context.set_request_repaint_callback(move |_| {
+        repaint.store(true, Ordering::SeqCst);
+    });
+    *ui_context.lock().unwrap() = Some(egui_context);
+    let handle = spawn_controller_with_remote(
+        test_controller(),
+        command_rx,
+        event_tx,
+        snapshot,
+        remote_tx,
+        ui_context,
+    );
+
+    command_tx.send(Command::Quit).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !closed.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "a normal Quit must close the settings window from the controller worker"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_quit = false;
+    while Instant::now() < deadline {
+        match event_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ShellEvent::Effects(effects)) if effects.contains(&SideEffect::Quit) => {
+                saw_quit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_quit, "the shell still needs the Quit effect");
+    handle.join().unwrap();
+}
+
+#[test]
+fn idle_ticks_do_not_queue_snapshots() {
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+    let handle = spawn_controller(test_controller(), command_rx, event_tx, snapshot);
+
+    for _ in 0..250 {
+        command_tx.send(Command::Tick).unwrap();
+    }
+    command_tx.send(Command::Quit).unwrap();
+    drop(command_tx);
+    handle.join().unwrap();
+
+    let events: Vec<ShellEvent> = event_rx.try_iter().collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ShellEvent::Snapshot(_)))
+            .count(),
+        1,
+        "idle ticks must not enqueue one snapshot each; only the final Quit snapshot remains"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, ShellEvent::Effects(effects) if effects.contains(&SideEffect::Quit))
+        ),
+        "the Quit effect must not be dropped while coalescing snapshots"
+    );
+}
+
+#[test]
 fn controller_panic_notifies_osc_and_quits_without_hanging() {
     vrc_gstpipe::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -600,7 +681,7 @@ impl RecordingEngine for TinyEngine {
         panic!("the shell test must not stop a recording")
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("the shell test must not split a recording")
     }
 
@@ -635,7 +716,7 @@ impl RecordingEngine for BlockingEngine {
         })
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("the blocking engine test must not split")
     }
 
@@ -660,7 +741,7 @@ impl RecordingEngine for PanicEngine {
         panic!("fake engine panic while stopping")
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("fake engine panic while splitting")
     }
 

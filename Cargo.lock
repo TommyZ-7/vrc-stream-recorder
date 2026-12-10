@@ -4324,6 +4324,7 @@ dependencies = [
  "gstreamer",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "vrc-core",
  "vrc-platform",
  "vrc-test-support",
@@ -4334,6 +4335,8 @@ name = "vrc-ipc"
 version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
+ "libc",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
@@ -4372,6 +4375,8 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "ksni",
+ "libc",
+ "log",
  "notify-rust",
  "pipewire",
  "serde_json",
@@ -4388,6 +4393,7 @@ dependencies = [
  "directories",
  "gstreamer",
  "gstreamer-video",
+ "log",
  "sysinfo",
  "vrc-core",
  "vrc-gstpipe",
@@ -4402,6 +4408,7 @@ version = "0.2.1"
 dependencies = [
  "cc",
  "gstreamer",
+ "tempfile",
 ]
 
 [[package]]
@@ -4433,6 +4440,7 @@ version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "log",
  "rustls",
  "semver",
  "serde",

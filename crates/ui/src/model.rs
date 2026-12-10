@@ -223,6 +223,14 @@ impl SettingsModel {
             self.draft.audio.vrchat_system_audio = snapshot.audio_vrchat_system_audio;
             self.last_saved.audio.vrchat_system_audio = snapshot.audio_vrchat_system_audio;
         }
+        if self.draft.audio.vrchat_enabled == self.last_saved.audio.vrchat_enabled {
+            self.draft.audio.vrchat_enabled = snapshot.audio_vrchat_enabled;
+            self.last_saved.audio.vrchat_enabled = snapshot.audio_vrchat_enabled;
+        }
+        if self.draft.audio.mic_enabled == self.last_saved.audio.mic_enabled {
+            self.draft.audio.mic_enabled = snapshot.audio_mic_enabled;
+            self.last_saved.audio.mic_enabled = snapshot.audio_mic_enabled;
+        }
         self.summary = build_diagnostics(snapshot);
         self.rebuild_diagnostics();
     }
@@ -318,6 +326,8 @@ mod tests {
             language: Language::Auto,
             pending_update: Some("0.2.0".into()),
             audio_vrchat_system_audio: false,
+            audio_vrchat_enabled: true,
+            audio_mic_enabled: true,
         }
     }
 
@@ -584,5 +594,55 @@ mod tests {
         assert!(m.draft.audio.vrchat_system_audio);
         assert!(!m.last_saved.audio.vrchat_system_audio);
         assert!(m.can_save());
+    }
+
+    #[test]
+    fn snapshot_syncs_audio_toggles_only_when_clean() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_enabled: false,
+            audio_mic_enabled: false,
+            ..AppSnapshot::default()
+        });
+        assert!(!m.draft.audio.vrchat_enabled);
+        assert!(!m.draft.audio.mic_enabled);
+        assert!(!m.last_saved.audio.vrchat_enabled);
+        assert!(!m.last_saved.audio.mic_enabled);
+        assert!(!m.can_save(), "syncing must not mark the model dirty");
+
+        // Other pending edits must not block either toggle sync.
+        m.draft.output.fps = Fps::Fps30;
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_enabled: true,
+            audio_mic_enabled: true,
+            ..AppSnapshot::default()
+        });
+        assert!(m.draft.audio.vrchat_enabled);
+        assert!(m.draft.audio.mic_enabled);
+        assert!(m.can_save());
+
+        // An explicit mic edit survives a later OSC snapshot, and a settings
+        // save keeps both the OSC change and the explicit edit.
+        m.draft.audio.mic_enabled = false;
+        m.set_snapshot(&AppSnapshot {
+            audio_vrchat_enabled: false,
+            audio_mic_enabled: true,
+            ..AppSnapshot::default()
+        });
+        assert!(!m.draft.audio.mic_enabled, "the explicit edit wins");
+        assert!(!m.draft.audio.vrchat_enabled, "the clean toggle syncs");
+        assert!(m.last_saved.audio.mic_enabled);
+        assert!(!m.last_saved.audio.vrchat_enabled);
+
+        assert!(m.save(&actions));
+        match rx.try_recv() {
+            Ok(UiAction::SaveConfig(config)) => {
+                assert!(!config.audio.mic_enabled);
+                assert!(!config.audio.vrchat_enabled);
+            }
+            other => panic!("expected SaveConfig, got {other:?}"),
+        }
     }
 }

@@ -12,11 +12,16 @@
  *     fresh GstD3D11Memory texture copied from that receive texture, so an
  *     idle sender, a disappeared sender, or a skipped keyed-mutex copy repeats
  *     a defined previous frame instead of uninitialised pool memory.
- *   - last-frame-time advances when a usable Spout frame counter advances.
- *     With the default uncounted Spout configuration it advances on each
- *     successful receive tick instead, because Spout cannot distinguish an
- *     idle sender from a fresh frame. It stops advancing when the sender
- *     disappears, so the controller watchdog still works.
+ *   - last-frame-time advances only when SpoutDX actually acquired and copied
+ *     the sender texture. With the default uncounted Spout configuration it
+ *     advances on each successful receive tick; with frame counting it still
+ *     requires the sender counter to advance. A keyed-mutex timeout or a
+ *     disconnected sender never advances it, so the controller watchdog works.
+ *
+ * A sender resize or format change cannot be renegotiated in place. The element
+ * posts a `spout2src-format-change` element message and keeps repeating the
+ * previous valid texture until the controller splits the recording. It does not
+ * post a fatal STREAM/FORMAT error.
  *
  * SpoutDX::ReceiveTexture(ID3D11Texture2D **) performs the sender texture
  * keyed-mutex AcquireSync/ReleaseSync around CopyResource internally. This
@@ -31,6 +36,7 @@
 #include <cstring>
 
 #include "spout2src.h"
+#include "receive_policy.h"
 
 #include <gst/video/gstvideometa.h>
 
@@ -41,6 +47,11 @@ GST_DEBUG_CATEGORY_STATIC (gst_spout2_src_debug);
 
 #define DEFAULT_SENDER_NAME "VRCSender1"
 #define DEFAULT_FRAMERATE 60
+
+/* Non-fatal element message posted when the sender size or format changes
+ * while streaming. The controller maps it to a resolution split; it must not
+ * be treated as a fatal pipeline error. */
+#define SPOUT_FORMAT_CHANGE_MESSAGE "spout2src-format-change"
 
 #define MIN_FRAME_WIDTH 720
 #define MIN_FRAME_HEIGHT 720
@@ -101,7 +112,9 @@ gst_spout2_src_video_format_from_dxgi (DWORD dxgi_format)
       return GST_VIDEO_FORMAT_RGBA;
       /* DXGI_FORMAT_B8G8R8X8_UNORM is deliberately unsupported: GStreamer's
        * BGRx maps to DXGI_FORMAT_B8G8R8A8_UNORM, so a real BGRx sender (88)
-       * cannot be copied into a GstD3D11Memory BGRx texture. */
+       * cannot be copied into a GstD3D11Memory BGRx texture. VRChat's
+       * documented Spout camera output is BGRA (87); supporting a future BGRx
+       * sender needs a shader/SRV conversion rather than CopyResource. */
     case DXGI_FORMAT_B8G8R8X8_UNORM:
       return GST_VIDEO_FORMAT_UNKNOWN;
       /* SpoutDX maps the legacy D3D9 formats 21/22 to
@@ -147,6 +160,10 @@ gst_spout2_src_clear_runtime (GstSpout2Src * src)
   src->frame_index = 0;
   src->frame_count_available = FALSE;
   src->last_sender_frame = -1;
+  src->renegotiation_pending = FALSE;
+  src->pending_width = 0;
+  src->pending_height = 0;
+  src->pending_dxgi_format = 0;
   gst_video_info_init (&src->info);
 }
 
@@ -232,6 +249,10 @@ gst_spout2_src_init (GstSpout2Src * src)
   src->frame_index = 0;
   src->frame_count_available = FALSE;
   src->last_sender_frame = -1;
+  src->renegotiation_pending = FALSE;
+  src->pending_width = 0;
+  src->pending_height = 0;
+  src->pending_dxgi_format = 0;
   gst_video_info_init (&src->info);
 
   gst_base_src_set_live (GST_BASE_SRC (src), TRUE);
@@ -518,8 +539,15 @@ gst_spout2_src_decide_allocation (GstBaseSrc * basesrc, GstQuery * query)
   return TRUE;
 }
 
-static gint64
-gst_spout2_src_sender_adapter_luid (GstSpout2Src * src)
+/* Resolve the DXGI adapter that owns the sender's shared texture.
+ *
+ * GetSenderAdapter() probes every adapter by opening the sender share handle on
+ * a throw-away device. A negative result therefore means the sender is not
+ * reachable from this process (typically a removed device or an inaccessible
+ * share handle), not merely that its adapter is unknown. Falling back to
+ * adapter 0 would accept a sender that can never be copied. */
+static gboolean
+gst_spout2_src_sender_adapter_luid (GstSpout2Src * src, gint64 * luid_out)
 {
   int adapter_index;
   IDXGIAdapter *adapter;
@@ -527,21 +555,23 @@ gst_spout2_src_sender_adapter_luid (GstSpout2Src * src)
   gint64 luid = 0;
 
   adapter_index = src->receiver->GetSenderAdapter (src->sender_name, NULL, 0);
-  if (adapter_index >= 0)
-    adapter = src->receiver->GetAdapterPointer (adapter_index);
-  else
-    adapter = src->receiver->GetAdapterPointer (0);
+  if (adapter_index < 0)
+    return FALSE;
 
-  if (adapter == NULL) {
-    GST_WARNING_OBJECT (src, "Could not get a DXGI adapter for the sender");
-    return 0;
-  }
+  adapter = src->receiver->GetAdapterPointer (adapter_index);
+  if (adapter == NULL)
+    return FALSE;
 
   if (SUCCEEDED (adapter->GetDesc (&desc)))
     luid = gst_d3d11_luid_to_int64 (&desc.AdapterLuid);
 
   adapter->Release ();
-  return luid;
+
+  if (luid == 0)
+    return FALSE;
+
+  *luid_out = luid;
+  return TRUE;
 }
 
 static gboolean
@@ -567,6 +597,10 @@ gst_spout2_src_start (GstBaseSrc * basesrc)
   src->frame_index = 0;
   src->frame_count_available = FALSE;
   src->last_sender_frame = -1;
+  src->renegotiation_pending = FALSE;
+  src->pending_width = 0;
+  src->pending_height = 0;
+  src->pending_dxgi_format = 0;
   src->fps_n = CLAMP (src->framerate, 30, 60);
   src->fps_d = 1;
   src->period = gst_util_uint64_scale (GST_SECOND, src->fps_d, src->fps_n);
@@ -624,28 +658,38 @@ gst_spout2_src_start (GstBaseSrc * basesrc)
   src->height = height;
   src->video_format = video_format;
 
-  adapter_luid = gst_spout2_src_sender_adapter_luid (src);
-  if (adapter_luid == 0) {
-    GST_WARNING_OBJECT (src,
-        "Could not determine the sender adapter; using the default adapter");
+  if (!gst_spout2_src_sender_adapter_luid (src, &adapter_luid)) {
+    GST_ELEMENT_ERROR (src, RESOURCE, OPEN_READ,
+        ("Could not determine the sender adapter for Spout sender '%s'",
+            src->sender_name),
+        ("The sender's shared texture could not be opened on any graphics "
+            "adapter. Make sure the sender and this application run on the "
+            "same GPU, or restart the sender."));
+    goto error;
   }
   GST_OBJECT_LOCK (src);
   src->adapter_luid = adapter_luid;
   GST_OBJECT_UNLOCK (src);
 
-  if (adapter_luid != 0) {
-    gst_d3d11_ensure_element_data_for_adapter_luid (GST_ELEMENT (src),
-        adapter_luid, &src->device);
-  }
-  if (src->device == NULL) {
-    if (!gst_d3d11_ensure_element_data (GST_ELEMENT (src), -1, &src->device)) {
-      GST_ELEMENT_ERROR (src, LIBRARY, INIT,
-          ("Failed to create a Direct3D 11 device"), (NULL));
-      goto error;
-    }
+  if (!gst_d3d11_ensure_element_data_for_adapter_luid (GST_ELEMENT (src),
+          adapter_luid, &src->device) || src->device == NULL) {
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("Failed to create a Direct3D 11 device on the sender adapter"),
+        ("The Spout sender is visible but its graphics adapter could not be "
+            "used by GStreamer."));
+    goto error;
   }
 
   g_object_get (src->device, "adapter-luid", &device_luid, NULL);
+  if (device_luid != 0 && device_luid != adapter_luid) {
+    GST_ELEMENT_ERROR (src, LIBRARY, INIT,
+        ("The Direct3D 11 device is not on the Spout sender adapter"),
+        ("Sender adapter LUID 0x%" G_GINT64_MODIFIER "x, device LUID 0x%"
+            G_GINT64_MODIFIER "x. Restart the sender or select the same GPU "
+            "for both applications.", (guint64) adapter_luid,
+            (guint64) device_luid));
+    goto error;
+  }
   if (device_luid != 0) {
     GST_OBJECT_LOCK (src);
     src->adapter_luid = device_luid;
@@ -699,6 +743,10 @@ error:
   src->video_format = GST_VIDEO_FORMAT_UNKNOWN;
   src->frame_count_available = FALSE;
   src->last_sender_frame = -1;
+  src->renegotiation_pending = FALSE;
+  src->pending_width = 0;
+  src->pending_height = 0;
+  src->pending_dxgi_format = 0;
   return FALSE;
 }
 
@@ -843,29 +891,74 @@ gst_spout2_src_wait_for_tick (GstSpout2Src * src)
   return ret == GST_CLOCK_OK;
 }
 
+/* Read the sender's current size/format and report a non-fatal change.
+ *
+ * The negotiated caps, buffer pool, and private receive texture still have the
+ * old size, so the element cannot switch formats in place. Post one element
+ * message for each distinct new format and let the controller split the
+ * recording; continue repeating the previous valid texture meanwhile. */
 static gboolean
-gst_spout2_src_sender_format_matches (GstSpout2Src * src)
+gst_spout2_src_sender_format_matches (GstSpout2Src * src, guint * width_out,
+    guint * height_out, guint * dxgi_format_out)
 {
   GstVideoFormat format;
   guint width;
   guint height;
+  DWORD dxgi_format;
 
   width = src->receiver->GetSenderWidth ();
   height = src->receiver->GetSenderHeight ();
-  format =
-      gst_spout2_src_video_format_from_dxgi ((DWORD)
-      src->receiver->GetSenderFormat ());
+  dxgi_format = (DWORD) src->receiver->GetSenderFormat ();
+  format = gst_spout2_src_video_format_from_dxgi (dxgi_format);
+
+  if (width_out != NULL)
+    *width_out = width;
+  if (height_out != NULL)
+    *height_out = height;
+  if (dxgi_format_out != NULL)
+    *dxgi_format_out = (guint) dxgi_format;
 
   if (width != src->width || height != src->height ||
       format != src->video_format) {
     GST_WARNING_OBJECT (src,
-        "Sender changed from %ux%u %s to %ux%u %s", src->width, src->height,
-        gst_video_format_to_string (src->video_format), width, height,
-        gst_video_format_to_string (format));
+        "Sender changed from %ux%u %s to %ux%u %s (DXGI %u)", src->width,
+        src->height, gst_video_format_to_string (src->video_format), width,
+        height, gst_video_format_to_string (format), (guint) dxgi_format);
     return FALSE;
   }
 
+  src->renegotiation_pending = FALSE;
   return TRUE;
+}
+
+/* Post one `spout2src-format-change` message per distinct sender format. */
+static void
+gst_spout2_src_post_format_change (GstSpout2Src * src, guint width,
+    guint height, guint dxgi_format)
+{
+  GstStructure *structure;
+
+  if (src->renegotiation_pending &&
+      src->pending_width == width && src->pending_height == height &&
+      src->pending_dxgi_format == dxgi_format) {
+    return;
+  }
+
+  src->renegotiation_pending = TRUE;
+  src->pending_width = width;
+  src->pending_height = height;
+  src->pending_dxgi_format = dxgi_format;
+
+  GST_INFO_OBJECT (src,
+      "Posting non-fatal sender format change %ux%u (DXGI %u); waiting for a "
+      "resolution split", width, height, dxgi_format);
+
+  structure = gst_structure_new (SPOUT_FORMAT_CHANGE_MESSAGE,
+      "width", G_TYPE_UINT, width,
+      "height", G_TYPE_UINT, height,
+      "dxgi-format", G_TYPE_UINT, dxgi_format, NULL);
+  gst_element_post_message (GST_ELEMENT (src),
+      gst_message_new_element (GST_OBJECT (src), structure));
 }
 
 static gboolean
@@ -945,6 +1038,7 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
   GstFlowReturn ret;
   gboolean connected;
   gboolean new_frame;
+  gboolean copied;
   GstClockTime pts;
   GstClockTime next_pts;
 
@@ -1006,50 +1100,58 @@ gst_spout2_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
   }
 
   new_frame = FALSE;
+  copied = FALSE;
   connected = src->receiver->ReceiveTexture (&src->last_texture);
   if (connected) {
     if (src->receiver->IsUpdated ()) {
+      guint change_width = 0;
+      guint change_height = 0;
+      guint change_format = 0;
+
       /* The sender connected or its shared texture changed. Consume the
        * update flag and retry once so ReceiveTexture can copy a frame. */
       src->frame_count_available = FALSE;
       src->last_sender_frame = -1;
-      if (!gst_spout2_src_sender_format_matches (src)) {
-        gst_d3d11_device_unlock (src->device);
-        GST_ELEMENT_ERROR (src, STREAM, FORMAT,
-            ("The Spout sender format changed while streaming"),
-            ("Restart the pipeline to use the new sender size or format."));
-        gst_buffer_unref (buffer);
-        return GST_FLOW_ERROR;
+      if (!gst_spout2_src_sender_format_matches (src, &change_width,
+              &change_height, &change_format)) {
+        /* Keep the old, safely initialised receive texture and let the
+         * controller split the recording. This is deliberately not a
+         * GStreamer error: a resize must not stop the generic pipeline. */
+        gst_spout2_src_post_format_change (src, change_width, change_height,
+            change_format);
+        connected = FALSE;
+      } else {
+        connected = src->receiver->ReceiveTexture (&src->last_texture);
+        if (connected)
+          copied = src->receiver->IsFrameCopied ();
       }
-      connected = src->receiver->ReceiveTexture (&src->last_texture);
+    } else {
+      copied = src->receiver->IsFrameCopied ();
     }
+  }
 
-    if (connected) {
-      gboolean counted = src->receiver->IsFrameCountEnabled ();
-      gint64 sender_frame = (gint64) src->receiver->GetSenderFrame ();
+  if (connected) {
+    gboolean counted = src->receiver->IsFrameCountEnabled ();
+    gint64 sender_frame = (gint64) src->receiver->GetSenderFrame ();
+    spout2src::ReceiveTick tick;
+    spout2src::ReceiveState state;
 
-      new_frame = src->receiver->IsFrameNew ();
+    tick.connected = connected != FALSE;
+    tick.copied = copied != FALSE;
+    tick.counted = counted != FALSE;
+    tick.sender_frame = sender_frame;
+    state.frame_count_available = src->frame_count_available != FALSE;
+    state.last_sender_frame = src->last_sender_frame;
 
-      /* SpoutDX does not expose keyed-mutex AcquireSync timeouts. The private
-       * receive texture is cleared to black and only ever overwritten by a
-       * successful SpoutDX copy, so a skipped copy makes the output repeat the
-       * previous valid texture rather than uninitialised pool memory. When a
-       * usable frame counter exists, a non-advancing counter also prevents the
-       * heartbeat from being updated by a skipped copy. */
-      if (new_frame && counted && sender_frame > 0) {
-        if (src->frame_count_available &&
-            sender_frame == src->last_sender_frame) {
-          new_frame = FALSE;
-        } else {
-          src->frame_count_available = TRUE;
-          src->last_sender_frame = sender_frame;
-        }
-      } else if (new_frame) {
-        /* No usable frame counter: a successful receive is the best available
-         * heartbeat. This is the default Spout configuration. */
-        src->frame_count_available = FALSE;
-      }
-    }
+    /* The private receive texture is cleared to black and only ever
+     * overwritten by a successful SpoutDX copy, so a skipped copy makes the
+     * output repeat the previous valid texture rather than uninitialised pool
+     * memory. IsFrameNew() is not proof of a copy in uncounted mode; the
+     * policy uses SpoutDX's copy flag. */
+    new_frame = spout2src::update_receive_state (tick, &state);
+
+    src->frame_count_available = state.frame_count_available ? TRUE : FALSE;
+    src->last_sender_frame = state.last_sender_frame;
   } else {
     src->frame_count_available = FALSE;
     src->last_sender_frame = -1;

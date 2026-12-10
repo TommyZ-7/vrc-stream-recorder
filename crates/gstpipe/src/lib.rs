@@ -18,4 +18,6 @@ pub use check::{
 pub use encoder::{
     ResolvedEncoder, apply_encoder_properties, probe_encoder, resolve_encoder, resolve_encoders,
 };
-pub use engine::{EngineEvent, FinalizeResult, GstEngine, RecordingEngine, StartRequest};
+pub use engine::{
+    EngineEvent, FinalizeResult, GstEngine, RecordingEngine, SplitError, StartRequest,
+};

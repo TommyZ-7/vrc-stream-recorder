@@ -263,7 +263,10 @@ jobs:
             --transform "s,^\\./,vrc-stream-recorder-${version}/," .)
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-${version}.tar.gz\")|" "$work/PKGBUILD"
-          sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
+          # The source archive is created locally from this commit. Checksum it
+          # for makepkg instead of disabling verification with SKIP.
+          source_sha256="$(sha256sum "$work/vrc-stream-recorder-${version}.tar.gz" | awk '{print $1}')"
+          sed -i "s/^sha256sums=.*/sha256sums=('$source_sha256')/" "$work/PKGBUILD"
           chown -R builder:builder "$work"
           log="$work/makepkg.log"
           if ! su builder -c "cd '$work' && GSTREAMER_PREFIX='$GSTREAMER_PREFIX' VRC_NATIVE_GSTREAMER_PREFIX='$VRC_NATIVE_GSTREAMER_PREFIX' UPDATE_PUBLIC_KEY='$UPDATE_PUBLIC_KEY' makepkg -f --nocheck > '$log' 2>&1"; then

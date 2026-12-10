@@ -6,10 +6,17 @@
 //! This module connects it to the running package format (installer, AppImage,
 //! deb, Arch package, or portable tar.gz) and remembers when the last check
 //! ran so a restart does not check again immediately.
+//!
+//! Network and package-manager work runs on a dedicated worker thread
+//! ([`UpdateService`]). The controller only submits jobs and polls their
+//! results from `Command::Tick`, so a slow mirror or installer can never block
+//! Stop, Quit, or recording maintenance.
 
 use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use semver::Version;
 use vrc_core::config::Config;
 use vrc_updater::{
@@ -44,6 +51,117 @@ pub trait UpdateBackend: Send {
     fn removes_installer_on_success(&self) -> bool {
         true
     }
+}
+
+/// One job submitted to the updater worker.
+#[derive(Debug)]
+pub enum UpdateJob {
+    /// Check the signed manifest. `manual` selects the notification behavior.
+    Check {
+        /// Whether the check was requested by the user.
+        manual: bool,
+    },
+    /// Download and apply a verified update.
+    Apply {
+        /// Update selected by the signed manifest.
+        info: UpdateInfo,
+    },
+}
+
+/// Result of one updater job, polled by the controller on `Tick`.
+#[derive(Debug)]
+pub enum UpdateOutcome {
+    /// The manifest check finished.
+    Check {
+        /// Whether the check was requested by the user.
+        manual: bool,
+        /// Signed check result.
+        result: Result<Option<UpdateInfo>, UpdateError>,
+    },
+    /// The download/apply job finished.
+    Apply {
+        /// Update that was being applied.
+        info: UpdateInfo,
+        /// Download, verification, or installer result.
+        result: Result<(), UpdateError>,
+    },
+}
+
+/// Dedicated updater worker.
+///
+/// The backend moves onto the worker thread, which serializes checks and
+/// apply jobs. Dropping the service closes the job channel and detaches the
+/// worker: an in-flight download or installer must never delay application
+/// shutdown. The process owns the worker for its whole lifetime.
+pub struct UpdateService {
+    jobs: Sender<UpdateJob>,
+    outcomes: Receiver<UpdateOutcome>,
+    _worker: JoinHandle<()>,
+}
+
+impl UpdateService {
+    /// Spawn a worker owning `backend`.
+    #[must_use]
+    pub fn spawn(mut backend: Box<dyn UpdateBackend>) -> UpdateService {
+        let (jobs, job_rx) = unbounded::<UpdateJob>();
+        let (outcome_tx, outcomes) = unbounded::<UpdateOutcome>();
+
+        let worker = thread::Builder::new()
+            .name("vrc-update-worker".to_owned())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let outcome = match job {
+                        UpdateJob::Check { manual } => UpdateOutcome::Check {
+                            manual,
+                            result: backend.check(),
+                        },
+                        UpdateJob::Apply { info } => {
+                            let result = download_and_apply(backend.as_mut(), &info);
+                            UpdateOutcome::Apply { info, result }
+                        }
+                    };
+                    if outcome_tx.send(outcome).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn the updater worker");
+
+        UpdateService {
+            jobs,
+            outcomes,
+            _worker: worker,
+        }
+    }
+
+    /// Submit a manifest check. Returns `false` when the worker is gone.
+    pub fn check(&self, manual: bool) -> bool {
+        self.jobs.send(UpdateJob::Check { manual }).is_ok()
+    }
+
+    /// Submit a download/apply job. Returns `false` when the worker is gone.
+    pub fn apply(&self, info: UpdateInfo) -> bool {
+        self.jobs.send(UpdateJob::Apply { info }).is_ok()
+    }
+
+    /// Poll the next completed job without blocking.
+    pub fn try_next(&self) -> Option<UpdateOutcome> {
+        self.outcomes.try_recv().ok()
+    }
+}
+
+/// Download, verify, and apply `info`, removing the artifact when appropriate.
+fn download_and_apply(
+    backend: &mut dyn UpdateBackend,
+    info: &UpdateInfo,
+) -> Result<(), UpdateError> {
+    let installer = backend.download(info)?;
+    let removes_installer = backend.removes_installer_on_success();
+    let result = backend.apply(info, &installer);
+    if result.is_err() || removes_installer {
+        let _ = std::fs::remove_file(&installer);
+    }
+    result
 }
 
 /// Production backend: signed HTTP client plus the platform applier.
@@ -130,28 +248,113 @@ pub fn platform_backend(cache_dir: PathBuf) -> Option<Box<dyn UpdateBackend>> {
 }
 
 /// Update target for the package the application is running from.
+#[cfg(target_os = "windows")]
 #[must_use]
 pub fn current_update_target() -> UpdateTarget {
-    let appimage = std::env::var_os("APPIMAGE").is_some();
+    // Windows updates are always the per-user installer. Never inspect Linux
+    // package markers on this target.
+    UpdateTarget::Windows
+}
+
+/// Update target for the package the application is running from.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn current_update_target() -> UpdateTarget {
+    let appimage = std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty());
     let arch = Path::new("/etc/arch-release").exists();
+    let wrapper_installed = [
+        "/usr/bin/vrc-stream-recorder",
+        "/usr/local/bin/vrc-stream-recorder",
+    ]
+    .iter()
+    .any(|path| Path::new(path).exists());
+    let package_format = std::env::var("VRC_STREAM_RECORDER_PACKAGE_FORMAT").ok();
     let executable = std::env::current_exe().unwrap_or_default();
-    detect_update_target(appimage, arch, &executable)
+    detect_update_target_for(
+        HostOs::Linux,
+        appimage,
+        arch,
+        wrapper_installed,
+        package_format.as_deref(),
+        &executable,
+    )
+}
+
+/// Linux package detection for the running executable, exposed for tests.
+///
+/// Kept for compatibility with callers that only have the package markers; a
+/// Windows build never calls it.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub fn detect_update_target(appimage: bool, arch_release: bool, executable: &Path) -> UpdateTarget {
+    // The historical helper assumed packaged installs; production detection
+    // checks the real marker files instead.
+    detect_update_target_for(
+        HostOs::Linux,
+        appimage,
+        arch_release,
+        true,
+        None,
+        executable,
+    )
+}
+
+/// Windows always updates through the per-user installer.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn detect_update_target(
+    _appimage: bool,
+    _arch_release: bool,
+    _executable: &Path,
+) -> UpdateTarget {
+    UpdateTarget::Windows
+}
+
+/// Host family considered by [`detect_update_target_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+enum HostOs {
+    Linux,
+    Windows,
 }
 
 /// Pure target detection, exposed for tests.
-#[must_use]
-pub fn detect_update_target(appimage: bool, arch_release: bool, executable: &Path) -> UpdateTarget {
+///
+/// Windows is decided before any Linux marker so a test or a misconfigured
+/// environment that happens to provide `APPIMAGE` or `/etc/arch-release`
+/// cannot select a Linux package format there. On Linux, precedence is
+/// AppImage, Arch, deb, then portable tar. A deb wrapper executes the private
+/// binary under `/opt/vrc-stream-recorder`, and older wrappers may export
+/// `VRC_STREAM_RECORDER_PACKAGE_FORMAT`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn detect_update_target_for(
+    host: HostOs,
+    appimage: bool,
+    arch_release: bool,
+    wrapper_installed: bool,
+    package_format: Option<&str>,
+    executable: &Path,
+) -> UpdateTarget {
+    if host == HostOs::Windows {
+        return UpdateTarget::Windows;
+    }
     if appimage {
         return UpdateTarget::LinuxAppImage;
     }
     if arch_release {
         return UpdateTarget::LinuxArch;
     }
-    if executable.parent().is_some_and(|parent| {
-        parent == Path::new("/usr/bin") || parent == Path::new("/usr/local/bin")
-    }) {
+    if package_format.is_some_and(|format| format.eq_ignore_ascii_case("deb")) {
         return UpdateTarget::LinuxDeb;
     }
+
+    let private_binary = executable.starts_with("/opt/vrc-stream-recorder");
+    let installed_binary = executable == Path::new("/usr/bin/vrc-stream-recorder")
+        || executable == Path::new("/usr/local/bin/vrc-stream-recorder");
+    if private_binary || (wrapper_installed && installed_binary) {
+        return UpdateTarget::LinuxDeb;
+    }
+
     UpdateTarget::LinuxTar
 }
 
@@ -240,24 +443,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_the_package_format() {
-        let exe = Path::new("/opt/VRCStreamRecorder/usr/bin/vrc-stream-recorder");
+    fn windows_target_never_uses_linux_markers() {
+        let exe = Path::new("C:\\Program Files\\VRC Stream Recorder\\vrc-stream-recorder.exe");
         assert_eq!(
-            detect_update_target(true, true, exe),
+            detect_update_target_for(HostOs::Windows, true, true, true, Some("deb"), exe),
+            UpdateTarget::Windows
+        );
+        assert_eq!(
+            detect_update_target_for(HostOs::Windows, false, false, false, None, exe),
+            UpdateTarget::Windows
+        );
+    }
+
+    #[test]
+    fn detects_the_package_format() {
+        let exe = Path::new("/opt/vrc-stream-recorder/usr/bin/vrc-stream-recorder");
+        assert_eq!(
+            detect_update_target_for(HostOs::Linux, true, true, true, None, exe),
             UpdateTarget::LinuxAppImage
         );
         assert_eq!(
-            detect_update_target(false, true, exe),
-            UpdateTarget::LinuxArch
+            detect_update_target_for(HostOs::Linux, false, true, true, None, exe),
+            UpdateTarget::LinuxArch,
+            "Arch must win over the shared /opt private runtime"
         );
         assert_eq!(
-            detect_update_target(false, false, Path::new("/usr/bin/vrc-stream-recorder")),
+            detect_update_target_for(HostOs::Linux, false, false, true, None, exe),
             UpdateTarget::LinuxDeb
         );
         assert_eq!(
-            detect_update_target(false, false, exe),
+            detect_update_target_for(
+                HostOs::Linux,
+                false,
+                false,
+                false,
+                Some("deb"),
+                Path::new("/home/user/target/release/vrc-stream-recorder")
+            ),
+            UpdateTarget::LinuxDeb,
+            "the package wrapper may export its format explicitly"
+        );
+        assert_eq!(
+            detect_update_target_for(
+                HostOs::Linux,
+                false,
+                false,
+                true,
+                None,
+                Path::new("/usr/bin/vrc-stream-recorder")
+            ),
+            UpdateTarget::LinuxDeb
+        );
+        assert_eq!(
+            detect_update_target_for(
+                HostOs::Linux,
+                false,
+                false,
+                false,
+                None,
+                Path::new("/home/user/target/release/vrc-stream-recorder")
+            ),
             UpdateTarget::LinuxTar
         );
+    }
+
+    #[test]
+    fn an_unrelated_installed_wrapper_does_not_override_a_portable_build() {
+        assert_eq!(
+            detect_update_target_for(
+                HostOs::Linux,
+                false,
+                false,
+                true,
+                None,
+                Path::new("/home/user/VRCStreamRecorder/usr/bin/vrc-stream-recorder")
+            ),
+            UpdateTarget::LinuxTar
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_binary_reports_the_windows_target() {
+        assert_eq!(current_update_target(), UpdateTarget::Windows);
     }
 
     #[test]

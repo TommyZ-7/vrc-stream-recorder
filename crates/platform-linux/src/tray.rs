@@ -62,6 +62,11 @@ impl LinuxTray {
             model: Arc::clone(&model),
             tx,
         }
+        // A desktop session may start us before its StatusNotifierWatcher is
+        // on the bus (GNOME extensions and KDE panels load asynchronously).
+        // Failing `spawn` there would disable the tray for the whole run, so
+        // treat a missing watcher as offline and register when it appears.
+        .assume_sni_available(true)
         .spawn()
         .map_err(|error| {
             PlatformError::Io(io::Error::other(format!(
@@ -214,6 +219,17 @@ impl ksni::Tray for LinuxTrayHandle {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         send_command(&self.tx, TrayCommand::OpenSettings);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        // Returning `true` keeps the service registered so the watcher can
+        // reappear (for example after a shell restart) without losing the tray.
+        log::debug!("system tray watcher is offline: {reason:?}");
+        true
+    }
+
+    fn watcher_online(&self) {
+        log::debug!("system tray watcher is online");
     }
 }
 
@@ -474,6 +490,14 @@ mod tests {
         handle.activate(10, 20);
 
         assert_eq!(rx.try_recv(), Ok(TrayCommand::OpenSettings));
+    }
+
+    #[test]
+    fn an_offline_watcher_keeps_the_tray_service_alive() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let handle = handle_with(tx);
+
+        assert!(handle.watcher_offline(ksni::OfflineReason::No));
     }
 
     #[test]

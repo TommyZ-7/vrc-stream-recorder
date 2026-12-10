@@ -5,8 +5,9 @@
 
 .DESCRIPTION
     Copies vrc-stream-recorder.exe, gstspout2.dll, the selected GStreamer
-    plugins, the GStreamer core DLLs, and the third-party license files into
-    dist/windows. The resulting directory is what installer.iss packages.
+    plugins, the GStreamer core DLLs, the app-local Microsoft VC++ runtime,
+    and the third-party license files into dist/windows. The resulting
+    directory is what installer.iss packages.
 
     The plugin list lives in packaging/windows/gstreamer-plugins.txt and the
     minimum core runtime list in packaging/windows/gstreamer-dlls.txt. When
@@ -198,6 +199,27 @@ if ($dumpbin) {
 # discovery; solid compression makes the duplicate payload cheap.
 foreach ($dll in Get-ChildItem -LiteralPath $binDist -Filter '*.dll' -File) {
     Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $distDir $dll.Name) -Force
+}
+
+# GStreamer MSVC binaries and the Rust executable use the Microsoft Visual C++
+# runtime. A clean Windows 11 install does not guarantee the VC++ redistributable
+# is present, so deploy the x64 runtime DLLs app-locally. Use the GStreamer bin
+# copy when the package provides one, otherwise the build host's System32 copy.
+$vcRuntimeNames = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
+foreach ($name in $vcRuntimeNames) {
+    $source = @(
+        (Join-Path $gstBin $name),
+        (Join-Path $env:SystemRoot "System32\$name")
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $source) {
+        throw "required Visual C++ runtime DLL not found: $name (install the x64 VC++ redistributable on the build host)"
+    }
+    foreach ($destinationDir in @($distDir, $binDist)) {
+        $destination = Join-Path $destinationDir $name
+        if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
 }
 
 # Licenses: application, third-party notices, and the full texts referenced by

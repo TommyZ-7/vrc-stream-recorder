@@ -60,6 +60,16 @@ struct _GstSpout2Src
    * "last distinct sender frame". */
   gboolean frame_count_available;
   gint64 last_sender_frame;
+
+  /* A sender resize/format change cannot be negotiated in place: the
+   * negotiated caps and pooled textures still have the old size. The element
+   * posts one `spout2src-format-change` bus message per distinct new format
+   * and keeps repeating the previous valid texture until the controller
+   * splits the recording and rebuilds the pipeline. */
+  gboolean renegotiation_pending;
+  guint pending_width;
+  guint pending_height;
+  guint pending_dxgi_format;
 };
 
 G_END_DECLS

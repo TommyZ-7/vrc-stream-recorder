@@ -11,7 +11,7 @@ use vrc_core::plan::RecordingPlan;
 use vrc_core::state::StopReason;
 use vrc_gstpipe::audio::{build_audio_tracks, test_source};
 use vrc_gstpipe::encoder::ResolvedEncoder;
-use vrc_gstpipe::engine::{GstEngine, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, GstEngine, RecordingEngine, StartRequest};
 use vrc_test_support::{element, ffprobe_json};
 
 fn test_request(dir: &Path, _duration: Duration) -> StartRequest {
@@ -86,6 +86,48 @@ fn start_failure_leaves_no_file() {
     let mut engine = GstEngine::new().unwrap();
     assert!(engine.start(req).is_err());
     assert!(!dir.path().join("out.mp4").exists());
+}
+
+#[test]
+fn stop_after_terminal_eos_finalizes_without_waiting_for_another_eos() {
+    vrc_gstpipe::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = test_request(dir.path(), Duration::from_secs(1));
+
+    // Both live sources end on their own so the whole pipeline posts a
+    // terminal EOS while the engine is still active.
+    req.video.set_property("is-live", false);
+    req.video.set_property("num-buffers", 20i32);
+    let audio = test_source("vrchat", 440.0);
+    audio.element.set_property("is-live", false);
+    audio.element.set_property("num-buffers", 200i32);
+    req.audio = build_audio_tracks(Some(audio), None, TrackLayout::One).unwrap();
+
+    let mut engine = GstEngine::new().unwrap();
+    engine.start(req).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_eos = false;
+    while std::time::Instant::now() < deadline && !saw_eos {
+        saw_eos = engine
+            .poll_events()
+            .into_iter()
+            .any(|event| matches!(event, EngineEvent::Eos));
+        if !saw_eos {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(saw_eos, "the finite pipeline must reach EOS");
+
+    let started = std::time::Instant::now();
+    let result = engine
+        .stop(StopReason::User)
+        .expect("EOS must finalize the already written file");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stop must not wait for a second EOS after observing the first"
+    );
+    assert!(result.bytes > 0);
 }
 
 #[test]

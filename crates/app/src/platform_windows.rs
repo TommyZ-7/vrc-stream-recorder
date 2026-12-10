@@ -96,7 +96,10 @@ pub fn check_command() -> ExitCode {
     let sender_state = print_spout_sender();
     print_vrchat_processes();
 
-    if report.missing_required.is_empty() && sender_state != SenderState::Invalid {
+    if report.missing_required.is_empty()
+        && report.aac.is_some()
+        && sender_state != SenderState::Invalid
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -304,6 +307,11 @@ impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
 
     fn chatbox(&self, _message: &str) {}
+}
+
+/// Attach a Windows GUI build to the launching terminal for CLI output.
+pub fn attach_parent_console() {
+    vrc_platform_windows::attach_parent_console();
 }
 
 #[cfg(test)]

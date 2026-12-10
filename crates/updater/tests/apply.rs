@@ -6,11 +6,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::time::Duration;
 
 use semver::Version;
+#[cfg(unix)]
+use vrc_updater::AppImageApplier;
 use vrc_updater::{
-    AppImageApplier, ArchApplier, CommandRunner, DebApplier, TarApplier, UpdateApplier,
-    UpdateAsset, UpdateError, UpdateInfo, WindowsInstallerApplier,
+    ArchApplier, CommandRunner, DebApplier, TarApplier, UpdateApplier, UpdateAsset, UpdateError,
+    UpdateInfo, WindowsInstallerApplier,
 };
 
 #[cfg(unix)]
@@ -46,7 +49,10 @@ fn status(code: i32) -> ExitStatus {
 struct FakeRunner {
     calls: Vec<(String, Vec<String>)>,
     spawns: Vec<(String, Vec<String>)>,
+    after_exits: Vec<(String, Vec<String>, u32, Duration)>,
     statuses: VecDeque<ExitStatus>,
+    fail_spawn: bool,
+    fail_after_exit: bool,
 }
 
 impl FakeRunner {
@@ -66,6 +72,28 @@ impl CommandRunner for FakeRunner {
 
     fn spawn(&mut self, program: &str, args: &[String]) -> Result<(), UpdateError> {
         self.spawns.push((program.to_owned(), args.to_vec()));
+        if self.fail_spawn {
+            return Err(UpdateError::Io(std::io::Error::other(
+                "simulated spawn failure",
+            )));
+        }
+        Ok(())
+    }
+
+    fn spawn_after_exit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        wait_pid: u32,
+        timeout: Duration,
+    ) -> Result<(), UpdateError> {
+        self.after_exits
+            .push((program.to_owned(), args.to_vec(), wait_pid, timeout));
+        if self.fail_after_exit {
+            return Err(UpdateError::Io(std::io::Error::other(
+                "simulated relaunch failure",
+            )));
+        }
         Ok(())
     }
 }
@@ -102,7 +130,7 @@ fn windows_applier_uses_silent_installer_args() {
 }
 
 #[test]
-fn windows_failure_removes_the_installer() {
+fn windows_failure_keeps_the_installer_for_retry() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "setup.exe", b"installer");
     let mut runner = FakeRunner::with_statuses([1]);
@@ -112,56 +140,86 @@ fn windows_failure_removes_the_installer() {
         .unwrap_err();
 
     assert!(matches!(error, UpdateError::CommandFailed(_)));
-    assert!(!installer.exists(), "failed installer must be deleted");
+    assert!(
+        installer.exists(),
+        "a failed installer must be kept for a manual retry"
+    );
 }
 
 #[test]
-fn deb_applier_falls_back_to_dpkg_and_restarts() {
+fn windows_applier_does_not_force_close_applications() {
+    let temp = tempfile::tempdir().unwrap();
+    let installer = temp_file(temp.path(), "setup.exe", b"installer");
+    let mut runner = FakeRunner::default();
+
+    WindowsInstallerApplier
+        .apply(&info(), &installer, &mut runner)
+        .unwrap();
+
+    assert!(
+        runner.calls[0]
+            .1
+            .iter()
+            .any(|arg| arg == "/CLOSEAPPLICATIONS"),
+        "the old instance must close so setup can replace the executable"
+    );
+    assert!(
+        !runner.calls[0]
+            .1
+            .iter()
+            .any(|arg| arg == "/FORCECLOSEAPPLICATIONS"),
+        "setup must not force-kill the updater or unrelated applications"
+    );
+}
+
+#[test]
+fn deb_applier_stages_the_package_for_root_and_restarts() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "update.deb", b"deb");
     let executable = temp.path().join("vrc-stream-recorder");
-    let mut runner = FakeRunner::with_statuses([1, 0]);
+    let mut runner = FakeRunner::default();
 
     DebApplier::new(&executable)
         .apply(&info(), &installer, &mut runner)
         .unwrap();
 
+    assert_eq!(runner.calls.len(), 1);
     assert_eq!(runner.calls[0].0, "pkexec");
-    assert_eq!(
-        runner.calls[0].1,
-        [
-            "apt-get",
-            "install",
-            "-y",
-            installer.to_string_lossy().as_ref()
-        ]
-    );
-    assert_eq!(runner.calls[1].0, "pkexec");
-    assert_eq!(
-        runner.calls[1].1,
-        ["dpkg", "-i", installer.to_string_lossy().as_ref()]
-    );
-    assert_eq!(runner.spawns[0].0, executable.to_string_lossy());
+    let args = &runner.calls[0].1;
+    assert_eq!(args[0], "/bin/sh");
+    assert_eq!(args[1], "-c");
+    assert!(args[2].contains("sha256sum"));
+    assert!(args[2].contains("apt-get install -y"));
+    assert!(args[2].contains("dpkg -i"));
+    assert_eq!(args[3], "vrc-update");
+    assert_eq!(args[4], installer.to_string_lossy());
+    assert_eq!(args[5], info().asset.sha256);
+    assert_eq!(args[6], "/var/tmp");
+
+    assert_eq!(runner.after_exits.len(), 1);
+    assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
+    assert_eq!(runner.after_exits[0].2, std::process::id());
+    assert_eq!(runner.after_exits[0].3, Duration::from_secs(120));
 }
 
 #[test]
-fn deb_failure_after_both_commands_cleans_up() {
+fn deb_failure_after_staged_install_keeps_the_package() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "update.deb", b"deb");
     let executable = temp.path().join("vrc-stream-recorder");
-    let mut runner = FakeRunner::with_statuses([1, 1]);
+    let mut runner = FakeRunner::with_statuses([1]);
 
     let error = DebApplier::new(&executable)
         .apply(&info(), &installer, &mut runner)
         .unwrap_err();
 
     assert!(matches!(error, UpdateError::CommandFailed(_)));
-    assert!(!installer.exists());
-    assert!(runner.spawns.is_empty());
+    assert!(installer.exists());
+    assert!(runner.after_exits.is_empty());
 }
 
 #[test]
-fn arch_applier_uses_pacman_and_restarts() {
+fn arch_applier_stages_the_package_for_root_and_restarts() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "update.pkg.tar.zst", b"arch");
     let executable = temp.path().join("vrc-stream-recorder");
@@ -171,25 +229,30 @@ fn arch_applier_uses_pacman_and_restarts() {
         .apply(&info(), &installer, &mut runner)
         .unwrap();
 
+    assert_eq!(runner.calls.len(), 1);
     assert_eq!(runner.calls[0].0, "pkexec");
-    assert_eq!(
-        runner.calls[0].1,
-        [
-            "pacman",
-            "-U",
-            "--noconfirm",
-            installer.to_string_lossy().as_ref()
-        ]
-    );
-    assert_eq!(runner.spawns[0].0, executable.to_string_lossy());
+    let args = &runner.calls[0].1;
+    assert_eq!(args[0], "/bin/sh");
+    assert_eq!(args[1], "-c");
+    assert!(args[2].contains("sha256sum"));
+    assert!(args[2].contains("pacman -U --noconfirm"));
+    assert_eq!(args[3], "vrc-update");
+    assert_eq!(args[4], installer.to_string_lossy());
+    assert_eq!(args[5], info().asset.sha256);
+    assert_eq!(args[6], "/var/tmp");
+
+    assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
+    assert_eq!(runner.after_exits[0].2, std::process::id());
 }
 
 #[cfg(unix)]
 #[test]
-fn appimage_replaces_the_executable_and_restarts_it() {
+fn appimage_replaces_the_executable_restarts_and_removes_the_backup() {
     let temp = tempfile::tempdir().unwrap();
     let executable = temp_file(temp.path(), "VRCStreamRecorder.AppImage", b"old");
     let installer = temp_file(temp.path(), "download.AppImage", b"new");
+    let backup = executable.with_extension("old");
+    std::fs::write(&backup, b"stale backup").unwrap();
     let mut runner = FakeRunner::default();
 
     AppImageApplier::new(&executable)
@@ -199,8 +262,36 @@ fn appimage_replaces_the_executable_and_restarts_it() {
     assert_eq!(std::fs::read(&executable).unwrap(), b"new");
     let mode = std::fs::metadata(&executable).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755);
-    assert!(executable.with_extension("old").exists());
-    assert_eq!(runner.spawns[0].0, executable.to_string_lossy());
+    assert!(
+        !backup.exists(),
+        "a successful apply must remove the stale .old backup"
+    );
+    assert!(runner.spawns.is_empty());
+    assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
+    assert_eq!(runner.after_exits[0].2, std::process::id());
+}
+
+#[cfg(unix)]
+#[test]
+fn appimage_restores_the_backup_when_relaunch_cannot_be_scheduled() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp_file(temp.path(), "VRCStreamRecorder.AppImage", b"old");
+    let installer = temp_file(temp.path(), "download.AppImage", b"new");
+    let mut runner = FakeRunner {
+        fail_after_exit: true,
+        ..FakeRunner::default()
+    };
+
+    let error = AppImageApplier::new(&executable)
+        .apply(&info(), &installer, &mut runner)
+        .unwrap_err();
+
+    assert!(matches!(error, UpdateError::Io(_)));
+    assert_eq!(
+        std::fs::read(&executable).unwrap(),
+        b"old",
+        "a relaunch scheduling failure must restore the previous AppImage"
+    );
 }
 
 #[test]
@@ -231,9 +322,43 @@ fn tar_applier_runs_the_helper_with_the_wait_pid() {
 }
 
 #[test]
+fn tar_applier_keeps_the_archive_when_the_helper_cannot_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp
+        .path()
+        .join("VRCStreamRecorder/usr/bin/vrc-stream-recorder");
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::fs::write(&executable, b"app").unwrap();
+    let install_dir = temp.path().join("VRCStreamRecorder");
+    let installer = temp_file(temp.path(), "update.tar.gz", b"archive");
+    let preserved = installer.with_file_name("update.tar.gz.manual");
+    let mut runner = FakeRunner {
+        fail_spawn: true,
+        ..FakeRunner::default()
+    };
+
+    let error = TarApplier::new(&executable, &install_dir)
+        .apply(&info(), &installer, &mut runner)
+        .unwrap_err();
+
+    let UpdateError::CommandFailed(detail) = error else {
+        panic!("expected CommandFailed, got {error:?}");
+    };
+    assert!(
+        detail.contains(&preserved.display().to_string()),
+        "{detail}"
+    );
+    assert!(
+        preserved.exists(),
+        "the downloaded archive must survive a failed helper launch"
+    );
+}
+
+#[test]
 fn tar_applier_reports_an_unwritable_install_directory() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "update.tar.gz", b"archive");
+    let preserved = installer.with_file_name("update.tar.gz.manual");
     let missing = temp.path().join("missing-install");
     let executable = missing.join("vrc-stream-recorder");
     let mut runner = FakeRunner::default();
@@ -246,5 +371,13 @@ fn tar_applier_reports_an_unwritable_install_directory() {
         panic!("expected NotWritable, got {error:?}");
     };
     assert!(detail.contains("tar -xzf"), "{detail}");
+    assert!(
+        detail.contains(&preserved.display().to_string()),
+        "{detail}"
+    );
     assert!(runner.spawns.is_empty());
+    assert!(
+        preserved.exists(),
+        "the archive named in the manual command must still exist"
+    );
 }

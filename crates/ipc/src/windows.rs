@@ -8,14 +8,21 @@
 //! carries exactly one JSON message, matching the Unix implementation's
 //! newline-terminated protocol.
 //!
-//! The pipe name is suffixed with the current Windows session id, which keeps
-//! fast-user-switching sessions apart. `PIPE_REJECT_REMOTE_CLIENTS` blocks
-//! remote clients; the default process DACL is the second access-control layer.
-//! A stricter per-user SID security descriptor is not constructed here and is a
-//! documented limitation.
+//! The pipe name is suffixed with the current Windows session id and a hash of
+//! the current user SID. Fast user switching separates sessions, and two users
+//! sharing one session cannot collide on the same object name.
+//! `PIPE_REJECT_REMOTE_CLIENTS` blocks remote clients; the default process DACL
+//! is the second access-control layer. A stricter per-user SID security
+//! descriptor is not constructed here.
+//!
+//! The listener reuses a broken pipe instance with `DisconnectNamedPipe`/
+//! `ConnectNamedPipe`. If the handle itself fails, recreation backs off
+//! exponentially instead of polling every 50 ms, and a dropped listener
+//! receiver stops the worker.
 
 use std::ffi::c_void;
 use std::io;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +35,10 @@ use windows::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_NOT_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows::Win32::Security::{
+    CopySid, GetLengthSid, GetTokenInformation, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
     PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
@@ -39,7 +50,8 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{Error as WindowsError, PCWSTR};
 
@@ -65,6 +77,16 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One `WaitNamedPipeW` slice while retrying a busy pipe.
 const SEND_POLL_MS: u32 = 250;
+
+/// First delay after a pipe instance cannot be recreated.
+const RECREATE_INITIAL_MS: u64 = 50;
+
+/// Maximum delay between pipe recreation attempts.
+const RECREATE_MAX_MS: u64 = 2_000;
+
+/// Cancellation slice while waiting out a recreation backoff. The stop event
+/// wakes the worker immediately; this bound only covers event-wait failures.
+const RECREATE_STOP_SLICE_MS: u32 = 10;
 
 /// Listening end of the single-instance pipe.
 pub struct IpcListener {
@@ -188,13 +210,20 @@ pub fn default_socket_path(_runtime_dir: &Path) -> PathBuf {
     PathBuf::from(pipe_name())
 }
 
-/// Per-session pipe name.
+/// Per-session, per-user pipe name.
 ///
-/// The suffix is the Windows session id (the same boundary fast user switching
-/// creates). If the session id cannot be read, session 0 is used as a stable
-/// fallback so same-user single-instance behavior still works.
+/// The session id separates fast-user-switching sessions. The SID hash
+/// separates two users who share one session (for example a console session
+/// and a remote/helper account); without it, the first user's pipe DACL would
+/// make the second user's bind fail with ERROR_ACCESS_DENIED. If the SID
+/// cannot be read, a hash of `USERDOMAIN\USERNAME` keeps normal same-user
+/// single-instance behavior working.
 pub fn pipe_name() -> String {
-    format!("{PIPE_NAME_PREFIX}-session-{}", current_session_id())
+    format!(
+        "{PIPE_NAME_PREFIX}-session-{}-{:016x}",
+        current_session_id(),
+        user_scope_hash()
+    )
 }
 
 fn current_session_id() -> u32 {
@@ -204,6 +233,93 @@ fn current_session_id() -> u32 {
     // SAFETY: `session_id` is a valid output pointer.
     let ok = unsafe { ProcessIdToSessionId(pid, &mut session_id) };
     if ok.is_ok() { session_id } else { 0 }
+}
+
+/// Hash the current user's SID, or fall back to the environment identity.
+fn user_scope_hash() -> u64 {
+    current_user_sid_hash().unwrap_or_else(fallback_user_hash)
+}
+
+/// Read the current process token's user SID and hash its binary form.
+fn current_user_sid_hash() -> Option<u64> {
+    // SAFETY: the process pseudo-handle is always valid for OpenProcessToken.
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+    let token = OwnedHandle(token);
+
+    let mut needed = 0u32;
+    // SAFETY: a null buffer with length zero asks for the required size. The
+    // expected ERROR_INSUFFICIENT_BUFFER is ignored; `needed` is still set.
+    unsafe {
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+    }
+    if needed == 0 {
+        return None;
+    }
+
+    // TOKEN_USER contains a pointer, so keep the buffer pointer-aligned.
+    let words = (needed as usize).div_ceil(size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    // SAFETY: `buffer` is at least `needed` bytes and lives through the call.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+    }
+    .ok()?;
+
+    // SAFETY: a successful TokenUser query fills a TOKEN_USER at the start of
+    // the pointer-aligned buffer.
+    let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+    let sid = user.User.Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+
+    // SAFETY: `sid` points into the live token buffer; the SID length is
+    // bounded by SECURITY_MAX_SID_SIZE.
+    let sid_length = unsafe { GetLengthSid(sid) };
+    if sid_length == 0 || sid_length > SECURITY_MAX_SID_SIZE {
+        return None;
+    }
+
+    let mut sid_bytes = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    // SAFETY: destination is SECURITY_MAX_SID_SIZE bytes and source is a valid
+    // SID of the length returned above.
+    unsafe {
+        CopySid(
+            SECURITY_MAX_SID_SIZE,
+            PSID(sid_bytes.as_mut_ptr() as *mut c_void),
+            sid,
+        )
+    }
+    .ok()?;
+
+    Some(sid_hash(&sid_bytes[..sid_length as usize]))
+}
+
+/// Stable FNV-1a hash used only to shorten the SID in the pipe name.
+fn sid_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Fallback identity hash when the process token cannot be queried.
+fn fallback_user_hash() -> u64 {
+    let domain = std::env::var_os("USERDOMAIN").unwrap_or_default();
+    let user = std::env::var_os("USERNAME").unwrap_or_default();
+    let mut identity = domain.to_string_lossy().into_owned();
+    identity.push('\\');
+    identity.push_str(&user.to_string_lossy());
+    sid_hash(identity.as_bytes())
 }
 
 fn is_pipe_path(raw: &str) -> bool {
@@ -403,6 +519,52 @@ struct PipeControl {
 unsafe impl Send for PipeControl {}
 unsafe impl Sync for PipeControl {}
 
+/// Bounded exponential backoff for pipe recreation failures.
+struct RecreateBackoff {
+    next_ms: u64,
+}
+
+impl RecreateBackoff {
+    fn new() -> Self {
+        Self {
+            next_ms: RECREATE_INITIAL_MS,
+        }
+    }
+
+    /// Return the current delay and double it for the next failure.
+    fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_millis(self.next_ms);
+        self.next_ms = self.next_ms.saturating_mul(2).min(RECREATE_MAX_MS);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.next_ms = RECREATE_INITIAL_MS;
+    }
+}
+
+/// Wait out a recreation backoff, waking immediately on listener shutdown.
+fn wait_for_recreate(control: &PipeControl, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    while !control.stop.load(Ordering::SeqCst) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        let slice = u32::try_from(
+            remaining
+                .as_millis()
+                .min(u128::from(RECREATE_STOP_SLICE_MS))
+                .max(1),
+        )
+        .unwrap_or(RECREATE_STOP_SLICE_MS);
+
+        // SAFETY: the stop event remains open while `control` is alive.
+        let _ = unsafe { WaitForSingleObject(control.event.0, slice) };
+    }
+    false
+}
+
 fn pipe_thread(
     initial_pipe: isize,
     io_event: isize,
@@ -412,6 +574,7 @@ fn pipe_thread(
 ) {
     let io_event = OwnedHandle::from_raw(io_event);
     let mut pipe = OwnedHandle::from_raw(initial_pipe);
+    let mut backoff = RecreateBackoff::new();
 
     'run: loop {
         if control.stop.load(Ordering::SeqCst) {
@@ -433,17 +596,24 @@ fn pipe_thread(
                     match create_pipe(&pipe_name) {
                         Ok(handle) => {
                             pipe = OwnedHandle(handle);
+                            backoff.reset();
                             break;
                         }
                         Err(err) => {
+                            log::warn!(
+                                "Windows IPC pipe recreation failed for {pipe_name}: {err}; \
+                                 retrying with backoff"
+                            );
                             if sender.send(Err(err)).is_err() {
                                 break 'run;
                             }
-                            thread::sleep(Duration::from_millis(50));
+                            let delay = backoff.next_delay();
+                            if !wait_for_recreate(&control, delay) {
+                                break 'run;
+                            }
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(10));
             }
         }
     }
@@ -762,6 +932,42 @@ mod tests {
         assert_eq!(first, pipe_name());
         assert!(first.starts_with(PIPE_NAME_PREFIX));
         assert!(first.contains("-session-"));
+        // Session id plus a 16-hex-digit user SID hash.
+        assert!(
+            first
+                .rsplit('-')
+                .next()
+                .is_some_and(|hash| hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())),
+            "pipe name does not end with a user SID hash: {first}"
+        );
+    }
+
+    #[test]
+    fn sid_hash_is_stable_and_distinguishes_users() {
+        let alice = [1u8, 2, 3, 4, 5];
+        let bob = [1u8, 2, 3, 4, 6];
+
+        assert_eq!(sid_hash(&alice), sid_hash(&alice));
+        assert_ne!(sid_hash(&alice), sid_hash(&bob));
+        assert_eq!(sid_hash(&[]), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn recreate_backoff_doubles_and_caps() {
+        let mut backoff = RecreateBackoff::new();
+        let mut delays = Vec::new();
+        for _ in 0..8 {
+            delays.push(backoff.next_delay().as_millis() as u64);
+        }
+
+        assert_eq!(
+            delays,
+            [50, 100, 200, 400, 800, 1600, 2000, 2000],
+            "backoff must be bounded and must not poll every 50 ms forever"
+        );
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
     }
 
     #[test]

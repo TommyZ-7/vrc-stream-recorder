@@ -10,7 +10,7 @@ use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::state::{ErrorKind, RecordingSession, ResolvedPath, StartStep, State, StopReason};
 use vrc_diagnostics::{Diagnostics, init_logging};
-use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_osc::OscEvent;
 use vrc_platform::AppPaths;
 use vrc_platform::audio::Notification;
@@ -38,6 +38,8 @@ struct FakeEngineState {
     active: bool,
     last_path: Option<PathBuf>,
     last_stop_reason: Option<StopReason>,
+    start_error: Option<StartError>,
+    split_error: Option<SplitError>,
     events: Vec<EngineEvent>,
 }
 
@@ -68,6 +70,18 @@ impl FakeEngine {
     fn queue_event(&self, event: EngineEvent) {
         self.state.lock().unwrap().events.push(event);
     }
+
+    fn set_active(&self, active: bool) {
+        self.state.lock().unwrap().active = active;
+    }
+
+    fn fail_next_start(&self, error: StartError) {
+        self.state.lock().unwrap().start_error = Some(error);
+    }
+
+    fn fail_split_with(&self, error: SplitError) {
+        self.state.lock().unwrap().split_error = Some(error);
+    }
 }
 
 impl RecordingEngine for FakeEngine {
@@ -75,6 +89,10 @@ impl RecordingEngine for FakeEngine {
         let mut state = self.state.lock().unwrap();
         state.start_calls += 1;
         state.active = true;
+
+        if let Some(error) = state.start_error.take() {
+            return Err(error);
+        }
 
         let path = req.plan.output_dir.join("fake-recording.mp4");
         state.last_path = Some(path.clone());
@@ -105,10 +123,27 @@ impl RecordingEngine for FakeEngine {
         })
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
-        Err(StartError::Other(
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
+        self.state.lock().unwrap().active = false;
+        Err(SplitError::Start(StartError::Other(
             "FakeEngine does not implement split".into(),
-        ))
+        )))
+    }
+
+    fn split_deferred(
+        &mut self,
+        build: &mut dyn FnMut() -> Result<StartRequest, StartError>,
+    ) -> Result<RecordingSession, SplitError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = state.split_error.take() {
+            state.active = false;
+            return Err(error);
+        }
+        drop(state);
+
+        // Preserve the default split-deferred shape for tests that use it.
+        let req = build().map_err(SplitError::Start)?;
+        self.split(req)
     }
 
     fn poll_events(&mut self) -> Vec<EngineEvent> {
@@ -411,6 +446,95 @@ fn quit_while_recording_stops_with_app_exit_and_quits() {
     assert!(
         !effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))),
         "AppExit stops must not write to the chatbox"
+    );
+}
+
+#[test]
+fn quit_stops_an_active_engine_even_when_the_state_is_idle() {
+    let mut h = TestHarness::new();
+    h.engine.set_active(true);
+
+    let effects = h.controller.handle(Command::Quit);
+
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::AppExit));
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert!(effects.contains(&SideEffect::Quit));
+}
+
+#[test]
+fn failed_start_stops_an_engine_that_became_active() {
+    let mut h = TestHarness::new();
+    h.engine
+        .fail_next_start(StartError::Other("start failed after activation".into()));
+
+    let effects = h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert!(!h.engine.state.lock().unwrap().active);
+    let snapshot = h.controller.snapshot();
+    let State::Error(error) = &snapshot.state else {
+        panic!("expected a start error, got {:?}", snapshot.state);
+    };
+    assert_eq!(error.kind, ErrorKind::Start);
+    assert!(snapshot.resolved.is_none());
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, SideEffect::Notify(Notification::StartFailed(_))))
+    );
+}
+
+#[test]
+fn split_finalize_failure_reports_finalize_and_keeps_the_old_path() {
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("start did not reach Recording");
+    };
+    let old_path = session.path;
+
+    h.engine
+        .fail_split_with(SplitError::Finalize(FinalizeError::PipelineError(
+            "the muxer failed".into(),
+        )));
+    h.engine.queue_event(EngineEvent::ResolutionChanged {
+        width: 1280,
+        height: 720,
+    });
+    let effects = h.controller.handle(Command::Tick);
+
+    let snapshot = h.controller.snapshot();
+    let State::Error(error) = &snapshot.state else {
+        panic!("expected a finalize error, got {:?}", snapshot.state);
+    };
+    assert_eq!(error.kind, ErrorKind::Finalize);
+    assert_eq!(error.message_key, "error.finalize_failed");
+    assert!(
+        error.detail.contains(&old_path.display().to_string()),
+        "the old file path must be preserved: {}",
+        error.detail
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        SideEffect::Notify(Notification::FinalizeFailed(detail))
+            if detail.contains(&old_path.display().to_string())
+    )));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, SideEffect::Notify(Notification::StartFailed(_)))),
+        "a finalize failure must not be reported as a start failure"
+    );
+    assert_eq!(
+        h.engine.start_calls(),
+        1,
+        "the failed split must not start a new file"
     );
 }
 

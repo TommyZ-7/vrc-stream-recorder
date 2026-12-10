@@ -41,6 +41,12 @@ jobs:
             ffmpeg
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Shell syntax and packaging classification
+        run: |
+          for script in scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh; do
+            bash -n "$script"
+          done
+          ./scripts/tests/check-linux-packages-all.sh
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The real-GStreamer controller_split tests have a known parallel

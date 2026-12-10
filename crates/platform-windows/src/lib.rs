@@ -27,7 +27,7 @@ pub use audio::{
     has_active_render_stream, has_default_render_endpoint, list_input_devices,
 };
 pub use autostart::{WindowsAutostart, autostart_command};
-pub use console::install_quit_handler;
+pub use console::{attach_parent_console, install_quit_handler};
 pub use ipc::{
     IpcError, IpcListener, IpcMessage, PIPE_NAME_PREFIX, default_socket_path, pipe_name, pipe_path,
     send_message,

@@ -30,6 +30,12 @@ use crate::audio::AudioTrackSet;
 use crate::encoder::ResolvedEncoder;
 use crate::video::{VideoProbe, build_video_chain};
 
+/// Element message posted by `spout2src` when the sender size/format changes.
+///
+/// This is a non-fatal signal: the element keeps repeating its previous valid
+/// texture until the controller splits the recording and rebuilds the pipeline.
+const SPOUT_FORMAT_CHANGE_MESSAGE: &str = "spout2src-format-change";
+
 /// Time budget for a candidate pipeline to preroll.
 const PREROLL_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(10);
 
@@ -56,23 +62,39 @@ type BlockedSlot = Arc<AtomicBool>;
 type MediaBufferCount = Arc<AtomicU64>;
 
 /// Pipeline and state returned by a successful candidate start.
-type BuiltCandidate = (
-    gst::Pipeline,
-    gst::Bus,
-    ResolutionSlot,
-    BlockedSlot,
-    VideoProbe,
-    MediaBufferCount,
-);
+struct BuiltPipeline {
+    pipeline: gst::Pipeline,
+    bus: gst::Bus,
+    resolution: ResolutionSlot,
+    blocked: BlockedSlot,
+    probe: VideoProbe,
+    video_buffers: MediaBufferCount,
+    audio_buffers: Vec<MediaBufferCount>,
+    audio_expected: bool,
+}
 
 /// State returned after a candidate reaches PLAYING and delivers video.
-type PlayedPipeline = (
-    gst::Bus,
-    ResolutionSlot,
-    BlockedSlot,
-    VideoProbe,
-    MediaBufferCount,
-);
+struct PlayedPipeline {
+    bus: gst::Bus,
+    resolution: ResolutionSlot,
+    blocked: BlockedSlot,
+    probe: VideoProbe,
+    video_buffers: MediaBufferCount,
+    audio_buffers: Vec<MediaBufferCount>,
+    audio_expected: bool,
+}
+
+/// Terminal bus event observed while polling the active pipeline.
+///
+/// The controller drains the bus before it asks the engine to stop. Once EOS
+/// or an error has been observed, the pipeline will not produce another EOS
+/// in response to [`stop`](RecordingEngine::stop); the engine finalizes the
+/// output that already reached the muxer instead of waiting for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    Error,
+    Eos,
+}
 
 /// Everything needed to attempt one recording start.
 pub struct StartRequest {
@@ -112,6 +134,21 @@ pub struct FinalizeResult {
     pub bytes: u64,
 }
 
+/// Why a split failed.
+///
+/// A split first finalizes the old file and then starts the replacement. The
+/// two failure kinds are kept apart so the controller can report a failed
+/// finalization separately from a failed start.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SplitError {
+    /// The previous recording could not be finalized.
+    #[error("failed to finalize the previous recording: {0}")]
+    Finalize(#[from] FinalizeError),
+    /// The replacement recording could not be started.
+    #[error(transparent)]
+    Start(#[from] StartError),
+}
+
 /// Control surface of the recording engine.
 pub trait RecordingEngine: Send {
     /// Build and start a recording pipeline.
@@ -119,7 +156,7 @@ pub trait RecordingEngine: Send {
     /// Stop the active recording, finalizing the file.
     fn stop(&mut self, reason: StopReason) -> Result<FinalizeResult, FinalizeError>;
     /// Stop the active recording and start a new one.
-    fn split(&mut self, req: StartRequest) -> Result<RecordingSession, StartError>;
+    fn split(&mut self, req: StartRequest) -> Result<RecordingSession, SplitError>;
     /// Stop the active recording, then build and start the replacement.
     ///
     /// The default builds the request first for engines that cannot split
@@ -129,8 +166,8 @@ pub trait RecordingEngine: Send {
     fn split_deferred(
         &mut self,
         build: &mut dyn FnMut() -> Result<StartRequest, StartError>,
-    ) -> Result<RecordingSession, StartError> {
-        let req = build()?;
+    ) -> Result<RecordingSession, SplitError> {
+        let req = build().map_err(SplitError::Start)?;
         self.split(req)
     }
     /// Drain pending pipeline events without blocking.
@@ -184,8 +221,14 @@ struct ActivePipeline {
     blocked_reported: bool,
     /// Keeps the source-pad probe installed for this recording.
     _video_probe: Option<VideoProbe>,
+    /// Terminal bus event already drained by [`poll_events`](RecordingEngine::poll_events).
+    terminal: Option<Terminal>,
     /// Encoded video buffers delivered to the muxer.
-    media_buffers: MediaBufferCount,
+    video_buffers: MediaBufferCount,
+    /// Encoded AAC buffers delivered by each audio track, in mux order.
+    audio_buffers: Vec<MediaBufferCount>,
+    /// Whether the audio plan expects at least one live source.
+    audio_expected: bool,
     /// Audio producer handles kept alive until the recording is finalized.
     _handles: Vec<Box<dyn Any + Send>>,
 }
@@ -216,31 +259,39 @@ impl RecordingEngine for GstEngine {
         let mut started = None;
         for encoder in &req.encoders {
             match build_candidate(&req, encoder, &output_path) {
-                Ok((pipeline, bus, resolution, blocked, probe, media_buffers)) => {
-                    started = Some((
-                        pipeline,
-                        bus,
-                        resolution,
-                        blocked,
-                        probe,
-                        media_buffers,
-                        encoder,
-                    ));
+                Ok(candidate) => {
+                    started = Some((candidate, encoder));
                     break;
                 }
                 Err(error) => {
                     let _ = std::fs::remove_file(&output_path);
+                    // Every encoder consumes the same source. If the source
+                    // itself produced no frame, trying another encoder only
+                    // repeats the same timeout.
+                    let try_next = should_try_next_encoder(&error);
                     last_error = Some(error);
+                    if !try_next {
+                        break;
+                    }
                 }
             }
         }
 
-        let Some((pipeline, bus, resolution, blocked, probe, media_buffers, encoder)) = started
-        else {
+        let Some((candidate, encoder)) = started else {
             return Err(last_error
                 .unwrap_or_else(|| StartError::EncoderUnavailable("no encoder candidate".into())));
         };
 
+        let BuiltPipeline {
+            pipeline,
+            bus,
+            resolution,
+            blocked,
+            probe,
+            video_buffers,
+            audio_buffers,
+            audio_expected,
+        } = candidate;
         let resolved = resolved_path(&req, encoder);
         let handles = req.audio.handles;
         let session = RecordingSession {
@@ -261,7 +312,10 @@ impl RecordingEngine for GstEngine {
             last_resolution: None,
             blocked_reported: false,
             _video_probe: Some(probe),
-            media_buffers,
+            terminal: None,
+            video_buffers,
+            audio_buffers,
+            audio_expected,
             _handles: handles,
         });
 
@@ -274,65 +328,35 @@ impl RecordingEngine for GstEngine {
             .take()
             .ok_or_else(|| FinalizeError::PipelineError("not recording".into()))?;
 
-        let _ = active.pipeline.send_event(gst::event::Eos::new());
-        let message = active.bus.timed_pop_filtered(
-            EOS_TIMEOUT,
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        );
-
-        match message {
-            None => {
-                let _ = active.pipeline.set_state(gst::State::Null);
-                Err(FinalizeError::EosTimeout)
-            }
-            Some(message) => match message.view() {
-                gst::MessageView::Error(error) => {
-                    let _ = active.pipeline.set_state(gst::State::Null);
-                    Err(FinalizeError::PipelineError(format!(
-                        "{}: {}",
-                        source_name(&message),
-                        error.error()
-                    )))
-                }
-                _ => {
-                    let _ = active.pipeline.set_state(gst::State::Null);
-                    let media_buffers = active.media_buffers.load(Ordering::SeqCst);
-                    let bytes = finalize_output(&active.output_path, media_buffers)?;
-                    Ok(FinalizeResult {
-                        path: active.session.path.clone(),
-                        bytes,
-                    })
-                }
-            },
-        }
+        stop_active(active)
     }
 
-    fn split(&mut self, req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, req: StartRequest) -> Result<RecordingSession, SplitError> {
         let previous = self
             .active
             .as_ref()
             .map_or(0, |active| active.session.split_index);
 
-        self.stop(StopReason::ResolutionSplit)
-            .map_err(|error| StartError::Other(error.to_string()))?;
+        self.stop(StopReason::ResolutionSplit)?;
 
         self.start_split_session(req, previous)
+            .map_err(SplitError::Start)
     }
 
     fn split_deferred(
         &mut self,
         build: &mut dyn FnMut() -> Result<StartRequest, StartError>,
-    ) -> Result<RecordingSession, StartError> {
+    ) -> Result<RecordingSession, SplitError> {
         let previous = self
             .active
             .as_ref()
             .map_or(0, |active| active.session.split_index);
 
-        self.stop(StopReason::ResolutionSplit)
-            .map_err(|error| StartError::Other(error.to_string()))?;
+        self.stop(StopReason::ResolutionSplit)?;
 
-        let req = build()?;
+        let req = build().map_err(SplitError::Start)?;
         self.start_split_session(req, previous)
+            .map_err(SplitError::Start)
     }
 
     fn poll_events(&mut self) -> Vec<EngineEvent> {
@@ -346,21 +370,35 @@ impl RecordingEngine for GstEngine {
             gst::MessageType::Warning,
             gst::MessageType::Eos,
             gst::MessageType::StateChanged,
+            gst::MessageType::Element,
         ]) {
             match message.view() {
-                gst::MessageView::Error(error) => events.push(EngineEvent::Error(format!(
-                    "{}: {}",
-                    source_name(&message),
-                    error.error()
-                ))),
+                gst::MessageView::Error(error) => {
+                    active.terminal.get_or_insert(Terminal::Error);
+                    events.push(EngineEvent::Error(format!(
+                        "{}: {}",
+                        source_name(&message),
+                        error.error()
+                    )));
+                }
                 gst::MessageView::Warning(warning) => events.push(EngineEvent::Warning(format!(
                     "{}: {}",
                     source_name(&message),
                     warning.error()
                 ))),
-                gst::MessageView::Eos(_) => events.push(EngineEvent::Eos),
+                gst::MessageView::Eos(_) => {
+                    active.terminal.get_or_insert(Terminal::Eos);
+                    events.push(EngineEvent::Eos);
+                }
                 gst::MessageView::StateChanged(state) => {
                     events.push(EngineEvent::StateChanged(state.current()));
+                }
+                gst::MessageView::Element(_) => {
+                    if let Some((width, height)) = spout_format_change(&message) {
+                        // The element does not renegotiate in place; leave the
+                        // old pipeline running until the controller splits it.
+                        events.push(EngineEvent::ResolutionChanged { width, height });
+                    }
                 }
                 _ => {}
             }
@@ -396,16 +434,81 @@ impl RecordingEngine for GstEngine {
     }
 }
 
+/// Stop one active pipeline and finalize its output.
+///
+/// When [`poll_events`](RecordingEngine::poll_events) already drained a
+/// terminal EOS or error, the pipeline will not answer a second EOS: setting
+/// it to NULL and validating the file that the muxer already wrote is the only
+/// bounded finalization.
+fn stop_active(active: ActivePipeline) -> Result<FinalizeResult, FinalizeError> {
+    if active.terminal.is_none() {
+        let _ = active.pipeline.send_event(gst::event::Eos::new());
+        let message = active.bus.timed_pop_filtered(
+            EOS_TIMEOUT,
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+
+        match message {
+            None => {
+                let _ = active.pipeline.set_state(gst::State::Null);
+                return Err(FinalizeError::EosTimeout);
+            }
+            Some(message) => {
+                if let gst::MessageView::Error(error) = message.view() {
+                    let _ = active.pipeline.set_state(gst::State::Null);
+                    return Err(FinalizeError::PipelineError(format!(
+                        "{}: {}",
+                        source_name(&message),
+                        error.error()
+                    )));
+                }
+            }
+        }
+    }
+
+    finish_active(active)
+}
+
+/// Set a stopped pipeline to NULL and validate its output file.
+fn finish_active(active: ActivePipeline) -> Result<FinalizeResult, FinalizeError> {
+    let _ = active.pipeline.set_state(gst::State::Null);
+
+    let video_buffers = active.video_buffers.load(Ordering::SeqCst);
+    let audio_buffers: Vec<u64> = active
+        .audio_buffers
+        .iter()
+        .map(|count| count.load(Ordering::SeqCst))
+        .collect();
+    let bytes = finalize_output(
+        &active.output_path,
+        video_buffers,
+        &audio_buffers,
+        active.audio_expected,
+    )?;
+    Ok(FinalizeResult {
+        path: active.session.path.clone(),
+        bytes,
+    })
+}
+
 /// Validate a finalized output and delete it when it contains no media.
 ///
 /// A zero-byte file is always removed. A header-only file is removed when the
 /// muxer never received an encoded video buffer, which covers `mp4mux`
-/// writing `ftyp`/`moov` before any fragment was produced.
-fn finalize_output(path: &Path, media_buffers: u64) -> Result<u64, FinalizeError> {
+/// writing `ftyp`/`moov` before any fragment was produced. When the audio plan
+/// has an enabled source, every expected AAC track must also have delivered at
+/// least one buffer; otherwise the file would silently lose an audio track.
+fn finalize_output(
+    path: &Path,
+    video_buffers: u64,
+    audio_buffers: &[u64],
+    audio_expected: bool,
+) -> Result<u64, FinalizeError> {
     let bytes = std::fs::metadata(path)
         .map_err(|err| FinalizeError::Io(err.to_string()))?
         .len();
-    if bytes == 0 || media_buffers == 0 {
+    let audio_missing = audio_expected && (audio_buffers.is_empty() || audio_buffers.contains(&0));
+    if bytes == 0 || video_buffers == 0 || audio_missing {
         let _ = std::fs::remove_file(path);
         return Err(FinalizeError::FileEmpty);
     }
@@ -420,12 +523,19 @@ fn build_candidate(
     req: &StartRequest,
     encoder: &ResolvedEncoder,
     output_path: &Path,
-) -> Result<BuiltCandidate, StartError> {
+) -> Result<BuiltPipeline, StartError> {
     let pipeline = gst::Pipeline::new();
     match build_and_play(&pipeline, req, encoder, output_path) {
-        Ok((bus, resolution, blocked, probe, media_buffers)) => {
-            Ok((pipeline, bus, resolution, blocked, probe, media_buffers))
-        }
+        Ok(played) => Ok(BuiltPipeline {
+            pipeline,
+            bus: played.bus,
+            resolution: played.resolution,
+            blocked: played.blocked,
+            probe: played.probe,
+            video_buffers: played.video_buffers,
+            audio_buffers: played.audio_buffers,
+            audio_expected: played.audio_expected,
+        }),
         Err(error) => {
             let _ = pipeline.set_state(gst::State::Null);
             Err(error)
@@ -444,7 +554,7 @@ fn build_and_play(
     let chain = build_video_chain(req.video.clone(), &req.plan, encoder.spec, req.platform)?;
     let crate::video::VideoChain {
         bin: video_bin,
-        last_frame: _,
+        last_frame,
         resolution,
         blocked,
         probe,
@@ -488,6 +598,7 @@ fn build_and_play(
         .link(&video_sink)
         .map_err(|err| pipeline_error(format!("failed to link video to the muxer: {err}")))?;
 
+    let audio_buffers = attach_audio_probes(&req.audio.src_pads)?;
     for (index, pad) in req.audio.src_pads.iter().enumerate() {
         let audio_sink = mux
             .request_pad_simple("audio_%u")
@@ -517,9 +628,39 @@ fn build_and_play(
         .set_state(gst::State::Playing)
         .map_err(|err| pipeline_error(format!("failed to play: {err}")))?;
     wait_for_playing(&bus, pipeline)?;
-    wait_for_first_video_buffer(&bus, &media_buffers)?;
+    wait_for_first_video_buffer(&bus, &media_buffers, &last_frame)?;
 
-    Ok((bus, resolution, blocked, probe, media_buffers))
+    Ok(PlayedPipeline {
+        bus,
+        resolution,
+        blocked,
+        probe,
+        video_buffers: media_buffers,
+        audio_buffers,
+        audio_expected: req.plan.audio.vrchat_enabled || req.plan.audio.mic_enabled,
+    })
+}
+
+/// Count encoded AAC buffers on every audio track exported to the muxer.
+///
+/// A probe is attached to each track's ghost `src` pad (after `aacparse`), so
+/// finalization can distinguish a file that really contains the expected audio
+/// tracks from one whose AAC branch produced nothing.
+fn attach_audio_probes(pads: &[gst::Pad]) -> Result<Vec<MediaBufferCount>, StartError> {
+    let mut counts = Vec::with_capacity(pads.len());
+    for (index, pad) in pads.iter().enumerate() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let probe_counter = Arc::clone(&counter);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+            probe_counter.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        })
+        .ok_or_else(|| {
+            pipeline_error(format!("failed to attach a probe to audio track {index}"))
+        })?;
+        counts.push(counter);
+    }
+    Ok(counts)
 }
 
 /// Wait for `ASYNC_DONE` or `ERROR` while the pipeline prerolls.
@@ -586,9 +727,14 @@ fn wait_for_playing(bus: &gst::Bus, pipeline: &gst::Pipeline) -> Result<(), Star
 /// buffer (for example a DMABuf modifier mismatch). This bounded wait makes
 /// auto mode try the next candidate instead of ending the recording after the
 /// state already reports success.
+///
+/// The source-pad probe records whether the source produced any frame at all.
+/// If it did not, every encoder candidate would hit the same starvation, so
+/// the caller reports a video-source failure instead of cycling encoders.
 fn wait_for_first_video_buffer(
     bus: &gst::Bus,
     media_buffers: &AtomicU64,
+    last_frame: &Mutex<Option<Instant>>,
 ) -> Result<(), StartError> {
     let deadline = Instant::now() + FIRST_BUFFER_TIMEOUT;
     loop {
@@ -598,7 +744,7 @@ fn wait_for_first_video_buffer(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(StartError::Timeout("first video buffer"));
+            return Err(first_buffer_error(last_frame));
         }
 
         let timeout = gst::ClockTime::from_nseconds(remaining.as_nanos() as u64);
@@ -608,7 +754,7 @@ fn wait_for_first_video_buffer(
             if media_buffers.load(Ordering::SeqCst) > 0 {
                 return Ok(());
             }
-            return Err(StartError::Timeout("first video buffer"));
+            return Err(first_buffer_error(last_frame));
         };
 
         match message.view() {
@@ -620,12 +766,47 @@ fn wait_for_first_video_buffer(
                 )));
             }
             gst::MessageView::Eos(_) => {
-                return Err(pipeline_error(
-                    "pipeline reached end of stream before the first video buffer",
+                if source_frame_seen(last_frame) {
+                    return Err(pipeline_error(
+                        "pipeline reached end of stream before the first video buffer",
+                    ));
+                }
+                return Err(StartError::VideoUnavailable(
+                    "the video source reached end of stream without producing a frame".into(),
                 ));
             }
             _ => {}
         }
+    }
+}
+
+/// Whether a failed candidate should fall back to the next encoder.
+///
+/// A source that produced no frame is independent of the encoder; everything
+/// else (including an encoder that produced no output from real frames) keeps
+/// the candidate fallback.
+fn should_try_next_encoder(error: &StartError) -> bool {
+    !matches!(error, StartError::VideoUnavailable(_))
+}
+
+/// Error for a first-buffer wait that expired or starved.
+///
+/// A source that never produced a frame is terminal for the whole start; an
+/// encoder that failed after the source delivered frames keeps the existing
+/// encoder fallback.
+fn first_buffer_error(last_frame: &Mutex<Option<Instant>>) -> StartError {
+    if source_frame_seen(last_frame) {
+        StartError::Timeout("first video buffer")
+    } else {
+        StartError::VideoUnavailable("the video source produced no frame".into())
+    }
+}
+
+/// Whether the source-pad probe observed at least one buffer.
+fn source_frame_seen(last_frame: &Mutex<Option<Instant>>) -> bool {
+    match last_frame.lock() {
+        Ok(slot) => slot.is_some(),
+        Err(poisoned) => poisoned.into_inner().is_some(),
     }
 }
 
@@ -658,6 +839,21 @@ fn source_name(message: &gst::Message) -> String {
     message
         .src()
         .map_or_else(|| "pipeline".to_string(), |src| src.name().to_string())
+}
+
+/// Parse a `spout2src-format-change` element message.
+///
+/// Only messages with the documented structure and positive dimensions are
+/// accepted, so unrelated element messages cannot stop a recording.
+fn spout_format_change(message: &gst::Message) -> Option<(u32, u32)> {
+    let structure = message.structure()?;
+    if structure.name().as_str() != SPOUT_FORMAT_CHANGE_MESSAGE {
+        return None;
+    }
+
+    let width = structure.get::<u32>("width").ok()?;
+    let height = structure.get::<u32>("height").ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
@@ -705,7 +901,7 @@ mod tests {
         let empty = dir.path().join("empty.mp4");
         std::fs::write(&empty, b"").unwrap();
         assert!(matches!(
-            finalize_output(&empty, 0),
+            finalize_output(&empty, 0, &[1], true),
             Err(FinalizeError::FileEmpty)
         ));
         assert!(!empty.exists(), "zero-byte output must be deleted");
@@ -713,7 +909,7 @@ mod tests {
         let header = dir.path().join("header.mp4");
         std::fs::write(&header, b"ftypmoov").unwrap();
         assert!(matches!(
-            finalize_output(&header, 0),
+            finalize_output(&header, 0, &[1], true),
             Err(FinalizeError::FileEmpty)
         ));
         assert!(
@@ -723,8 +919,192 @@ mod tests {
 
         let media = dir.path().join("media.mp4");
         std::fs::write(&media, b"ftypmoovfragment").unwrap();
-        assert_eq!(finalize_output(&media, 1).unwrap(), 16);
+        assert_eq!(finalize_output(&media, 1, &[1], true).unwrap(), 16);
         assert!(media.exists(), "a file with media must be kept");
+    }
+
+    #[test]
+    fn finalize_output_requires_each_expected_audio_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media.mp4");
+
+        std::fs::write(&media, b"ftypmoovfragment").unwrap();
+        assert!(matches!(
+            finalize_output(&media, 1, &[4, 0], true),
+            Err(FinalizeError::FileEmpty)
+        ));
+        assert!(
+            !media.exists(),
+            "a file missing an expected AAC track must be deleted"
+        );
+
+        std::fs::write(&media, b"ftypmoovfragment").unwrap();
+        assert_eq!(
+            finalize_output(&media, 1, &[4, 0], false).unwrap(),
+            16,
+            "disabled audio must keep the video-only result"
+        );
+
+        std::fs::write(&media, b"ftypmoovfragment").unwrap();
+        assert_eq!(finalize_output(&media, 1, &[4, 2], true).unwrap(), 16);
+    }
+
+    #[test]
+    fn first_buffer_error_distinguishes_source_starvation() {
+        let no_frame = Mutex::new(None);
+        assert!(matches!(
+            first_buffer_error(&no_frame),
+            StartError::VideoUnavailable(_)
+        ));
+
+        let frame = Mutex::new(Some(Instant::now()));
+        assert!(matches!(
+            first_buffer_error(&frame),
+            StartError::Timeout("first video buffer")
+        ));
+    }
+
+    #[test]
+    fn encoder_fallback_is_only_kept_when_the_source_produced_frames() {
+        assert!(!should_try_next_encoder(&StartError::VideoUnavailable(
+            "no frame".into()
+        )));
+        assert!(should_try_next_encoder(&StartError::Timeout(
+            "first video buffer"
+        )));
+        assert!(should_try_next_encoder(&StartError::PipelineError(
+            "encoder failed".into()
+        )));
+    }
+
+    #[test]
+    fn terminal_error_finalizes_without_waiting_for_eos() {
+        crate::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.mp4");
+        std::fs::write(&path, b"ftypmoovfragment").unwrap();
+
+        let mut session = idle_session();
+        session.path = path.clone();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().unwrap();
+
+        let active = ActivePipeline {
+            pipeline,
+            bus,
+            output_path: path.clone(),
+            session,
+            resolution: Arc::new(Mutex::new(None)),
+            blocked: Arc::new(AtomicBool::new(false)),
+            last_resolution: None,
+            blocked_reported: false,
+            _video_probe: None,
+            terminal: Some(Terminal::Error),
+            video_buffers: Arc::new(AtomicU64::new(1)),
+            audio_buffers: vec![Arc::new(AtomicU64::new(1))],
+            audio_expected: true,
+            _handles: Vec::new(),
+        };
+
+        let started = Instant::now();
+        let result = stop_active(active).expect("a media file must finalize");
+        assert_eq!(result.path, path);
+        assert!(result.bytes > 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "a terminal event must not wait for another EOS"
+        );
+    }
+
+    #[test]
+    fn spout_format_change_message_reports_the_new_resolution() {
+        crate::init().unwrap();
+        let structure = gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+            .field("width", 1280u32)
+            .field("height", 720u32)
+            .field("dxgi-format", 87u32)
+            .build();
+        let message = gst::message::Element::new(structure);
+
+        assert_eq!(spout_format_change(&message), Some((1280, 720)));
+    }
+
+    #[test]
+    fn unrelated_or_malformed_element_messages_do_not_change_resolution() {
+        crate::init().unwrap();
+
+        let unrelated = gst::message::Element::new(
+            gst::Structure::builder("unrelated")
+                .field("width", 1280u32)
+                .field("height", 720u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&unrelated), None);
+
+        let missing_height = gst::message::Element::new(
+            gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+                .field("width", 1280u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&missing_height), None);
+
+        let zero_width = gst::message::Element::new(
+            gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+                .field("width", 0u32)
+                .field("height", 720u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&zero_width), None);
+    }
+
+    #[test]
+    fn spout_format_change_element_message_is_reported_as_a_resolution_change() {
+        crate::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().unwrap();
+        let structure = gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+            .field("width", 1280u32)
+            .field("height", 720u32)
+            .field("dxgi-format", 87u32)
+            .build();
+        pipeline
+            .post_message(
+                gst::message::Element::builder(structure)
+                    .src(&pipeline)
+                    .build(),
+            )
+            .unwrap();
+
+        let mut engine = GstEngine {
+            active: Some(ActivePipeline {
+                pipeline,
+                bus,
+                output_path: PathBuf::new(),
+                session: idle_session(),
+                resolution: Arc::new(Mutex::new(None)),
+                blocked: Arc::new(AtomicBool::new(false)),
+                last_resolution: None,
+                blocked_reported: false,
+                _video_probe: None,
+                terminal: None,
+                video_buffers: Arc::new(AtomicU64::new(0)),
+                audio_buffers: Vec::new(),
+                audio_expected: false,
+                _handles: Vec::new(),
+            }),
+        };
+
+        let events = engine.poll_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                EngineEvent::ResolutionChanged {
+                    width: 1280,
+                    height: 720
+                }
+            )),
+            "unexpected events: {events:?}"
+        );
     }
 
     #[test]
@@ -746,7 +1126,10 @@ mod tests {
             last_resolution: None,
             blocked_reported: false,
             _video_probe: None,
-            media_buffers: Arc::new(AtomicU64::new(0)),
+            terminal: None,
+            video_buffers: Arc::new(AtomicU64::new(0)),
+            audio_buffers: Vec::new(),
+            audio_expected: false,
             _handles: vec![handle],
         };
 

@@ -31,11 +31,16 @@ ARM64 は起動時またはビルド時に対象外となります。
 
 配布用インストーラーは、実行ファイルの隣に `gst\plugins` を置く構成です。
 インストール先は `%LOCALAPPDATA%\Programs\VRCStreamRecorder` で、管理者権限は
-不要です。
+不要です。Microsoft Visual C++ ランタイム (`vcruntime140.dll`,
+`vcruntime140_1.dll`, `msvcp140.dll`) も app-local に同梱されるため、利用者が
+VC++ Redistributable を別途導入する必要はありません。
 
 ```text
 %LOCALAPPDATA%\Programs\VRCStreamRecorder\
   vrc-stream-recorder.exe
+  vcruntime140.dll
+  vcruntime140_1.dll
+  msvcp140.dll
   gst\
     plugins\
       gstspout2.dll          # このアプリの Spout2 入力プラグイン
@@ -341,7 +346,7 @@ WASAPI の入力は不要です。トレイまたは OSC から開始・停止�
 
 SmartScreen をシステム全体で無効化しないでください。配布物のハッシュや
 入手元を確認できない場合は実行しないでください。リリースの `SHA256SUMS` と
-`update-public-key.txt` で資産と署名を確認できます。
+リリースノートに記載された更新公開鍵で資産と署名を確認できます。
 
 証明書 Secret を設定した CI だけが `signtool` で署名します。未署名の
 リリースを「署名済み」と記載しないでください。

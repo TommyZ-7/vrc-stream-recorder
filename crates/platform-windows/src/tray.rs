@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
 };
@@ -42,11 +43,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, EndMenu, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MF_ENABLED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASS_STYLES, WNDCLASSW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -56,10 +58,7 @@ const TRAY_ID: u32 = 1;
 /// Message sent by `Shell_NotifyIconW` when the user clicks the tray icon.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 
-/// Posted by [`WindowsTray::set_model`] after the shared model changes.
-const WM_TRAY_MODEL: u32 = WM_APP + 2;
-
-/// Posted by [`BalloonSender`] after a balloon is queued.
+/// Posted by [`BalloonSender`] after a balloon or model update is queued.
 const WM_TRAY_WAKE: u32 = WM_APP + 3;
 
 /// Window class name; the window is hidden and only receives tray messages.
@@ -68,7 +67,11 @@ const WINDOW_CLASS: PCWSTR = w!("VrcStreamRecorderTrayWindow");
 /// Window title used for diagnostics only; the window is never shown.
 const WINDOW_TITLE: PCWSTR = w!("VRC Stream Recorder");
 
-/// How long a balloon stays visible, in milliseconds.
+/// Legacy balloon timeout field, in milliseconds.
+///
+/// Windows 10/11 ignore `NOTIFYICONDATAW.uTimeout` and use the system
+/// notification (accessibility) duration instead. The field is still set for
+/// older shells and to document the intended lifetime.
 const BALLOON_TIMEOUT_MS: u32 = 10_000;
 
 /// Timer that retries `NIM_ADD` after the shell rejects the icon.
@@ -152,22 +155,27 @@ impl BalloonSender {
         }
     }
 
-    fn post_model_changed(&self) {
-        post_message(self.hwnd, WM_TRAY_MODEL);
+    fn send_model(&self, model: TrayModel) {
+        if self.events.send(TrayEvent::Model(model)).is_ok() {
+            post_message(self.hwnd, WM_TRAY_WAKE);
+        }
     }
 }
 
 /// Internal message from UI-adjacent threads to the tray thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrayEvent {
+    /// Replace the tray model. All model updates go through this queue so the
+    /// window thread owns when the icon/menu are refreshed.
+    Model(TrayModel),
     Balloon(Balloon),
 }
 
 /// Windows tray icon backed by a Win32 message-loop thread.
 pub struct WindowsTray {
-    model: Arc<Mutex<TrayModel>>,
     balloons: BalloonSender,
     thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl WindowsTray {
@@ -185,30 +193,55 @@ impl WindowsTray {
     ) -> Result<WindowsTray, PlatformError> {
         let (events_tx, events_rx) = crossbeam_channel::unbounded();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_id = Arc::new(AtomicU32::new(0));
 
         let thread_model = Arc::clone(&model);
+        let thread_stop = Arc::clone(&stop);
+        let thread_id_for_thread = Arc::clone(&thread_id);
         let thread = thread::Builder::new()
             .name("windows-tray".to_owned())
-            .spawn(move || tray_thread(thread_model, tx, events_rx, ready_tx))
+            .spawn(move || {
+                tray_thread(
+                    thread_model,
+                    tx,
+                    events_rx,
+                    ready_tx,
+                    thread_stop,
+                    thread_id_for_thread,
+                )
+            })
             .map_err(PlatformError::Io)?;
 
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(hwnd)) => Ok(WindowsTray {
-                model,
                 balloons: BalloonSender {
                     events: events_tx,
                     hwnd,
                 },
                 thread: Some(thread),
+                stop,
             }),
             Ok(Err(err)) => {
+                stop.store(true, Ordering::SeqCst);
                 let _ = thread.join();
                 Err(err)
             }
             Err(err) => {
-                // The thread has not reported yet. Drop the handle (detach)
-                // rather than risk hanging the caller; the thread exits with
-                // the process if it eventually starts.
+                // Do not leave a detached thread waiting for a window that the
+                // caller will never use. The stop flag is checked before the
+                // window is created and again after it reports ready; the
+                // WM_QUIT wakes a thread that already entered its message loop.
+                stop.store(true, Ordering::SeqCst);
+                let id = thread_id.load(Ordering::SeqCst);
+                if id != 0 {
+                    // SAFETY: posts to this process's tray thread. A missing
+                    // message queue or an exited thread returns an error that
+                    // is intentionally ignored.
+                    unsafe {
+                        let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
                 Err(PlatformError::Io(io::Error::other(format!(
                     "system tray did not start: {err}"
                 ))))
@@ -224,16 +257,13 @@ impl WindowsTray {
 
 impl TrayBackend for WindowsTray {
     fn set_model(&self, model: TrayModel) {
-        {
-            let mut shared = lock(&self.model);
-            *shared = model;
-        }
-        self.balloons.post_model_changed();
+        self.balloons.send_model(model);
     }
 }
 
 impl Drop for WindowsTray {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -608,6 +638,29 @@ fn icon_size() -> u32 {
     u32::try_from(metric).unwrap_or(16).clamp(16, 48)
 }
 
+/// What the icon recovery timer should do for the current shell state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconRecovery {
+    /// Ask the shell to add the icon.
+    Add,
+    /// Refresh the already-added icon without a duplicate NIM_ADD.
+    Modify,
+}
+
+/// Choose recovery action from the shell-ownership flag.
+fn icon_recovery_action(icon_added: bool) -> IconRecovery {
+    if icon_added {
+        IconRecovery::Modify
+    } else {
+        IconRecovery::Add
+    }
+}
+
+/// Shutdown must attempt `NIM_DELETE` whenever the window handle is usable.
+fn should_delete_icon(hwnd: isize) -> bool {
+    hwnd != 0
+}
+
 /// Tracks whether the hidden window has already been destroyed, so thread
 /// cleanup never touches a stale `HWND` after `WM_DESTROY`.
 struct WindowLifecycle {
@@ -688,11 +741,6 @@ impl WindowState {
         }
     }
 
-    fn mark_icon_missing(&mut self) {
-        self.icon_added = false;
-        self.schedule_icon_retry();
-    }
-
     /// Ensure the icon exists, retrying immediately if it is currently absent.
     fn ensure_icon(&mut self) -> bool {
         if self.icon_added {
@@ -708,20 +756,29 @@ impl WindowState {
     }
 
     fn remove_icon(&mut self) {
-        if !self.icon_added {
+        if !should_delete_icon(self.hwnd.0 as isize) {
             return;
         }
         let data = self.notify_data();
-        // SAFETY: the icon was added by `add_icon` with the same identifier.
-        // Removal is best effort, including during process shutdown.
+        // Always ask the shell to remove the identifier while the HWND is
+        // still valid. `icon_added` is only our belief about the shell state:
+        // a failed NIM_MODIFY or a Taskbar restart can make it stale, and
+        // skipping NIM_DELETE would leave a ghost icon until Explorer rebuilds
+        // its notification area.
+        // SAFETY: the icon identifier belongs to this window; removal is best
+        // effort, including during process shutdown.
         let _ = shell_notify(NIM_DELETE, &data);
         self.icon_added = false;
     }
 
     /// Re-read the shared model and update the icon and tooltip in place.
-    fn refresh(&mut self) {
+    ///
+    /// A failed `NIM_MODIFY` keeps `icon_added` set and schedules another
+    /// modify attempt. It must not turn into `NIM_ADD`, which would create a
+    /// duplicate icon while the first one is still owned by the shell.
+    fn refresh(&mut self) -> bool {
         if !self.ensure_icon() {
-            return;
+            return false;
         }
         let model = lock(&self.model).clone();
         let mut data = self.notify_data();
@@ -729,22 +786,46 @@ impl WindowState {
         data.hIcon = self.icons.for_state(model.state);
         data.szTip = wide::<128>(&tooltip(&model));
         if !shell_notify(NIM_MODIFY, &data) {
-            self.mark_icon_missing();
+            log::warn!("tray NIM_MODIFY failed; retrying without re-adding the icon");
+            self.schedule_icon_retry();
+            return false;
+        }
+
+        self.icon_retry_ms = ICON_RETRY_INITIAL_MS;
+        // SAFETY: cancels a timer owned by this window; a missing timer is
+        // harmless.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), ICON_RETRY_TIMER_ID);
+        }
+        true
+    }
+
+    /// Recover a missing or stale icon: modify an existing icon, or add it
+    /// when the shell does not own one.
+    fn recover_icon(&mut self) -> bool {
+        match icon_recovery_action(self.icon_added) {
+            IconRecovery::Modify => self.refresh(),
+            IconRecovery::Add => self.ensure_icon(),
         }
     }
 
     fn drain_events(&mut self) {
-        if self.events.is_empty() {
-            return;
-        }
-        // Balloons sent while the initial NIM_ADD was failing stay queued
-        // until the icon recovers.
-        if !self.ensure_icon() {
-            return;
-        }
+        // Model updates must apply even while the icon is missing, otherwise
+        // the menu and tooltip would stay stale after an Explorer restart.
         while let Ok(event) = self.events.try_recv() {
             match event {
-                TrayEvent::Balloon(balloon) => self.show_balloon(&balloon),
+                TrayEvent::Model(model) => {
+                    {
+                        let mut shared = lock(&self.model);
+                        *shared = model;
+                    }
+                    let _ = self.refresh();
+                }
+                TrayEvent::Balloon(balloon) => {
+                    if self.ensure_icon() {
+                        self.show_balloon(&balloon);
+                    }
+                }
             }
         }
     }
@@ -762,7 +843,8 @@ impl WindowState {
         // NOTIFYICONDATAW; any value is valid.
         data.Anonymous.uTimeout = BALLOON_TIMEOUT_MS;
         if !shell_notify(NIM_MODIFY, &data) {
-            self.mark_icon_missing();
+            log::warn!("tray balloon NIM_MODIFY failed; keeping the icon");
+            self.schedule_icon_retry();
         }
     }
 
@@ -1051,7 +1133,7 @@ unsafe extern "system" fn window_proc(
             if wparam.0 == ICON_RETRY_TIMER_ID {
                 // SAFETY: state is accessed only on the tray thread.
                 let recovered =
-                    unsafe { with_state(hwnd, WindowState::ensure_icon) }.unwrap_or(false);
+                    unsafe { with_state(hwnd, WindowState::recover_icon) }.unwrap_or(false);
                 if recovered {
                     // Balloons sent while the icon was missing are still
                     // queued; ask the normal drain path to show them.
@@ -1062,13 +1144,6 @@ unsafe extern "system" fn window_proc(
                 // SAFETY: unhandled messages go to the system default.
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
-        }
-        WM_TRAY_MODEL => {
-            // SAFETY: state is accessed only on the tray thread.
-            unsafe {
-                with_state(hwnd, WindowState::refresh);
-            }
-            LRESULT(0)
         }
         WM_TRAY_WAKE => {
             // SAFETY: state is accessed only on the tray thread.
@@ -1134,7 +1209,16 @@ fn tray_thread(
     commands: Sender<TrayCommand>,
     events: Receiver<TrayEvent>,
     ready: std::sync::mpsc::Sender<Result<isize, PlatformError>>,
+    stop: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
 ) {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
+
     // The tray icon is generated at physical-pixel size. If another component
     // already set process awareness this call fails harmlessly; the icon is
     // still generated from GetDpiForSystem's best available value.
@@ -1150,6 +1234,16 @@ fn tray_thread(
             return;
         }
     };
+
+    if stop.load(Ordering::SeqCst) {
+        // The caller timed out before the window existed and will never use
+        // it. Destroy it and leave without starting a message loop.
+        // SAFETY: the window is not visible and has no state attached.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        return;
+    }
 
     let icons = match TrayIcons::create() {
         Ok(icons) => icons,
@@ -1208,6 +1302,13 @@ fn tray_thread(
     }
 
     let _ = ready.send(Ok(hwnd.0 as isize));
+
+    if stop.load(Ordering::SeqCst) {
+        // The caller gave up while startup was still in progress. Close the
+        // window through the normal message path so state cleanup and
+        // NIM_DELETE run before the thread exits.
+        post_message(hwnd.0 as isize, WM_CLOSE);
+    }
 
     let mut message = MSG::default();
     loop {
@@ -1495,6 +1596,32 @@ mod tests {
         handle.show(balloon.clone());
 
         assert_eq!(receiver.try_recv().unwrap(), TrayEvent::Balloon(balloon));
+    }
+
+    #[test]
+    fn model_updates_go_through_the_tray_event_channel() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let handle = BalloonSender {
+            events: sender,
+            hwnd: 0,
+        };
+        let model = TrayModel::recording("Recording", "00:00:01");
+
+        handle.send_model(model.clone());
+
+        assert_eq!(receiver.try_recv().unwrap(), TrayEvent::Model(model));
+    }
+
+    #[test]
+    fn modify_failure_retries_the_existing_icon_instead_of_re_adding_it() {
+        assert_eq!(icon_recovery_action(true), IconRecovery::Modify);
+        assert_eq!(icon_recovery_action(false), IconRecovery::Add);
+    }
+
+    #[test]
+    fn shutdown_deletes_the_icon_whenever_the_window_handle_is_valid() {
+        assert!(should_delete_icon(1));
+        assert!(!should_delete_icon(0));
     }
 
     #[test]

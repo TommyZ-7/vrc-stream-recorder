@@ -88,7 +88,7 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
    - Ubuntu 24.04 の Vulkan-Headers は GStreamer 1.28.8 の Vulkan Video
      要件を満たさないため、deb / AppImage / tar.gz の portable prefix では
      `vulkanh264enc` を無効化している。
-   - Arch のネイティブ GStreamer 1.28.8 が Vulkan 対応の場合は、Arch
+   - Arch のネイティブ GStreamer 1.28.x が Vulkan 対応の場合は、Arch
      パッケージで `vulkanh264enc` が利用できることがある。
    - 利用できない場合は VAAPI (`vah264enc`) または CPU (`x264enc`) を使う。
    - パッケージ版は GStreamer のシステムランタイムに依存しない。PipeWire
@@ -241,9 +241,9 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 | 更新のダウンロード | 一時ファイル、SHA-256、サイズ、失敗時の削除 | ◐ 一部検証 | `update_client` のテスト。実リリースの大容量資産は未確認 |
 | 更新の適用（Windows / AppImage / deb / Arch / tar） | 各 `UpdateApplier` と実リリース | — 未実施 | D8 の適用実装と実リリースで確認する。本受け入れでは未実行 |
 | 録画中の更新ガード | 録画開始 → 更新 → 停止後に適用 | — 未実施 | D8 の録画ガード。実機で未確認 |
-| GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
+| GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8（Windows / Ubuntu portable）と Arch ネイティブ版 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
 | アプリの対応ソース | `git archive` で `VRCStreamRecorder-<version>-source.tar.gz` を生成 | ○ 定義済み・未実行 | `release.yml` の publish ジョブ。ローカルでは未生成 |
-| ライセンス添付 | `LICENSE`、GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、FDK AAC、`BUNDLED_LIBRARIES.txt`、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージと dev 成果物に同梱。リリース資産としての添付は CI 定義のみ |
+| ライセンス添付 | `LICENSE`、GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、FDK AAC、`BUNDLED_LIBRARIES.txt`、Spout2 BSD、Noto OFL | ◐ 一部検証 | パッケージと dev 成果物に同梱。リリースでは個別テキスト資産を付けず、`third-party-source.tar.gz` 内に含める |
 | コード署名 | `signtool` は証明書 Secret がある場合だけ | — 対象外（逸脱） | 既定は未署名。署名済みとは記載しない |
 | ドライラン | `workflow_dispatch`、`publish=false`、成果物を取得 | — 未実施 | 実ワークフロー未実行 |
 | 実リリースからの更新 | 旧版 → 新版、確認ダイアログ、再起動 | — 未実施 | Windows / Linux 実機で未確認 |
@@ -308,14 +308,14 @@ Windows 11 x86_64（build 22000 以降）と AMD GPU の実機で、リリース
    }
    ```
 
-3. Rust がある環境では `latest.json.sig` を検証します。公開鍵はリリース資産の
-   `update-public-key.txt` にあります。
+3. Rust がある環境では `latest.json.sig` を検証します。公開鍵はリリース
+   ノートの「Trusted Ed25519 update public key(s)」に記載されています。
 
    ```powershell
    cargo run -p vrc-xtask -- verify-manifest `
      --manifest (Join-Path $dir "latest.json") `
      --sig (Join-Path $dir "latest.json.sig") `
-     --public-key (Get-Content (Join-Path $dir "update-public-key.txt") -Raw)
+     --public-key "<リリースノートの base64 公開鍵>"
    ```
 
 4. 署名が一致しない、SHA-256 が一致しない、または資産が欠けている場合は

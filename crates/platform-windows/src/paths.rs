@@ -8,12 +8,16 @@
 //! application sees a consistent layout for its whole lifetime.
 
 use std::env;
+use std::ffi::c_void;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 use vrc_platform::{AppPaths, PlatformError};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -33,8 +37,8 @@ pub struct WindowsPaths {
 }
 
 impl WindowsPaths {
-    /// Resolves the directories from `%APPDATA%`, `%LOCALAPPDATA%`, and
-    /// `%USERPROFILE%`, falling back to the known-folder API.
+    /// Resolves the directories from `%APPDATA%`, `%LOCALAPPDATA%`, and the
+    /// Windows known Videos folder, falling back to `%USERPROFILE%\Videos`.
     pub fn from_env() -> WindowsPaths {
         let base = BaseDirs::new();
         let home = env_path("USERPROFILE")
@@ -48,7 +52,7 @@ impl WindowsPaths {
             .or_else(|| base.as_ref().map(|dirs| dirs.cache_dir().to_path_buf()))
             .unwrap_or_else(|| home.join(r"AppData\Local"));
 
-        WindowsPaths::with_roots(home, roaming, local)
+        WindowsPaths::with_roots_and_known_videos(home, roaming, local, known_videos_dir())
     }
 
     /// Builds paths rooted at `root`, mirroring the real layout for tests.
@@ -61,12 +65,21 @@ impl WindowsPaths {
     }
 
     fn with_roots(home: PathBuf, roaming: PathBuf, local: PathBuf) -> WindowsPaths {
+        Self::with_roots_and_known_videos(home, roaming, local, None)
+    }
+
+    fn with_roots_and_known_videos(
+        home: PathBuf,
+        roaming: PathBuf,
+        local: PathBuf,
+        known_videos: Option<PathBuf>,
+    ) -> WindowsPaths {
         let app_local = local.join(APP_DIR);
         WindowsPaths {
             config_dir: roaming.join(APP_DIR),
             cache_dir: app_local.join("cache"),
             runtime_dir: app_local.join("runtime"),
-            videos_dir: home.join("Videos").join("VRChat"),
+            videos_dir: videos_dir(&home, known_videos.as_deref()),
         }
     }
 
@@ -160,6 +173,38 @@ fn shell_execute_error(code: usize) -> PlatformError {
     }
 }
 
+/// Default recordings root: the Windows Videos known folder, else
+/// `%USERPROFILE%\Videos`.
+fn videos_dir(home: &Path, known_videos: Option<&Path>) -> PathBuf {
+    known_videos
+        .filter(|path| path.is_absolute() && !path.as_os_str().is_empty())
+        .map_or_else(|| home.join("Videos"), Path::to_path_buf)
+        .join("VRChat")
+}
+
+/// Resolve `FOLDERID_Videos` through the shell known-folder API.
+///
+/// `SHGetKnownFolderPath` returns a `CoTaskMemAlloc`-owned string. It is
+/// converted to a `PathBuf` and freed before returning. A failure falls back to
+/// the environment-derived home directory in [`WindowsPaths::from_env`].
+fn known_videos_dir() -> Option<PathBuf> {
+    // SAFETY: `FOLDERID_Videos` is a static GUID and no access token is used.
+    // The returned pointer is freed exactly once below.
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a successful SHGetKnownFolderPath returns a NUL-terminated
+    // string owned by the caller.
+    let text = unsafe { raw.to_string() }.ok();
+    // SAFETY: the pointer came from SHGetKnownFolderPath and is still owned by
+    // this function; it has not been freed yet.
+    unsafe {
+        CoTaskMemFree(Some(raw.0 as *const c_void));
+    }
+    text.map(PathBuf::from)
+}
+
 /// Reads a non-empty absolute path from the environment.
 fn env_path(variable: &str) -> Option<PathBuf> {
     env::var_os(variable)
@@ -180,6 +225,30 @@ mod tests {
             paths.default_videos_dir(),
             root.join("User").join("Videos").join("VRChat")
         );
+    }
+
+    #[test]
+    fn known_videos_folder_replaces_the_home_fallback() {
+        let home = Path::new(r"C:\Users\test");
+        assert_eq!(
+            videos_dir(home, Some(Path::new(r"D:\Media\Videos"))),
+            Path::new(r"D:\Media\Videos\VRChat")
+        );
+        assert_eq!(
+            videos_dir(home, None),
+            Path::new(r"C:\Users\test\Videos\VRChat")
+        );
+    }
+
+    #[test]
+    fn relative_or_empty_known_videos_folder_falls_back_to_home() {
+        let home = Path::new(r"C:\Users\test");
+        for known in [Path::new("relative"), Path::new("")] {
+            assert_eq!(
+                videos_dir(home, Some(known)),
+                home.join("Videos").join("VRChat")
+            );
+        }
     }
 
     #[test]

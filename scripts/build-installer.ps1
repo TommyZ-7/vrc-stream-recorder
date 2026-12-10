@@ -64,7 +64,15 @@ if (-not (Test-Path -LiteralPath $StageDir -PathType Container)) {
     throw "staged directory not found: $StageDir (run scripts\stage-windows.ps1 first)"
 }
 $StageDir = (Resolve-Path -LiteralPath $StageDir).Path
-foreach ($required in @('vrc-stream-recorder.exe', 'gstreamer-1.0-0.dll', 'gst\plugins\gstspout2.dll', 'gst\bin\gstreamer-1.0-0.dll')) {
+foreach ($required in @(
+    'vrc-stream-recorder.exe',
+    'gstreamer-1.0-0.dll',
+    'vcruntime140.dll',
+    'vcruntime140_1.dll',
+    'msvcp140.dll',
+    'gst\plugins\gstspout2.dll',
+    'gst\bin\gstreamer-1.0-0.dll'
+)) {
     $path = Join-Path $StageDir $required
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "staged file missing: $path (run scripts\stage-windows.ps1 again)"
