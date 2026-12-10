@@ -138,9 +138,10 @@ impl AppPaths for LinuxPaths {
             })?;
 
         // `xdg-open` normally exits as soon as it has handed the path to the
-        // desktop's file manager. Waiting briefly lets a missing handler or a
-        // broken association surface as an error instead of a silent success,
-        // while a wedged helper still cannot block the shell indefinitely.
+        // desktop's file manager; some implementations instead exec the file
+        // manager and keep running. Wait briefly so a broken association is
+        // reported, but treat a still-running child as the file manager rather
+        // than killing it (which would close the window we just opened).
         let deadline = Instant::now() + OPEN_FOLDER_TIMEOUT;
         loop {
             match child.try_wait() {
@@ -155,15 +156,12 @@ impl AppPaths for LinuxPaths {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PlatformError::Command {
-                        command: "xdg-open".to_owned(),
-                        source: io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("did not exit within {OPEN_FOLDER_TIMEOUT:?}"),
-                        ),
+                    // Reap the helper on a detached thread so a long-running
+                    // file manager does not become a zombie.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
                     });
+                    return Ok(());
                 }
                 Err(source) => {
                     let _ = child.kill();
