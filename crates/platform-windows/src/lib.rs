@@ -43,8 +43,8 @@ pub use plugins::{
     expected_plugin_dir, has_spout2_plugin, plugin_search_paths,
 };
 pub use spout::{
-    SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender,
-    probe_spout_sender_presence, validate_sender,
+    SpoutFormat, SpoutSenderInfo, WindowsVideoInput, probe_spout_sender, spout_sender_present,
+    validate_sender,
 };
 #[cfg(feature = "test-source")]
 pub use test_source::{WindowsTestAudioInput, WindowsTestVideoInput};

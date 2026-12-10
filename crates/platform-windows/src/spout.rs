@@ -2,13 +2,16 @@
 
 //! Spout2 sender validation and the Windows video input.
 //!
-//! SpoutDX is only reachable through the `spout2src` GStreamer element, so
-//! probing reuses that element instead of duplicating the Spout2 handshake.
-//! A short-lived probe pipeline brings a `spout2src` to `PLAYING` and waits for
-//! the first copied frame. That proves the sender's shared texture is reachable
-//! and a real receive tick succeeded, not merely that the element reached
-//! `PAUSED`. The recording pipeline later builds a fresh `spout2src` element
-//! through [`WindowsVideoInput::build_src`].
+//! Start preflight still uses a short-lived `spout2src` pipeline at `PLAYING`
+//! and waits for the first copied frame. That proves the sender's shared
+//! texture is reachable and a real receive tick succeeded, not merely that the
+//! element reached `PAUSED`. The recording pipeline later builds a fresh
+//! `spout2src` element through [`WindowsVideoInput::build_src`].
+//!
+//! The immediate-mode watcher is much lighter: [`spout_sender_present`] calls
+//! the vendored Spout sender-name shared-memory enumeration through a small
+//! C++ FFI helper. It does not create a GStreamer pipeline, start a capture
+//! loop, or create a Direct3D device.
 //!
 //! Frame timing uses the element's `last-frame-time` property. It is a
 //! liveness heartbeat rather than a new-content signal: it advances only after
@@ -16,6 +19,7 @@
 //! counting is enabled, and stops advancing when the sender disappears or its
 //! keyed mutex times out.
 
+use std::ffi::{CString, c_char, c_int};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -196,7 +200,7 @@ impl VideoInput for WindowsVideoInput {
     }
 
     fn signal_present(&self) -> Result<bool, StartError> {
-        probe_spout_sender_presence(&self.sender_name)
+        spout_sender_present(&self.sender_name)
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
@@ -241,23 +245,45 @@ pub fn probe_spout_sender(name: &str) -> Result<SpoutSenderInfo, StartError> {
     result
 }
 
-/// Check whether a Spout2 sender is currently publishing without receiving a
-/// frame.
-///
-/// The probe stops at `PAUSED`, where `spout2src` has already resolved the
-/// sender and its graphics adapter, but has not started the receive loop.
-/// Missing senders are `Ok(false)`; any other failure is an error so the
-/// immediate-mode watcher can treat presence as unknown instead of absent.
-pub fn probe_spout_sender_presence(name: &str) -> Result<bool, StartError> {
-    ensure_gst()?;
-    let (pipeline, src) = build_probe_pipeline(name)?;
-
-    let result = run_presence_probe(&pipeline, &src, name);
-    let _ = pipeline.set_state(gst::State::Null);
-    result
+unsafe extern "C" {
+    /// Reads the Spout sender-name shared-memory map.
+    ///
+    /// Returns 1 when `name` is registered, 0 otherwise. The pointer must be a
+    /// valid NUL-terminated string.
+    fn vrc_spout_sender_present(name: *const c_char) -> c_int;
 }
 
-/// Create the short-lived `spout2src` pipeline shared by both probes.
+/// Check whether a Spout2 sender name is currently registered.
+///
+/// This is the lightweight presence probe used by the immediate-mode watcher.
+/// It reads the vendored Spout sender-name shared memory map through a small
+/// C++ helper and never creates a GStreamer pipeline or Direct3D device.
+///
+/// An empty name is absent. A name containing an interior NUL byte is invalid
+/// and returns an error so the watcher treats presence as unknown.
+pub fn spout_sender_present(name: &str) -> Result<bool, StartError> {
+    if name.is_empty() {
+        return Ok(false);
+    }
+
+    let sender = CString::new(name)
+        .map_err(|_| unavailable_detail(name, "Spout sender name contains an interior NUL byte"))?;
+
+    // SAFETY: `sender` is a valid NUL-terminated string that outlives the call.
+    // The C++ function only reads it and reads the Spout sender-name map.
+    let present = unsafe { vrc_spout_sender_present(sender.as_ptr()) };
+
+    match present {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(unavailable_detail(
+            name,
+            format!("unexpected Spout presence result {other}"),
+        )),
+    }
+}
+
+/// Create the short-lived `spout2src` pipeline used by the start preflight.
 fn build_probe_pipeline(name: &str) -> Result<(gst::Pipeline, gst::Element), StartError> {
     let src = gst::ElementFactory::make("spout2src")
         .property("sender-name", name)
@@ -315,85 +341,6 @@ fn run_probe(
                 Err(unavailable_detail(name, "spout2src failed to start"))
             }
         }
-    }
-}
-
-/// Bring the probe pipeline to `PAUSED` and decide whether the sender exists.
-///
-/// `spout2src` resolves the sender and adapter in its `start` method, which
-/// runs for `PAUSED`. It does not need `PLAYING` or a copied frame, which keeps
-/// this probe cheap enough for the immediate-mode watcher.
-fn run_presence_probe(
-    pipeline: &gst::Pipeline,
-    src: &gst::Element,
-    name: &str,
-) -> Result<bool, StartError> {
-    let _ = pipeline.set_state(gst::State::Paused);
-    let bus = pipeline
-        .bus()
-        .ok_or_else(|| unavailable_detail(name, "probe pipeline has no bus"))?;
-
-    let (state, _, _) = pipeline.state(Some(PROBE_TIMEOUT));
-    let result = match state {
-        Ok(gst::StateChangeSuccess::Success | gst::StateChangeSuccess::NoPreroll) => {
-            if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
-                Err(message_error(name, &message))
-            } else {
-                read_sender_presence(name, src)
-            }
-        }
-        Ok(gst::StateChangeSuccess::Async) => Err(StartError::Timeout("Spout sender presence")),
-        Err(_) => {
-            if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
-                Err(message_error(name, &message))
-            } else {
-                Err(unavailable_detail(name, "spout2src failed to start"))
-            }
-        }
-    };
-
-    presence_from_probe(name, result)
-}
-
-/// Convert a probe result into a presence answer.
-///
-/// The element reports a missing sender as `VideoUnavailable` carrying the
-/// bare sender name. Every other failure stays an error so the watcher can
-/// treat it as unknown rather than turning it into a disappearance.
-fn presence_from_probe(name: &str, result: Result<(), StartError>) -> Result<bool, StartError> {
-    match result {
-        Ok(()) => Ok(true),
-        Err(StartError::VideoUnavailable(detail)) if detail == name => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-/// Read the started sender's caps or adapter as proof that it is reachable.
-fn read_sender_presence(name: &str, src: &gst::Element) -> Result<(), StartError> {
-    let caps = src.static_pad("src").and_then(|pad| {
-        pad.current_caps().or_else(|| {
-            let caps = pad.query_caps(None);
-            (!caps.is_any() && !caps.is_empty()).then_some(caps)
-        })
-    });
-    let adapter_luid = src.property::<i64>("adapter-luid");
-
-    sender_presence(name, adapter_luid, caps.as_ref())
-}
-
-/// Decide presence from the sender's adapter LUID and negotiated caps.
-fn sender_presence(
-    name: &str,
-    adapter_luid: i64,
-    caps: Option<&gst::Caps>,
-) -> Result<(), StartError> {
-    if adapter_luid != 0 || caps.is_some_and(caps_are_d3d11) {
-        Ok(())
-    } else {
-        Err(unavailable_detail(
-            name,
-            "spout2src did not expose the sender's caps or adapter",
-        ))
     }
 }
 
@@ -979,55 +926,25 @@ mod tests {
     }
 
     #[test]
-    fn successful_presence_probe_is_present() {
-        assert_eq!(presence_from_probe(VRC_SENDER_NAME, Ok(())), Ok(true));
+    fn empty_sender_name_is_absent() {
+        assert_eq!(spout_sender_present(""), Ok(false));
     }
 
     #[test]
-    fn missing_sender_presence_probe_is_absent() {
-        let error = probe_error("Spout sender 'VRCSender1' was not found");
+    fn sender_name_with_an_interior_nul_is_rejected() {
+        let error = spout_sender_present("VRC\0Sender").unwrap_err();
 
-        assert_eq!(
-            presence_from_probe(
-                VRC_SENDER_NAME,
-                Err(map_probe_error(VRC_SENDER_NAME, &error))
-            ),
-            Ok(false)
+        assert!(
+            error.to_string().contains("interior NUL"),
+            "unexpected error: {error}"
         );
     }
 
     #[test]
-    fn presence_probe_errors_are_not_reported_as_absent() {
-        for error in [
-            StartError::VideoHdrUnsupported,
-            StartError::VideoUnavailable("adapter".to_owned()),
-            StartError::Timeout("Spout sender presence"),
-        ] {
-            assert_eq!(
-                presence_from_probe(VRC_SENDER_NAME, Err(error.clone())),
-                Err(error)
-            );
-        }
-    }
-
-    #[test]
-    fn presence_accepts_caps_or_a_nonzero_adapter() {
-        gst::init().unwrap();
-        let d3d11 = gst::Caps::builder("video/x-raw")
-            .features(["memory:D3D11Memory"])
-            .field("format", "BGRA")
-            .field("width", 1920i32)
-            .field("height", 1080i32)
-            .build();
-        let system_memory = gst::Caps::builder("video/x-raw")
-            .field("format", "BGRA")
-            .field("width", 1920i32)
-            .field("height", 1080i32)
-            .build();
-
-        assert_eq!(sender_presence(VRC_SENDER_NAME, 0, Some(&d3d11)), Ok(()));
-        assert_eq!(sender_presence(VRC_SENDER_NAME, 42, None), Ok(()));
-        assert!(sender_presence(VRC_SENDER_NAME, 0, Some(&system_memory)).is_err());
-        assert!(sender_presence(VRC_SENDER_NAME, 0, None).is_err());
+    fn unregistered_sender_name_is_absent() {
+        assert_eq!(
+            spout_sender_present("VRCStreamRecorderPresenceProbeTest"),
+            Ok(false)
+        );
     }
 }

@@ -4389,6 +4389,7 @@ dependencies = [
 name = "vrc-platform-windows"
 version = "0.2.1"
 dependencies = [
+ "cc",
  "crossbeam-channel",
  "directories",
  "gstreamer",
