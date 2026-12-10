@@ -8,9 +8,11 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
-use ksni::blocking::{Handle, TrayMethods};
+use crossbeam_channel::{Sender, unbounded};
+use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, ToolTip};
 use vrc_core::i18n::I18n;
@@ -19,16 +21,31 @@ use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel, TraySt
 
 use crate::APP_NAME;
 
-/// StatusNotifierItem identifier and icon-theme name.
+/// StatusNotifierItem identifier.
 const APP_ID: &str = "vrc-stream-recorder";
+
+/// Icon-theme name installed by the Linux packages.
+const APP_ICON: &str = "io.github.tommyz7.VRCStreamRecorder";
 
 /// Icon sizes exposed to the StatusNotifierHost.
 const ICON_SIZES: [i32; 2] = [16, 32];
 
 /// Linux system tray backed by a `ksni` service thread.
+///
+/// Model updates are coalesced onto a dedicated thread. `ksni`'s blocking
+/// `Handle::update` can wait on the D-Bus StatusNotifierHost; calling it from
+/// the shell thread (especially while draining snapshots after the settings
+/// window closes) could freeze the application. The tray thread never blocks
+/// the shell.
 pub struct LinuxTray {
     model: Arc<Mutex<TrayModel>>,
-    handle: Handle<LinuxTrayHandle>,
+    update_tx: Sender<TrayUpdate>,
+    worker: Option<JoinHandle<()>>,
+}
+
+enum TrayUpdate {
+    Refresh,
+    Stop,
 }
 
 impl LinuxTray {
@@ -52,7 +69,21 @@ impl LinuxTray {
             )))
         })?;
 
-        Ok(LinuxTray { model, handle })
+        let (update_tx, update_rx) = unbounded::<TrayUpdate>();
+        let worker = thread::Builder::new()
+            .name("linux-tray-update".to_owned())
+            .spawn(move || tray_update_loop(handle, update_rx))
+            .map_err(|error| {
+                PlatformError::Io(io::Error::other(format!(
+                    "failed to start the system tray update thread: {error}"
+                )))
+            })?;
+
+        Ok(LinuxTray {
+            model,
+            update_tx,
+            worker: Some(worker),
+        })
     }
 }
 
@@ -62,14 +93,57 @@ impl TrayBackend for LinuxTray {
             let mut shared = lock(&self.model);
             *shared = model;
         }
-        let _ = self.handle.update(|_| {});
+        // A pending refresh already covers this update; never wait for D-Bus.
+        let _ = self.update_tx.try_send(TrayUpdate::Refresh);
     }
 }
 
 impl Drop for LinuxTray {
     fn drop(&mut self) {
-        // Stop the service thread with the tray object instead of leaking it.
-        self.handle.shutdown().wait();
+        let _ = self.update_tx.send(TrayUpdate::Stop);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        }
+        // If the host or the vendor is wedged, detach rather than hanging the
+        // application shutdown. The process is exiting at this point.
+    }
+}
+
+/// Coalescing update loop for the tray service.
+fn tray_update_loop(
+    handle: ksni::blocking::Handle<LinuxTrayHandle>,
+    update_rx: crossbeam_channel::Receiver<TrayUpdate>,
+) {
+    while let Ok(update) = update_rx.recv() {
+        match update {
+            TrayUpdate::Refresh => {
+                // Collapse a burst of snapshots into one D-Bus property update,
+                // but never swallow a shutdown request.
+                let mut stop = false;
+                while let Ok(next) = update_rx.try_recv() {
+                    if matches!(next, TrayUpdate::Stop) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop {
+                    handle.shutdown().wait();
+                    break;
+                }
+                let _ = handle.update(|_| {});
+            }
+            TrayUpdate::Stop => {
+                handle.shutdown().wait();
+                break;
+            }
+        }
     }
 }
 
@@ -107,7 +181,7 @@ impl ksni::Tray for LinuxTrayHandle {
     }
 
     fn icon_name(&self) -> String {
-        APP_ID.to_owned()
+        APP_ICON.to_owned()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -117,7 +191,7 @@ impl ksni::Tray for LinuxTrayHandle {
     fn tool_tip(&self) -> ToolTip {
         let model = self.model();
         ToolTip {
-            icon_name: APP_ID.to_owned(),
+            icon_name: APP_ICON.to_owned(),
             icon_pixmap: tray_icons(model.state),
             title: model.state_label.clone(),
             description: model.recording_time.clone().unwrap_or_default(),
@@ -427,6 +501,12 @@ mod tests {
             .expect("tray callback blocked on a full channel");
         worker.join().expect("tray callback thread panicked");
         assert!(rx.try_recv().is_err(), "dropped command was queued");
+    }
+
+    #[test]
+    fn icon_name_matches_the_installed_desktop_icon() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        assert_eq!(handle_with(tx).icon_name(), APP_ICON);
     }
 
     #[test]
