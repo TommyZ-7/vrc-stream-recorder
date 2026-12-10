@@ -1142,6 +1142,10 @@ fn immediate_mode_enable_publishes_starting_snapshot() {
             .provisional_snapshot(&command)
             .unwrap_or_else(|| panic!("{command:?} must predict an immediate start"));
         assert_eq!(start.state, State::Starting(StartStep::CheckVideo));
+        assert!(
+            start.immediate_mode,
+            "{command:?} must carry the post-command immediate mode"
+        );
     }
 
     assert!(
@@ -1153,6 +1157,56 @@ fn immediate_mode_enable_publishes_starting_snapshot() {
 }
 
 #[test]
+fn immediate_mode_change_provisional_reports_the_new_mode() {
+    let h = TestHarness::with_immediate_mode();
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::ImmediateMode(false)))
+        .expect("disabling immediate mode must publish the new mode");
+    assert!(!snapshot.immediate_mode);
+    assert_eq!(snapshot.state, State::Idle);
+
+    let mut h = TestHarness::with_immediate_mode();
+    h.controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::ImmediateMode(false)))
+        .expect("disabling immediate mode while recording must publish the new mode");
+    assert!(!snapshot.immediate_mode);
+    assert!(matches!(snapshot.state, State::Recording(_)));
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::SaveConfig(config_with_immediate_mode(false)))
+        .expect("saving immediate mode off while recording must publish the new mode");
+    assert!(!snapshot.immediate_mode);
+    assert!(matches!(snapshot.state, State::Recording(_)));
+
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::ImmediateMode(true)))
+        .expect("enabling immediate mode while recording must publish the new mode");
+    assert!(snapshot.immediate_mode);
+    assert!(matches!(snapshot.state, State::Recording(_)));
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::SaveConfig(config_with_immediate_mode(true)))
+        .expect("saving immediate mode on while recording must publish the new mode");
+    assert!(snapshot.immediate_mode);
+    assert!(matches!(snapshot.state, State::Recording(_)));
+}
+
+#[test]
 fn latched_immediate_error_has_no_provisional_start() {
     let mut h = TestHarness::with_immediate_mode();
     h.video.set_missing(true);
@@ -1160,16 +1214,40 @@ fn latched_immediate_error_has_no_provisional_start() {
         .handle(Command::ImmediateSignal { present: true });
     assert!(matches!(h.controller.snapshot().state, State::Error(_)));
 
-    for command in [
-        Command::ImmediateSignal { present: true },
-        Command::Osc(OscEvent::ImmediateMode(true)),
-        Command::SaveConfig(config_with_immediate_mode(true)),
-    ] {
-        assert!(
-            h.controller.provisional_snapshot(&command).is_none(),
-            "{command:?} must not predict a start while the failure is latched"
-        );
-    }
+    assert!(
+        h.controller
+            .provisional_snapshot(&Command::ImmediateSignal { present: true })
+            .is_none(),
+        "a latched failure must not predict a signal-driven start"
+    );
+    assert!(
+        h.controller
+            .provisional_snapshot(&Command::SaveConfig(config_with_immediate_mode(true)))
+            .is_none(),
+        "a save that keeps the latched mode does not change the snapshot"
+    );
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::Osc(OscEvent::ImmediateMode(true)))
+        .expect("an OSC mode event must publish the new mode");
+    assert!(
+        matches!(snapshot.state, State::Error(_)),
+        "an OSC mode event must not predict a start while latched: {:?}",
+        snapshot.state
+    );
+    assert!(snapshot.immediate_mode);
+
+    let snapshot = h
+        .controller
+        .provisional_snapshot(&Command::SaveConfig(config_with_immediate_mode(false)))
+        .expect("a mode-changing save must publish the new mode");
+    assert!(
+        matches!(snapshot.state, State::Error(_)),
+        "a mode-changing save must not predict a start while latched: {:?}",
+        snapshot.state
+    );
+    assert!(!snapshot.immediate_mode);
 }
 
 #[test]

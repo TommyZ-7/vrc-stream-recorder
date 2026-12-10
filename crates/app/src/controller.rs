@@ -208,9 +208,21 @@ impl Controller {
     ///
     /// The controller worker sends this so the tray and settings window show
     /// `Starting`/`Stopping` while encoder preroll or finalization blocks.
-    /// Invalid commands return `None` so an active recording is never replaced
-    /// by a provisional state that does not match reality.
+    /// Mode changes also carry the post-command `immediate_mode` when the
+    /// recorder state itself does not transition. Invalid commands return
+    /// `None` so an active recording is never replaced by a provisional state
+    /// that does not match reality.
     pub fn provisional_snapshot(&self, command: &Command) -> Option<AppSnapshot> {
+        let immediate_mode_after = match command {
+            Command::Osc(OscEvent::ImmediateMode(enabled)) => Some(*enabled),
+            Command::SaveConfig(config)
+                if config.system.immediate_mode != self.config.system.immediate_mode =>
+            {
+                Some(config.system.immediate_mode)
+            }
+            _ => None,
+        };
+
         let state = match command {
             Command::Start { origin } if self.start_allowed(*origin) && self.idle_or_error() => {
                 State::Starting(StartStep::CheckVideo)
@@ -245,13 +257,22 @@ impl Controller {
             {
                 State::Stopping(StopReason::Osc)
             }
+            Command::Osc(OscEvent::ImmediateMode(_)) => self.state.clone(),
+            Command::SaveConfig(config)
+                if config.system.immediate_mode != self.config.system.immediate_mode
+                    && config.validate().is_ok() =>
+            {
+                self.state.clone()
+            }
             _ => return None,
         };
 
-        Some(AppSnapshot {
-            state,
-            ..self.snapshot()
-        })
+        let mut snapshot = self.snapshot();
+        snapshot.state = state;
+        if let Some(immediate_mode) = immediate_mode_after {
+            snapshot.immediate_mode = immediate_mode;
+        }
+        Some(snapshot)
     }
 
     /// Apply one OSC parameter change.
