@@ -35,9 +35,6 @@
 "notify.update_failed" = "Update failed: {detail}"
 "notify.update_applying" = "Applying update {version} and restarting"
 
-"chatbox.start" = "Recording started"
-"chatbox.stop" = "Recording stopped"
-
 "error.video_unavailable" = "Video input not found"
 "error.video_hdr_unsupported" = "HDR video is not supported"
 "error.video_resolution" = "Video resolution is not supported"
@@ -131,7 +128,6 @@
 "settings.osc.mic_param" = "Microphone parameter"
 "settings.osc.vrchat_audio_param" = "VRChat audio parameter"
 "settings.osc.vrchat_audio_source_param" = "VRChat audio source parameter"
-"settings.osc.chatbox" = "Send chatbox notifications"
 "settings.osc.note" = "The app sends to port 9000 and listens on port 9001."
 
 "settings.system.disk_threshold" = "Stop recording below free space"

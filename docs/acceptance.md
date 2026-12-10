@@ -181,7 +181,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | マイク入力（WASAPI） | — | — | — 未検証 | 実機の入力デバイス |
 | AAC 48 kHz ステレオ / fMP4 確定 | ○ `aac_factory` / 192 kbps property の単体テスト定義済み | — | — 未検証 | `crates/gstpipe/src/audio.rs` の tests、`scripts/acceptance-windows.ps1`。Windows は `mfaacenc` / `voaacenc` を候補に含む |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |
-| OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1`。手動停止のみチャットボックス、自動停止は `false` 書き戻しのみ |
+| OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1`。開始で `true`、停止・自動停止で `false` を書き戻し |
 | 自動起動（`HKCU\...\Run`）とログイン時起動 | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/platform-windows/src/autostart.rs` |
 | 名前付きパイプの単一インスタンスと設定画面フォーカス | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/ipc/src/windows.rs` |
 | 配置（`gst\plugins` 同梱）と起動 | — | — | — 未検証 | `docs/setup/windows.md` |

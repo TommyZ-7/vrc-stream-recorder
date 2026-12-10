@@ -276,8 +276,6 @@ pub struct NoopOsc;
 
 impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
-
-    fn chatbox(&self, _message: &str) {}
 }
 
 /// Live synthetic audio source used by `--test-source`.

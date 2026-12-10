@@ -220,8 +220,6 @@ mod tests {
             "notify.invalid_config",
             "notify.save_failed",
             "notify.osc_unavailable",
-            "chatbox.start",
-            "chatbox.stop",
         ];
         for language in [Language::Ja, Language::En] {
             let i = I18n::new(language);

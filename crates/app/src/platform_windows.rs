@@ -305,8 +305,6 @@ pub struct NoopOsc;
 
 impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
-
-    fn chatbox(&self, _message: &str) {}
 }
 
 /// Attach a Windows GUI build to the launching terminal for CLI output.

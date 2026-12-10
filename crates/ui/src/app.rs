@@ -553,14 +553,6 @@ impl SettingsApp {
                     );
                     ui.end_row();
                 }
-
-                let enabled = self.field_enabled(Field::Chatbox);
-                ui.label(i18n.t("settings.osc.chatbox"));
-                ui.add_enabled(
-                    enabled,
-                    egui::Checkbox::without_text(&mut self.model.draft.osc.chatbox),
-                );
-                ui.end_row();
             });
         ui.add_space(6.0);
         ui.label(

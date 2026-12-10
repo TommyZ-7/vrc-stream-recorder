@@ -292,11 +292,10 @@ impl Notifier for FakeNotifier {
     }
 }
 
-/// [`OscSink`] that records record-toggle and chatbox calls.
+/// [`OscSink`] that records record-toggle calls.
 #[derive(Debug, Clone, Default)]
 pub struct FakeOsc {
     record_calls: Arc<Mutex<Vec<bool>>>,
-    chatbox_calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeOsc {
@@ -304,20 +303,11 @@ impl FakeOsc {
     pub fn record_calls(&self) -> Vec<bool> {
         self.record_calls.lock().unwrap().clone()
     }
-
-    /// Chatbox messages passed to [`OscSink::chatbox`], in order.
-    pub fn chatbox_calls(&self) -> Vec<String> {
-        self.chatbox_calls.lock().unwrap().clone()
-    }
 }
 
 impl OscSink for FakeOsc {
     fn set_record(&self, on: bool) {
         self.record_calls.lock().unwrap().push(on);
-    }
-
-    fn chatbox(&self, message: &str) {
-        self.chatbox_calls.lock().unwrap().push(message.to_string());
     }
 }
 

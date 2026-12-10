@@ -270,7 +270,10 @@ fn start_success_enters_recording_and_writes_osc_true() {
         origin: StartOrigin::Tray,
     });
     assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
-    assert!(effects.contains(&SideEffect::OscRecord(true)));
+    assert_eq!(
+        effects,
+        vec![SideEffect::OscRecord(true), SideEffect::SnapshotChanged]
+    );
 }
 
 #[test]
@@ -392,7 +395,10 @@ fn stop_after_start_finalizes_and_writes_osc_false() {
         origin: StopOrigin::Tray,
     });
     assert!(matches!(h.controller.snapshot().state, State::Idle));
-    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(
+        effects,
+        vec![SideEffect::OscRecord(false), SideEffect::SnapshotChanged]
+    );
     assert_eq!(h.engine.stop_calls(), 1);
 }
 
@@ -441,11 +447,13 @@ fn quit_while_recording_stops_with_app_exit_and_quits() {
     let effects = h.controller.handle(Command::Quit);
     assert!(matches!(h.controller.snapshot().state, State::Idle));
     assert_eq!(h.engine.stop_calls(), 1);
-    assert!(effects.contains(&SideEffect::OscRecord(false)));
-    assert!(effects.contains(&SideEffect::Quit));
-    assert!(
-        !effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))),
-        "AppExit stops must not write to the chatbox"
+    assert_eq!(
+        effects,
+        vec![
+            SideEffect::OscRecord(false),
+            SideEffect::SnapshotChanged,
+            SideEffect::Quit,
+        ]
     );
 }
 
@@ -552,25 +560,14 @@ fn tick_error_while_recording_stops_the_engine() {
     assert_eq!(h.engine.stop_calls(), 1);
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::PipelineError));
     assert!(effects.iter().any(|e| matches!(e, SideEffect::Notify(_))));
-    assert!(effects.contains(&SideEffect::OscRecord(false)));
-    assert!(
-        !effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))),
-        "automatic stops must not write to the chatbox"
+    assert_eq!(
+        effects,
+        vec![
+            SideEffect::Notify(Notification::Other("pipeline failed".into())),
+            SideEffect::OscRecord(false),
+            SideEffect::SnapshotChanged,
+        ]
     );
-}
-
-#[test]
-fn japanese_config_writes_japanese_chatbox_text() {
-    let mut h = TestHarness::with_language(Language::Ja);
-    let effects = h.controller.handle(Command::Start {
-        origin: StartOrigin::Tray,
-    });
-    assert!(effects.contains(&SideEffect::Chatbox("録画を開始しました".into())));
-
-    let effects = h.controller.handle(Command::Stop {
-        origin: StopOrigin::Tray,
-    });
-    assert!(effects.contains(&SideEffect::Chatbox("録画を停止しました".into())));
 }
 
 #[test]
@@ -656,10 +653,16 @@ fn input_loss_after_five_seconds_stops_and_writes_osc_false() {
     let effects = h.controller.handle(Command::Tick);
     assert!(matches!(h.controller.snapshot().state, State::Idle));
     assert!(effects.contains(&SideEffect::Notify(Notification::InputLost)));
-    assert!(effects.contains(&SideEffect::OscRecord(false)));
+    assert_eq!(
+        effects,
+        vec![
+            SideEffect::Notify(Notification::InputLost),
+            SideEffect::OscRecord(false),
+            SideEffect::SnapshotChanged,
+        ]
+    );
     assert_eq!(h.engine.stop_calls(), 1);
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::InputLost));
-    assert!(!effects.iter().any(|e| matches!(e, SideEffect::Chatbox(_))));
 
     h.controller.handle(Command::Tick);
     assert!(matches!(h.controller.snapshot().state, State::Idle));

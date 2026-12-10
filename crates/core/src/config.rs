@@ -122,7 +122,6 @@ pub struct OscConfig {
     pub vrchat_audio_source_param: String,
     /// Toggles immediate Spout recording from a VRChat avatar parameter.
     pub immediate_mode_param: String,
-    pub chatbox: bool,
 }
 
 impl Default for OscConfig {
@@ -136,7 +135,6 @@ impl Default for OscConfig {
             vrchat_audio_param: "VRCStreamCam_VRChatAudio".to_string(),
             vrchat_audio_source_param: "VRCStreamCam_SystemAudio".to_string(),
             immediate_mode_param: "VRCStreamCam_ImmediateMode".to_string(),
-            chatbox: true,
         }
     }
 }
@@ -149,7 +147,8 @@ pub struct SystemConfig {
     pub autostart: bool,
     pub auto_update: bool,
     pub language: Language,
-    /// Records from an immediate Spout source instead of the normal pipeline.
+    /// Automatically starts after a stable Spout2 signal and disables manual
+    /// start/stop while enabled.
     pub immediate_mode: bool,
 }
 
@@ -598,6 +597,8 @@ mod tests {
         c.audio.track_layout = TrackLayout::Three;
         c.osc.record_param = "MyRecord".into();
         c.osc.vrchat_audio_source_param = "MyAudioSource".into();
+        c.osc.immediate_mode_param = "MyImmediateMode".into();
+        c.system.immediate_mode = true;
         let text = c.to_toml().unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded, c);
@@ -706,6 +707,20 @@ mod tests {
             text.contains("immediate_mode_param = \"VRCStreamCam_ImmediateMode\""),
             "{text}"
         );
+    }
+
+    #[test]
+    fn legacy_chatbox_key_is_ignored() {
+        for value in ["true", "false"] {
+            let text = Config::default()
+                .to_toml()
+                .unwrap()
+                .replace("[osc]\n", &format!("[osc]\nchatbox = {value}\n"));
+            let loaded: Config = toml::from_str(&text).unwrap();
+
+            assert_eq!(loaded, Config::default(), "chatbox = {value}");
+            assert!(loaded.validate().is_ok(), "chatbox = {value}");
+        }
     }
 
     #[test]

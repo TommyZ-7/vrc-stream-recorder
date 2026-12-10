@@ -31,7 +31,6 @@ impl HarnessController {
         for effect in &effects {
             match effect {
                 SideEffect::OscRecord(on) => self.osc.set_record(*on),
-                SideEffect::Chatbox(message) => self.osc.chatbox(message),
                 SideEffect::Notify(notification) => self.notifier.notify(notification),
                 _ => {}
             }
@@ -75,7 +74,6 @@ impl RealHarness {
         config.output.filename_template = "split".into();
         config.output.encoder = EncoderId::X264;
         config.system.disk_threshold_gb = 1;
-        config.osc.chatbox = false;
 
         let deps = ControllerDeps {
             config,
@@ -285,8 +283,6 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     };
     assert_eq!(session.split_index, 1);
     assert_eq!(h.osc.record_calls(), vec![true]);
-    assert!(h.osc.chatbox_calls().is_empty());
-
     h.controller.handle(Command::Stop {
         origin: StopOrigin::Tray,
     });
@@ -402,8 +398,6 @@ fn blocked_change_before_first_tick_is_reported() {
     };
     assert_eq!(session.split_index, 1);
     assert_eq!(h.osc.record_calls(), vec![true]);
-    assert!(h.osc.chatbox_calls().is_empty());
-
     h.controller.handle(Command::Stop {
         origin: StopOrigin::Tray,
     });
@@ -438,8 +432,6 @@ fn clustered_changes_use_the_latest_resolution() {
     };
     assert_eq!(session.split_index, 1);
     assert_eq!(h.osc.record_calls(), vec![true]);
-    assert!(h.osc.chatbox_calls().is_empty());
-
     h.controller.handle(Command::Stop {
         origin: StopOrigin::Tray,
     });
@@ -475,8 +467,6 @@ fn two_resolution_changes_produce_three_playable_files() {
     };
     assert_eq!(session.split_index, 2);
     assert_eq!(h.osc.record_calls(), vec![true]);
-    assert!(h.osc.chatbox_calls().is_empty());
-
     h.controller.handle(Command::Stop {
         origin: StopOrigin::Tray,
     });

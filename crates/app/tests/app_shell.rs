@@ -369,7 +369,7 @@ fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
                 assert!(
                     !effects.iter().any(|effect| matches!(
                         effect,
-                        SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_)
+                        SideEffect::Notify(_) | SideEffect::OscRecord(_)
                     )),
                     "remote effects must not reach the shell channel: {effects:?}"
                 );
@@ -610,7 +610,6 @@ fn startable_controller(
     config.output.dir = root.join("out").display().to_string();
     config.output.encoder = EncoderId::X264;
     config.system.disk_threshold_gb = 1;
-    config.osc.chatbox = false;
 
     Controller::new(ControllerDeps {
         config,

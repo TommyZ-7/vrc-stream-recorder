@@ -190,11 +190,6 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 9000 受信 / 9001 送信のため、アプリ側と向きが逆に見えます。録画開始 /
 停止のアドレスは `/avatar/parameters/VRCStreamCam_Record` です。
 
-チャットボックス通知は、録画開始時と、**トレイ / 設定画面 / OSC からの
-手動停止時**に送信します。入力消失・空き容量不足・パイプラインエラー・
-解像度分割などの自動停止と、アプリ終了時は、録画状態 `false` の書き戻し
-だけを行い、チャットボックス通知は送りません。
-
 ```powershell
 # PowerShell から UDP で OSC Bool を送る例は scripts\acceptance-windows.ps1 を参照
 ```

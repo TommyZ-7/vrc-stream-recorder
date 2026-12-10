@@ -56,7 +56,6 @@ impl RealHarness {
         config.audio.mic_enabled = true;
         config.audio.track_layout = TrackLayout::One;
         config.system.disk_threshold_gb = 1;
-        config.osc.chatbox = false;
         config.osc.enabled = false;
 
         let deps = ControllerDeps {
@@ -88,7 +87,6 @@ impl RealHarness {
         for effect in &effects {
             match effect {
                 SideEffect::OscRecord(on) => self.osc.set_record(*on),
-                SideEffect::Chatbox(message) => self.osc.chatbox(message),
                 SideEffect::Notify(notification) => self.notifier.notify(notification),
                 _ => {}
             }

@@ -35,9 +35,6 @@
 "notify.update_failed" = "アップデートに失敗しました（{detail}）"
 "notify.update_applying" = "アップデート {version} を適用して再起動します"
 
-"chatbox.start" = "録画を開始しました"
-"chatbox.stop" = "録画を停止しました"
-
 "error.video_unavailable" = "映像入力が見つかりません"
 "error.video_hdr_unsupported" = "HDR 映像には対応していません"
 "error.video_resolution" = "この解像度には対応していません"
@@ -131,7 +128,6 @@
 "settings.osc.mic_param" = "マイクパラメーター"
 "settings.osc.vrchat_audio_param" = "VRChat 音声パラメーター"
 "settings.osc.vrchat_audio_source_param" = "VRChat 音声取得先パラメーター"
-"settings.osc.chatbox" = "チャットボックス通知を送信"
 "settings.osc.note" = "アプリは 9000 番へ送信し、9001 番で受信します。"
 
 "settings.system.disk_threshold" = "空き容量が次の値を下回ったら録画を停止"

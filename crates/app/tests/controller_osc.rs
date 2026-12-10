@@ -170,16 +170,6 @@ fn count_osc_record(effects: &[SideEffect], expected: bool) -> usize {
         .count()
 }
 
-fn chatbox_messages(effects: &[SideEffect]) -> Vec<&str> {
-    effects
-        .iter()
-        .filter_map(|effect| match effect {
-            SideEffect::Chatbox(message) => Some(message.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn osc_record_starts_and_stops_with_a_single_write_back() {
     let mut h = TestHarness::new();
@@ -187,9 +177,12 @@ fn osc_record_starts_and_stops_with_a_single_write_back() {
     let effects = h.handle(Command::Osc(OscEvent::Record(true)));
     assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
     assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(
+        effects,
+        vec![SideEffect::OscRecord(true), SideEffect::SnapshotChanged]
+    );
     assert_eq!(count_osc_record(&effects, true), 1);
     assert_eq!(count_osc_record(&effects, false), 0);
-    assert_eq!(chatbox_messages(&effects), vec!["録画を開始しました"]);
 
     let effects = h.handle(Command::Osc(OscEvent::Record(true)));
     assert_eq!(
@@ -203,8 +196,11 @@ fn osc_record_starts_and_stops_with_a_single_write_back() {
     assert!(matches!(h.controller.snapshot().state, State::Idle));
     assert_eq!(h.engine.stop_calls(), 1);
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::Osc));
+    assert_eq!(
+        effects,
+        vec![SideEffect::OscRecord(false), SideEffect::SnapshotChanged]
+    );
     assert_eq!(count_osc_record(&effects, false), 1);
-    assert_eq!(chatbox_messages(&effects), vec!["録画を停止しました"]);
 
     let effects = h.handle(Command::Osc(OscEvent::Record(false)));
     assert!(effects.is_empty(), "duplicate false must be silent");

@@ -106,13 +106,10 @@ pub trait Notifier: Send + Sync {
     fn notify(&self, n: &Notification);
 }
 
-/// Sends recording state and chatbox messages to VRChat over OSC.
+/// Sends recording state to VRChat over OSC.
 pub trait OscSink: Send + Sync {
     /// Set VRChat's record toggle to `on`.
     fn set_record(&self, on: bool);
-
-    /// Show `message` in VRChat's chatbox.
-    fn chatbox(&self, message: &str);
 }
 
 /// Wall-clock-independent time source.

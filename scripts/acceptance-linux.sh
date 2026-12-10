@@ -209,7 +209,6 @@ track_layout = $tracks
 [osc]
 enabled = true
 listen_port = $osc_port
-chatbox = false
 
 [system]
 disk_threshold_gb = $threshold_gb

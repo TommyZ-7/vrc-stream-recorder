@@ -76,8 +76,6 @@ pub enum SideEffect {
     Notify(Notification),
     /// Set VRChat's OSC record toggle.
     OscRecord(bool),
-    /// Send a message to VRChat's chatbox.
-    Chatbox(String),
     /// The controller persisted a new configuration and the shell may reload
     /// the file.
     ConfigSaved,
@@ -297,12 +295,7 @@ impl Controller {
                     session.plan.bitrate_kbps,
                 );
 
-                let mut effects = vec![SideEffect::OscRecord(true)];
-                if self.config.osc.chatbox {
-                    effects.push(SideEffect::Chatbox(self.localized("chatbox.start")));
-                }
-                effects.push(SideEffect::SnapshotChanged);
-                effects
+                vec![SideEffect::OscRecord(true), SideEffect::SnapshotChanged]
             }
             Err(err) => self.fail_start(err),
         }
@@ -503,11 +496,7 @@ impl Controller {
                     result.bytes,
                 );
 
-                let mut effects = vec![SideEffect::OscRecord(false)];
-                if origin_wants_chatbox(origin) && self.config.osc.chatbox {
-                    effects.push(SideEffect::Chatbox(self.localized("chatbox.stop")));
-                }
-                effects.push(SideEffect::SnapshotChanged);
+                let mut effects = vec![SideEffect::OscRecord(false), SideEffect::SnapshotChanged];
 
                 if origin != StopOrigin::AppExit {
                     if let Some(info) = self.queued_update.take() {
@@ -1223,11 +1212,6 @@ fn stop_reason(origin: StopOrigin) -> StopReason {
     }
 }
 
-/// Whether a stop from `origin` should announce itself in VRChat's chatbox.
-fn origin_wants_chatbox(origin: StopOrigin) -> bool {
-    matches!(origin, StopOrigin::Tray | StopOrigin::Osc | StopOrigin::Ui)
-}
-
 /// Platform the recording pipeline runs on.
 fn host_platform() -> Platform {
     if cfg!(target_os = "windows") {
@@ -1244,8 +1228,8 @@ mod tests {
     #[test]
     fn auto_language_uses_the_os_locale() {
         assert_eq!(
-            localized_text(Language::Auto, Some("ja_JP.UTF-8"), "chatbox.start"),
-            "録画を開始しました"
+            localized_text(Language::Auto, Some("ja_JP.UTF-8"), "tray.idle"),
+            "待機中"
         );
     }
 

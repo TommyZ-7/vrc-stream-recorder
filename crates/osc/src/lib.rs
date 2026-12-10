@@ -5,7 +5,7 @@
 //! The service receives parameter updates on the configured listen port,
 //! applies an initial grace period and edge detection, and forwards changes to
 //! the application as [`OscEvent`]s. The same service writes the recording
-//! toggle and chatbox messages back to VRChat's OSC input port.
+//! toggle back to VRChat's OSC input port.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,8 +99,6 @@ pub enum OscError {
 
 /// Prefix used by VRChat avatar parameters.
 const PARAMETER_PREFIX: &str = "/avatar/parameters/";
-/// VRChat's chatbox input address.
-const CHATBOX_ADDRESS: &str = "/chatbox/input";
 /// Time to wait for a packet before checking the stop flag.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Backoff after an unexpected receive error so a persistent failure does not
@@ -369,23 +367,6 @@ impl OscService {
         let _ = self.send_packet(&packet);
     }
 
-    /// Send a chatbox message when the chatbox is enabled.
-    pub fn chatbox(&self, message: &str) {
-        if !self.config.enabled || !self.config.chatbox {
-            return;
-        }
-
-        let packet = OscPacket::Message(OscMessage {
-            addr: CHATBOX_ADDRESS.to_string(),
-            args: vec![
-                OscType::String(message.to_string()),
-                OscType::Bool(true),
-                OscType::Bool(false),
-            ],
-        });
-        let _ = self.send_packet(&packet);
-    }
-
     /// Encode and send one packet on the shared sender socket.
     fn send_packet(&self, packet: &OscPacket) -> Result<(), OscError> {
         let bytes = rosc::encoder::encode(packet)?;
@@ -529,7 +510,6 @@ mod tests {
         OscConfig {
             enabled: true,
             listen_port: 0,
-            chatbox: true,
             ..OscConfig::default()
         }
     }
@@ -913,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn write_back_sends_record_parameter_and_chatbox() {
+    fn write_back_sends_record_parameter() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (tx, _rx) = unbounded();
         let mut config = test_config();
@@ -930,46 +910,6 @@ mod tests {
         let (addr, args) = message_addr_and_args(receive_packet(&receiver));
         assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
         assert_eq!(args, vec![OscType::Bool(false)]);
-
-        service.chatbox("hello VRChat");
-        let (addr, args) = message_addr_and_args(receive_packet(&receiver));
-        assert_eq!(addr, "/chatbox/input");
-        assert_eq!(
-            args,
-            vec![
-                OscType::String("hello VRChat".into()),
-                OscType::Bool(true),
-                OscType::Bool(false),
-            ]
-        );
-
-        service.shutdown();
-    }
-
-    #[test]
-    fn chatbox_is_silent_when_disabled() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_millis(150)))
-            .unwrap();
-        let (tx, _rx) = unbounded();
-        let mut config = test_config();
-        config.chatbox = false;
-        config.vrchat_input_port = receiver.local_addr().unwrap().port();
-        let service =
-            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
-
-        service.chatbox("must not be sent");
-        let mut buffer = [0_u8; 512];
-        assert!(
-            receiver.recv_from(&mut buffer).is_err(),
-            "chatbox must stay silent when disabled"
-        );
-
-        // Other write-back still works.
-        service.set_record(true);
-        let (addr, _) = message_addr_and_args(receive_packet(&receiver));
-        assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
 
         service.shutdown();
     }
@@ -988,7 +928,6 @@ mod tests {
             OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
 
         service.set_record(true);
-        service.chatbox("must not be sent");
         let mut buffer = [0_u8; 512];
         assert!(receiver.recv_from(&mut buffer).is_err());
 

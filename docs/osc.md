@@ -10,7 +10,7 @@ VRChat の既定に合わせ、アプリは次の向きで通信します。
 | 方向 | 既定ポート | 用途 |
 |---|---:|---|
 | VRChat → アプリ | **9001** | アプリが VRChat のパラメータ変更を受信 |
-| アプリ → VRChat | **9000** | アプリが録画状態とチャットボックスを送信 |
+| アプリ → VRChat | **9000** | アプリが録画状態を送信 |
 
 要件書 §10.1 には「受信 9000 / 送信 9001」とありますが、これは VRChat の
 既定と逆です。本アプリは VRChat の実際の既定（VRChat が 9000 で受信し、
@@ -28,7 +28,6 @@ record_param = "VRCStreamCam_Record"
 mic_param = "VRCStreamCam_Mic"
 vrchat_audio_param = "VRCStreamCam_VRChatAudio"
 vrchat_audio_source_param = "VRCStreamCam_SystemAudio"
-chatbox = true
 ```
 
 送受信ポートは同じ値にできません。変更後は設定を保存してください。アプリは
@@ -110,24 +109,7 @@ UDP のため書き戻しはベストエフォートです。VRChat が起動し
   設定を変更し、録画中の切り替えは次の録画から反映されます。OSC からの変更は
   `config.toml` に保存され、設定画面にも反映されます。
 
-## 6. チャットボックス
-
-`osc.chatbox = true`（既定）のとき、録画開始と、**トレイ / 設定画面 / OSC
-からの手動停止**を VRChat のチャットボックスへ送信します。
-
-- 送信先は `/chatbox/input`
-- 引数は `[メッセージ, true, false]`（即時表示、通知音なし）
-- メッセージは UI 言語（日本語 / 英語）に従います
-- エラー通知はチャットボックスではなくトレイ通知です
-- `osc.chatbox = false` で無効にできます
-
-自動停止（入力消失・空き容量不足・パイプラインエラー・解像度分割）とアプリ
-終了時は、チャットボックスへメッセージを送りません。録画状態の書き戻し
-(`false`) だけを行います。
-
-VRChat 側でチャットボックスが無効な場合、メッセージは表示されません。
-
-## 7. `oscsend` の例
+## 6. `oscsend` の例
 
 `oscsend` は liblo のツールです。Ubuntu では `liblo-tools`、Arch では `liblo`
 を入れてください。
@@ -169,7 +151,7 @@ oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_Record i 1
 `oscsend` の送信先はアプリの受信ポート（既定 9001）です。VRChat の受信
 ポート 9000 ではありません。
 
-## 8. トラブルシューティング
+## 7. トラブルシューティング
 
 - **アプリに届かない**: アプリの `listen_port`（既定 9001）へ送っているか、
   OSC が有効かを確認します。`ss -lunp | grep 9001` で待受を確認できます。
