@@ -23,12 +23,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError as SetupRecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{
+    Receiver as ChunkReceiver, RecvTimeoutError as ChunkRecvTimeoutError, Sender as PoolSender,
+    TrySendError as ChunkTrySendError,
+};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -75,6 +79,19 @@ const WAIT_STEP: Duration = Duration::from_millis(20);
 
 /// Buffers kept between the realtime callback and the GStreamer pusher.
 const QUEUE_CAPACITY: usize = 64;
+
+/// Preallocated buffers shared by the realtime callback and the pusher.
+///
+/// Keeping one spare buffer per queue slot means a queue that fills up does
+/// not immediately exhaust the pool: the callback drops instead of allocating.
+const BUFFER_POOL_CAPACITY: usize = QUEUE_CAPACITY;
+
+/// Capacity of a pooled buffer in bytes.
+///
+/// 64 KiB holds 8192 stereo F32 frames, the usual PipeWire maximum quantum.
+/// A larger buffer is dropped and counted instead of reallocating on the
+/// realtime thread.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Maximum time Drop waits for the PipeWire capture thread.
 ///
@@ -408,12 +425,72 @@ struct CapturedChunk {
     pts: u64,
 }
 
-/// Producer-side state for the capture stream callbacks.
+/// Producer-side state for the realtime capture callback.
+///
+/// The callback runs on PipeWire's realtime thread, so this type deliberately
+/// contains no GStreamer object: querying `appsrc.current_state()` would take
+/// the GObject lock and a blocking send would park the audio thread. Buffers
+/// come from a prefilled pool and travel over a lock-free bounded channel; the
+/// pusher owns the `appsrc` and all state checks.
 struct CaptureData {
-    queue: SyncSender<CapturedChunk>,
-    appsrc: gst_app::AppSrc,
+    queue: crossbeam_channel::Sender<CapturedChunk>,
+    pool: ChunkReceiver<Vec<u8>>,
+    pool_return: PoolSender<Vec<u8>>,
+    ready: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
     format: spa::param::audio::AudioInfoRaw,
     sample_count: u64,
+}
+
+impl CaptureData {
+    /// Copy one block into a pooled buffer and queue it, or drop it.
+    ///
+    /// Only `fill` touches the sample memory, and it runs before the send, so
+    /// the realtime path performs one memcpy plus non-blocking channel
+    /// operations. Pool exhaustion, a full queue, and a not-yet-ready pipeline
+    /// all drop the block and bump the diagnostic counter.
+    fn try_enqueue(&mut self, len: usize, frames: u64, pts: u64, fill: impl FnOnce(&mut [u8])) {
+        if len == 0 {
+            return;
+        }
+        if !self.ready.load(Ordering::Acquire) {
+            self.note_drop();
+            return;
+        }
+
+        let Ok(mut samples) = self.pool.try_recv() else {
+            // The pusher has not returned a buffer yet: drop instead of
+            // allocating on the realtime thread.
+            self.note_drop();
+            return;
+        };
+
+        if len > samples.capacity() {
+            self.note_drop();
+            let _ = self.pool_return.try_send(samples);
+            return;
+        }
+
+        samples.resize(len, 0);
+        fill(&mut samples);
+
+        let chunk = CapturedChunk {
+            samples,
+            frames,
+            pts,
+        };
+        if let Err(error) = self.queue.try_send(chunk) {
+            let chunk = match error {
+                ChunkTrySendError::Full(chunk) | ChunkTrySendError::Disconnected(chunk) => chunk,
+            };
+            let _ = self.pool_return.try_send(chunk.samples);
+            self.note_drop();
+        }
+    }
+
+    fn note_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -526,6 +603,7 @@ pub struct PipeWireAppCapture {
     thread: Option<JoinHandle<()>>,
     pusher: Option<Pusher>,
     shutdown: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl PipeWireAppCapture {
@@ -541,16 +619,36 @@ impl PipeWireAppCapture {
         ensure_gst()?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
         let (stop_tx, stop_rx) = pw::channel::channel::<()>();
         let (setup_tx, setup_rx) = mpsc::sync_channel::<Result<(), StartError>>(1);
-        let (queue_tx, queue_rx) = mpsc::sync_channel::<CapturedChunk>(QUEUE_CAPACITY);
+        let (queue_tx, queue_rx) = crossbeam_channel::bounded::<CapturedChunk>(QUEUE_CAPACITY);
+        let (pool_tx, pool_rx) = buffer_pool();
         let failure = CaptureFailure::new(appsrc.clone(), stop_tx.clone(), Arc::clone(&shutdown));
 
-        let mut pusher = Pusher::spawn(appsrc.clone(), queue_rx, failure.clone())?;
+        let mut pusher = Pusher::spawn(
+            appsrc,
+            queue_rx,
+            pool_tx.clone(),
+            Arc::clone(&ready),
+            failure.clone(),
+        )?;
+        let thread_dropped = Arc::clone(&dropped);
         let thread = match thread::Builder::new()
             .name("vrchat-audio-pw".to_owned())
             .spawn(move || {
-                capture_thread(node, appsrc, queue_tx, failure, stop_rx, setup_tx);
+                capture_thread(
+                    node,
+                    queue_tx,
+                    pool_rx,
+                    pool_tx,
+                    ready,
+                    thread_dropped,
+                    failure,
+                    stop_rx,
+                    setup_tx,
+                );
             }) {
             Ok(thread) => thread,
             Err(err) => {
@@ -567,6 +665,7 @@ impl PipeWireAppCapture {
                 thread: Some(thread),
                 pusher: Some(pusher),
                 shutdown,
+                dropped,
             }),
             Ok(Err(err)) => {
                 shutdown.store(true, Ordering::Release);
@@ -574,7 +673,7 @@ impl PipeWireAppCapture {
                 stop_capture(&stop_tx, thread);
                 Err(err)
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(SetupRecvTimeoutError::Timeout) => {
                 shutdown.store(true, Ordering::Release);
                 pusher.stop();
                 stop_capture(&stop_tx, thread);
@@ -582,7 +681,7 @@ impl PipeWireAppCapture {
                     "timed out after {START_TIMEOUT:?} setting up VRChat audio capture"
                 )))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(SetupRecvTimeoutError::Disconnected) => {
                 shutdown.store(true, Ordering::Release);
                 pusher.stop();
                 stop_capture(&stop_tx, thread);
@@ -611,6 +710,11 @@ impl Drop for PipeWireAppCapture {
         }
         if let Some(mut pusher) = self.pusher.take() {
             pusher.stop();
+        }
+
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
+            log::debug!("VRChat audio capture dropped {dropped} buffer(s)");
         }
     }
 }
@@ -643,26 +747,50 @@ fn join_bounded(handle: JoinHandle<()>, timeout: Duration, description: &str) ->
     }
 }
 
+/// Create the prefilled buffer pool shared by the realtime callback and pusher.
+fn buffer_pool() -> (PoolSender<Vec<u8>>, ChunkReceiver<Vec<u8>>) {
+    let (pool_tx, pool_rx) = crossbeam_channel::bounded(BUFFER_POOL_CAPACITY);
+    for _ in 0..BUFFER_POOL_CAPACITY {
+        pool_tx
+            .try_send(Vec::with_capacity(MAX_CAPTURE_BYTES))
+            .expect("a fresh pool channel has room for every buffer");
+    }
+    (pool_tx, pool_rx)
+}
+
 /// GStreamer pusher that drains captured buffers off the realtime thread.
 struct Pusher {
     appsrc: gst_app::AppSrc,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Pusher {
     fn spawn(
         appsrc: gst_app::AppSrc,
-        queue: Receiver<CapturedChunk>,
+        queue: ChunkReceiver<CapturedChunk>,
+        pool_return: PoolSender<Vec<u8>>,
+        ready: Arc<AtomicBool>,
         failure: CaptureFailure,
     ) -> Result<Self, StartError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = stopped.clone();
         let thread_appsrc = appsrc.clone();
+        let thread_ready = Arc::clone(&ready);
 
         let thread = thread::Builder::new()
             .name("vrchat-audio-push".to_owned())
-            .spawn(move || push_loop(thread_appsrc, queue, failure, thread_stopped))
+            .spawn(move || {
+                push_loop(
+                    thread_appsrc,
+                    queue,
+                    pool_return,
+                    failure,
+                    thread_stopped,
+                    thread_ready,
+                )
+            })
             .map_err(|err| {
                 unavailable(format!(
                     "failed to spawn the VRChat audio pusher thread: {err}"
@@ -672,6 +800,7 @@ impl Pusher {
         Ok(Self {
             appsrc,
             stop: stopped,
+            ready,
             thread: Some(thread),
         })
     }
@@ -679,6 +808,7 @@ impl Pusher {
     /// Mark the pusher as stopping and unblock a pending `push_buffer`.
     fn begin_shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
         let _ = self.appsrc.end_of_stream();
     }
 
@@ -698,6 +828,10 @@ impl Drop for Pusher {
 
 /// Drain captured chunks into the live `appsrc`.
 ///
+/// This is the non-realtime owner of the `appsrc`: it checks the pipeline
+/// state, publishes the resulting readiness flag for the capture callback, and
+/// returns every pooled buffer after copying it into a GStreamer buffer.
+///
 /// Buffers that arrive before the recording pipeline reaches PAUSED are
 /// dropped on purpose: `appsrc` has `block=true`, so pushing while the engine
 /// is still assembling the pipeline would stall this thread. PTS is rebased
@@ -705,24 +839,40 @@ impl Drop for Pusher {
 /// delay does not become a constant audio offset.
 fn push_loop(
     appsrc: gst_app::AppSrc,
-    queue: Receiver<CapturedChunk>,
+    queue: ChunkReceiver<CapturedChunk>,
+    pool_return: PoolSender<Vec<u8>>,
     failure: CaptureFailure,
     stopped: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
 ) {
     let mut failures = 0u32;
     let mut base_pts = None;
+    let mut pipeline_ready = false;
 
     loop {
+        let now_ready = appsrc.current_state() >= gst::State::Paused;
+        if now_ready != pipeline_ready {
+            pipeline_ready = now_ready;
+            ready.store(now_ready, Ordering::Release);
+        }
+
         match queue.recv_timeout(WAIT_STEP) {
             Ok(chunk) => {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                if appsrc.current_state() < gst::State::Paused {
+                if !pipeline_ready {
+                    let _ = pool_return.try_send(chunk.samples);
                     continue;
                 }
 
-                let mut buffer = gst::Buffer::from_mut_slice(chunk.samples);
+                // Copy into a fresh GstBuffer so the pooled Vec can go back
+                // to the realtime producer. The copy happens here, never on
+                // the PipeWire thread.
+                let Some(mut buffer) = copy_to_gst_buffer(&chunk.samples) else {
+                    failure.fail("failed to allocate a GStreamer audio buffer");
+                    break;
+                };
                 if let Some(buffer) = buffer.get_mut() {
                     buffer.set_pts(gst::ClockTime::from_nseconds(rebase_pts(
                         chunk.pts,
@@ -732,6 +882,7 @@ fn push_loop(
                         chunk.frames * 1_000_000_000 / u64::from(SAMPLE_RATE),
                     ));
                 }
+                let _ = pool_return.try_send(chunk.samples);
 
                 match appsrc.push_buffer(buffer) {
                     Ok(_) => failures = 0,
@@ -746,12 +897,12 @@ fn push_loop(
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(ChunkRecvTimeoutError::Timeout) => {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(ChunkRecvTimeoutError::Disconnected) => {
                 if !stopped.load(Ordering::Acquire) {
                     failure.fail("the PipeWire capture thread stopped unexpectedly");
                 }
@@ -759,6 +910,8 @@ fn push_loop(
             }
         }
     }
+
+    ready.store(false, Ordering::Release);
 }
 
 /// Rebase a captured PTS to the first buffer that actually reaches GStreamer.
@@ -767,14 +920,32 @@ fn rebase_pts(pts: u64, base: &mut Option<u64>) -> u64 {
     pts.saturating_sub(base)
 }
 
+/// Copy a pooled block into a writable GStreamer buffer.
+///
+/// Runs on the pusher thread. The copy is intentional: the pooled `Vec` must
+/// remain available to the realtime producer.
+fn copy_to_gst_buffer(samples: &[u8]) -> Option<gst::Buffer> {
+    let mut buffer = gst::Buffer::with_size(samples.len()).ok()?;
+    {
+        let buffer = buffer.get_mut()?;
+        let mut map = buffer.map_writable().ok()?;
+        map.copy_from_slice(samples);
+    }
+    Some(buffer)
+}
+
 /// Capture-thread entry point.
+#[allow(clippy::too_many_arguments)]
 fn capture_thread(
     node: VrchatAudioNode,
-    appsrc: gst_app::AppSrc,
-    queue: SyncSender<CapturedChunk>,
+    queue: crossbeam_channel::Sender<CapturedChunk>,
+    pool: ChunkReceiver<Vec<u8>>,
+    pool_return: PoolSender<Vec<u8>>,
+    ready: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
     failure: CaptureFailure,
     stop_rx: pw::channel::Receiver<()>,
-    setup_tx: SyncSender<Result<(), StartError>>,
+    setup_tx: mpsc::SyncSender<Result<(), StartError>>,
 ) {
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(mainloop) => mainloop,
@@ -791,8 +962,18 @@ fn capture_thread(
         stop_rx.attach(mainloop.loop_(), move |_| stop_loop.quit())
     };
 
+    let data = CaptureData {
+        queue,
+        pool,
+        pool_return,
+        ready,
+        dropped,
+        format: spa::param::audio::AudioInfoRaw::new(),
+        sample_count: 0,
+    };
+
     let deadline = Instant::now() + SETUP_TIMEOUT;
-    match setup_session(&mainloop, &node, appsrc, queue, &failure, deadline) {
+    match setup_session(&mainloop, &node, data, &failure, deadline) {
         Ok(session) => {
             if failure.failed() {
                 let detail = failure
@@ -836,8 +1017,7 @@ struct CaptureSession {
 fn setup_session(
     mainloop: &pw::main_loop::MainLoopRc,
     node: &VrchatAudioNode,
-    appsrc: gst_app::AppSrc,
-    queue: SyncSender<CapturedChunk>,
+    data: CaptureData,
     failure: &CaptureFailure,
     deadline: Instant,
 ) -> Result<CaptureSession, StartError> {
@@ -1025,12 +1205,7 @@ fn setup_session(
         let state_failure = failure.clone();
 
         stream
-            .add_local_listener_with_user_data(CaptureData {
-                queue,
-                appsrc,
-                format: spa::param::audio::AudioInfoRaw::new(),
-                sample_count: 0,
-            })
+            .add_local_listener_with_user_data(data)
             .param_changed(|_stream, data, id, param| {
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
@@ -1126,13 +1301,17 @@ fn setup_session(
     })
 }
 
-/// Copy one PipeWire buffer into the queue for the GStreamer pusher.
+/// Copy one PipeWire buffer into the pool for the GStreamer pusher.
+///
+/// Runs on PipeWire's realtime thread: no allocation, no GObject access, and
+/// no blocking locks. The only work beyond walking the plane metadata is the
+/// single memcpy inside [`CaptureData::try_enqueue`].
 fn process_buffer(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
 
-    let mut samples = Vec::new();
+    let mut total = 0usize;
     for plane in buffer.datas_mut() {
         let offset = plane.chunk().offset() as usize;
         let size = plane.chunk().size() as usize;
@@ -1144,7 +1323,7 @@ fn process_buffer(stream: &pw::stream::Stream, data: &mut CaptureData) {
         };
         let end = offset.saturating_add(size).min(bytes.len());
         if offset < end {
-            samples.extend_from_slice(&bytes[offset..end]);
+            total += end - offset;
         }
     }
 
@@ -1154,7 +1333,7 @@ fn process_buffer(stream: &pw::stream::Stream, data: &mut CaptureData) {
         data.format.channels()
     };
     let frame_bytes = channels as usize * BYTES_PER_SAMPLE;
-    let frames = samples.len() / frame_bytes;
+    let frames = total / frame_bytes;
     if frames == 0 {
         return;
     }
@@ -1167,17 +1346,25 @@ fn process_buffer(stream: &pw::stream::Stream, data: &mut CaptureData) {
     let pts = data.sample_count * 1_000_000_000 / u64::from(rate);
     data.sample_count += frames as u64;
 
-    if data.appsrc.current_state() < gst::State::Paused {
-        return;
-    }
-
-    match data.queue.try_send(CapturedChunk {
-        samples,
-        frames: frames as u64,
-        pts,
-    }) {
-        Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
-    }
+    data.try_enqueue(total, frames as u64, pts, |samples| {
+        let mut written = 0usize;
+        for plane in buffer.datas_mut() {
+            let offset = plane.chunk().offset() as usize;
+            let size = plane.chunk().size() as usize;
+            if size == 0 {
+                continue;
+            }
+            let Some(bytes) = plane.data() else {
+                continue;
+            };
+            let end = offset.saturating_add(size).min(bytes.len());
+            if offset < end {
+                let len = end - offset;
+                samples[written..written + len].copy_from_slice(&bytes[offset..end]);
+                written += len;
+            }
+        }
+    });
 }
 
 /// Find port globals for `node_id` in `direction` (`in` or `out`).
@@ -1844,6 +2031,116 @@ mod tests {
             "bounded join blocked for {:?}",
             started.elapsed()
         );
+    }
+
+    struct CaptureHarness {
+        data: CaptureData,
+        queue: ChunkReceiver<CapturedChunk>,
+    }
+
+    fn capture_harness(
+        pool_buffers: usize,
+        queue_capacity: usize,
+        ready: bool,
+        buffer_capacity: usize,
+    ) -> CaptureHarness {
+        let (queue_tx, queue_rx) = crossbeam_channel::bounded(queue_capacity);
+        let (pool_tx, pool_rx) = crossbeam_channel::bounded(pool_buffers.max(1));
+        for _ in 0..pool_buffers {
+            pool_tx
+                .try_send(Vec::with_capacity(buffer_capacity))
+                .unwrap();
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+
+        CaptureHarness {
+            data: CaptureData {
+                queue: queue_tx,
+                pool: pool_rx,
+                pool_return: pool_tx,
+                ready: Arc::new(AtomicBool::new(ready)),
+                dropped,
+                format: spa::param::audio::AudioInfoRaw::new(),
+                sample_count: 0,
+            },
+            queue: queue_rx,
+        }
+    }
+
+    #[test]
+    fn realtime_enqueue_uses_a_preallocated_buffer() {
+        let mut harness = capture_harness(1, 2, true, 16);
+
+        harness.data.try_enqueue(4, 2, 100, |samples| {
+            samples.copy_from_slice(b"abcd");
+        });
+
+        let chunk = harness.queue.try_recv().unwrap();
+        assert_eq!(chunk.samples, b"abcd");
+        assert_eq!(chunk.samples.capacity(), 16, "buffer was reallocated");
+        assert_eq!(chunk.frames, 2);
+        assert_eq!(chunk.pts, 100);
+        assert_eq!(harness.data.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn realtime_enqueue_drops_when_the_pool_is_exhausted() {
+        let mut harness = capture_harness(1, 1, true, 16);
+
+        harness.data.try_enqueue(4, 2, 0, |samples| samples.fill(1));
+        harness.data.try_enqueue(4, 2, 0, |samples| samples.fill(2));
+
+        assert_eq!(harness.data.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(harness.queue.len(), 1);
+        assert_eq!(harness.queue.try_recv().unwrap().samples, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn realtime_enqueue_drops_before_the_pipeline_is_ready() {
+        let mut harness = capture_harness(1, 1, false, 16);
+
+        harness.data.try_enqueue(4, 2, 0, |samples| samples.fill(1));
+
+        assert_eq!(harness.data.dropped.load(Ordering::Relaxed), 1);
+        assert!(harness.queue.try_recv().is_err());
+        assert_eq!(harness.data.pool.len(), 1, "buffer was not returned");
+    }
+
+    #[test]
+    fn realtime_enqueue_returns_the_buffer_when_the_queue_is_full() {
+        let mut harness = capture_harness(2, 1, true, 16);
+
+        harness.data.try_enqueue(4, 2, 0, |samples| samples.fill(1));
+        harness.data.try_enqueue(4, 2, 0, |samples| samples.fill(2));
+
+        assert_eq!(harness.data.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(harness.queue.len(), 1);
+        assert_eq!(harness.data.pool.len(), 1, "full queue leaked a buffer");
+    }
+
+    #[test]
+    fn realtime_enqueue_drops_an_oversized_block_and_returns_the_buffer() {
+        let mut harness = capture_harness(1, 1, true, 8);
+
+        harness.data.try_enqueue(9, 1, 0, |samples| samples.fill(1));
+
+        assert_eq!(harness.data.dropped.load(Ordering::Relaxed), 1);
+        assert!(harness.queue.try_recv().is_err());
+        assert_eq!(
+            harness.data.pool.len(),
+            1,
+            "oversized block leaked a buffer"
+        );
+    }
+
+    #[test]
+    fn gst_buffer_copy_preserves_the_samples() {
+        gst::init().unwrap();
+
+        let buffer = copy_to_gst_buffer(b"abcd").unwrap();
+
+        let map = buffer.map_readable().unwrap();
+        assert_eq!(map.as_slice(), b"abcd");
     }
 
     #[test]
