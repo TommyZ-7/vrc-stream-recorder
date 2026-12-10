@@ -4336,6 +4336,7 @@ version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
@@ -4392,6 +4393,7 @@ dependencies = [
  "directories",
  "gstreamer",
  "gstreamer-video",
+ "log",
  "sysinfo",
  "vrc-core",
  "vrc-gstpipe",
@@ -4406,6 +4408,7 @@ version = "0.2.1"
 dependencies = [
  "cc",
  "gstreamer",
+ "tempfile",
 ]
 
 [[package]]

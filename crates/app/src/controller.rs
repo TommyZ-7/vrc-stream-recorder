@@ -30,7 +30,9 @@ use vrc_platform::{AppPaths, PlatformError, VideoInput, VideoInputInfo};
 use vrc_updater::UpdateInfo;
 
 use crate::commands::{Command, StartOrigin, StopOrigin};
-use crate::update::{self, UPDATE_CHECK_INTERVAL, UpdateBackend, next_check_delay};
+use crate::update::{
+    self, UPDATE_CHECK_INTERVAL, UpdateBackend, UpdateOutcome, UpdateService, next_check_delay,
+};
 
 /// Bytes in one GiB.
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -108,10 +110,14 @@ pub struct Controller {
     encoders: Vec<ResolvedEncoder>,
     last_frame_at: Option<Instant>,
     last_disk_check: Option<Instant>,
-    update: Option<Box<dyn UpdateBackend>>,
+    update: Option<UpdateService>,
     available_update: Option<UpdateInfo>,
     queued_update: Option<UpdateInfo>,
     queued_check: bool,
+    check_in_flight: bool,
+    apply_in_flight: bool,
+    rerun_manual_check: bool,
+    apply_after_check: bool,
     next_update_check: Option<Instant>,
     update_state_dir: PathBuf,
 }
@@ -146,10 +152,14 @@ impl Controller {
             encoders: Vec::new(),
             last_frame_at: None,
             last_disk_check: None,
-            update: deps.update,
+            update: deps.update.map(UpdateService::spawn),
             available_update: None,
             queued_update: None,
             queued_check: false,
+            check_in_flight: false,
+            apply_in_flight: false,
+            rerun_manual_check: false,
+            apply_after_check: false,
             next_update_check,
             update_state_dir,
         }
@@ -502,13 +512,12 @@ impl Controller {
                 if origin != StopOrigin::AppExit {
                     if let Some(info) = self.queued_update.take() {
                         log::info!("applying the update queued during recording");
-                        effects.extend(self.apply_update_info(info));
+                        effects.extend(self.start_apply(info));
                     } else if self.queued_check {
                         self.queued_check = false;
+                        self.apply_after_check = true;
+                        log::info!("checking for the update queued during recording");
                         effects.extend(self.check_update(true));
-                        if let Some(info) = self.available_update.clone() {
-                            effects.extend(self.apply_update_info(info));
-                        }
                     }
                 }
 
@@ -567,7 +576,8 @@ impl Controller {
     }
 
     fn tick(&mut self) -> Vec<SideEffect> {
-        let mut effects = self.maybe_auto_check();
+        let mut effects = self.poll_update();
+        effects.extend(self.maybe_auto_check());
 
         if !self.state.is_recording() {
             return effects;
@@ -680,7 +690,6 @@ impl Controller {
 
                 let info = video_input.probe()?;
                 let mut new_plan = plan.clone().with_source_size(info.width, info.height);
-                new_plan.started_at = chrono::Local::now();
                 let video = video_input.build_src(&info)?;
 
                 let vrchat_cfg = audio_source_config(
@@ -707,6 +716,9 @@ impl Controller {
                 };
                 let audio = build_audio_tracks(vrchat, mic, audio_plan.track_layout)?;
 
+                // Stamp the start only after every fallible preparation step
+                // succeeded, matching the normal start preflight.
+                new_plan.started_at = chrono::Local::now();
                 latest_info = Some(info);
                 Ok(StartRequest {
                     plan: new_plan,
@@ -832,10 +844,34 @@ impl Controller {
         }
     }
 
-    /// Check for an update. Automatic checks stay quiet on errors and when the
-    /// application is already current; manual checks report both.
+    /// Start an update check on the updater worker.
+    ///
+    /// Automatic checks stay quiet on errors and when the application is
+    /// already current; manual checks report both. Results arrive through
+    /// [`Controller::poll_update`] on the next tick, so this call never blocks
+    /// the controller worker on the network.
     fn check_update(&mut self, manual: bool) -> Vec<SideEffect> {
-        if self.update.is_none() {
+        let Some(service) = self.update.as_ref() else {
+            return if manual {
+                vec![SideEffect::Notify(Notification::Other(
+                    self.localized("notify.update_unavailable"),
+                ))]
+            } else {
+                Vec::new()
+            };
+        };
+
+        if self.check_in_flight {
+            if manual {
+                // Do not lose a user request that raced an automatic check.
+                self.rerun_manual_check = true;
+            }
+            log::info!("update check requested while one is already running");
+            return Vec::new();
+        }
+
+        if !service.check(manual) {
+            log::warn!("the updater worker is no longer available");
             return if manual {
                 vec![SideEffect::Notify(Notification::Other(
                     self.localized("notify.update_unavailable"),
@@ -845,123 +881,117 @@ impl Controller {
             };
         }
 
-        let result = self.update.as_mut().expect("checked above").check();
-        self.record_update_check();
+        self.check_in_flight = true;
+        if manual {
+            self.rerun_manual_check = false;
+            log::info!("manual update check started");
+        } else {
+            log::info!("automatic update check started");
+        }
+        Vec::new()
+    }
 
+    /// Poll completed updater jobs and turn them into shell effects.
+    fn poll_update(&mut self) -> Vec<SideEffect> {
+        let Some(service) = self.update.as_ref() else {
+            return Vec::new();
+        };
+
+        let mut outcomes = Vec::new();
+        while let Some(outcome) = service.try_next() {
+            outcomes.push(outcome);
+        }
+
+        let mut effects = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                UpdateOutcome::Check { manual, result } => {
+                    effects.extend(self.finish_check(manual, result));
+                }
+                UpdateOutcome::Apply { info, result } => {
+                    effects.extend(self.finish_apply(info, result));
+                }
+            }
+        }
+        effects
+    }
+
+    /// Handle one completed manifest check.
+    fn finish_check(
+        &mut self,
+        manual: bool,
+        result: Result<Option<UpdateInfo>, vrc_updater::UpdateError>,
+    ) -> Vec<SideEffect> {
+        self.check_in_flight = false;
+        self.record_update_check();
+        // A queued apply request turns even an automatic check into a
+        // user-visible result when no update exists.
+        let report = manual || self.apply_after_check;
+
+        let mut effects = Vec::new();
         match result {
             Ok(Some(info)) => {
                 let version = info.version.to_string();
                 log::info!("update available: {version}");
-                self.available_update = Some(info);
-                vec![
-                    SideEffect::Notify(Notification::Other(
-                        self.localized_tf("notify.update_available", &[("version", &version)]),
-                    )),
-                    SideEffect::SnapshotChanged,
-                ]
+                self.available_update = Some(info.clone());
+                effects.push(SideEffect::Notify(Notification::Other(
+                    self.localized_tf("notify.update_available", &[("version", &version)]),
+                )));
+                effects.push(SideEffect::SnapshotChanged);
+
+                if self.apply_after_check {
+                    self.apply_after_check = false;
+                    if matches!(&self.state, State::Idle | State::Error(_)) {
+                        effects.extend(self.start_apply(info));
+                    } else {
+                        log::info!("update still queued because the recorder became busy");
+                        self.queued_update = Some(info);
+                    }
+                }
             }
             Ok(None) => {
                 log::info!("update check: the application is current");
-                if manual {
-                    vec![
-                        SideEffect::Notify(Notification::Other(
-                            self.localized("notify.update_up_to_date"),
-                        )),
-                        SideEffect::SnapshotChanged,
-                    ]
-                } else {
-                    Vec::new()
+                self.available_update = None;
+                self.queued_update = None;
+                self.apply_after_check = false;
+                if report {
+                    effects.push(SideEffect::Notify(Notification::Other(
+                        self.localized("notify.update_up_to_date"),
+                    )));
+                    effects.push(SideEffect::SnapshotChanged);
                 }
             }
             Err(err) => {
                 log::warn!("update check failed: {err}");
-                if manual {
-                    vec![
-                        SideEffect::Notify(Notification::Other(self.localized_tf(
-                            "notify.update_check_failed",
-                            &[("detail", &err.to_string())],
-                        ))),
-                        SideEffect::SnapshotChanged,
-                    ]
-                } else {
-                    Vec::new()
+                self.available_update = None;
+                self.queued_update = None;
+                self.apply_after_check = false;
+                if report {
+                    effects.push(SideEffect::Notify(Notification::Other(self.localized_tf(
+                        "notify.update_check_failed",
+                        &[("detail", &err.to_string())],
+                    ))));
+                    effects.push(SideEffect::SnapshotChanged);
                 }
             }
         }
+
+        if self.rerun_manual_check {
+            self.rerun_manual_check = false;
+            effects.extend(self.check_update(true));
+        }
+        effects
     }
 
-    /// Handle an explicit apply request without ever interrupting a recording.
-    fn apply_update(&mut self) -> Vec<SideEffect> {
-        if self.update.is_none() {
-            return vec![SideEffect::Notify(Notification::Other(
-                self.localized("notify.update_unavailable"),
-            ))];
-        }
-
-        if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
-            return vec![SideEffect::Notify(Notification::Other(
-                self.localized("notify.update_busy"),
-            ))];
-        }
-
-        if self.state.is_recording() {
-            if self.available_update.is_none() {
-                // Resolve the update only after the recording stops so the
-                // controller never blocks an active pipeline on the network.
-                self.queued_check = true;
-                log::info!("update requested; checking after the recording stops");
-            } else {
-                self.queued_update = self.available_update.clone();
-            }
-            log::info!("update queued until the recording stops");
-            return vec![
-                SideEffect::Notify(Notification::Other(self.localized("notify.update_queued"))),
-                SideEffect::SnapshotChanged,
-            ];
-        }
-
-        let Some(info) = self.available_update.clone() else {
-            return vec![
-                SideEffect::Notify(Notification::Other(
-                    self.localized("notify.update_up_to_date"),
-                )),
-                SideEffect::SnapshotChanged,
-            ];
-        };
-        self.apply_update_info(info)
-    }
-
-    /// Download and apply one verified update, then quit so the new version can
-    /// run. The downloaded installer is removed on failure and after apply
-    /// unless the portable helper owns it.
-    fn apply_update_info(&mut self, info: UpdateInfo) -> Vec<SideEffect> {
-        let Some(backend) = self.update.as_mut() else {
-            return vec![SideEffect::Notify(Notification::Other(
-                self.localized("notify.update_unavailable"),
-            ))];
-        };
-
+    /// Handle one completed download/apply job, then quit so the new version
+    /// can run.
+    fn finish_apply(
+        &mut self,
+        info: UpdateInfo,
+        result: Result<(), vrc_updater::UpdateError>,
+    ) -> Vec<SideEffect> {
+        self.apply_in_flight = false;
         let version = info.version.to_string();
-        log::info!("downloading update {version}");
-        let installer = match backend.download(&info) {
-            Ok(path) => path,
-            Err(err) => {
-                log::warn!("update download failed: {err}");
-                return vec![
-                    SideEffect::Notify(Notification::Other(
-                        self.localized_tf("notify.update_failed", &[("detail", &err.to_string())]),
-                    )),
-                    SideEffect::SnapshotChanged,
-                ];
-            }
-        };
-
-        log::info!("applying update {version}");
-        let removes_installer = backend.removes_installer_on_success();
-        let result = backend.apply(&info, &installer);
-        if result.is_err() || removes_installer {
-            let _ = std::fs::remove_file(&installer);
-        }
 
         match result {
             Ok(()) => {
@@ -985,6 +1015,84 @@ impl Controller {
                 ]
             }
         }
+    }
+
+    /// Handle an explicit apply request without ever interrupting a recording.
+    fn apply_update(&mut self) -> Vec<SideEffect> {
+        if self.update.is_none() {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_unavailable"),
+            ))];
+        }
+
+        if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_busy"),
+            ))];
+        }
+
+        if self.apply_in_flight {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_busy"),
+            ))];
+        }
+
+        if self.state.is_recording() {
+            if self.available_update.is_none() {
+                // Resolve the update only after the recording stops so the
+                // controller never blocks an active pipeline on the network.
+                self.queued_check = true;
+                log::info!("update requested; checking after the recording stops");
+            } else {
+                self.queued_update = self.available_update.clone();
+            }
+            log::info!("update queued until the recording stops");
+            return vec![
+                SideEffect::Notify(Notification::Other(self.localized("notify.update_queued"))),
+                SideEffect::SnapshotChanged,
+            ];
+        }
+
+        if self.check_in_flight {
+            // The updater worker serializes jobs; asking to apply while the
+            // manifest is still being checked would either apply stale data or
+            // silently queue behind it, so report busy instead.
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_busy"),
+            ))];
+        }
+
+        let Some(info) = self.available_update.clone() else {
+            return vec![
+                SideEffect::Notify(Notification::Other(
+                    self.localized("notify.update_up_to_date"),
+                )),
+                SideEffect::SnapshotChanged,
+            ];
+        };
+        self.start_apply(info)
+    }
+
+    /// Submit a download/apply job to the updater worker.
+    fn start_apply(&mut self, info: UpdateInfo) -> Vec<SideEffect> {
+        let Some(service) = self.update.as_ref() else {
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_unavailable"),
+            ))];
+        };
+
+        let version = info.version.to_string();
+        if !service.apply(info) {
+            log::warn!("the updater worker is no longer available");
+            return vec![SideEffect::Notify(Notification::Other(
+                self.localized("notify.update_unavailable"),
+            ))];
+        }
+
+        self.apply_in_flight = true;
+        self.queued_update = None;
+        log::info!("downloading and applying update {version}");
+        Vec::new()
     }
 
     /// Run the automatic 10-second/24-hour schedule from [`Command::Tick`].
