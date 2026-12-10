@@ -20,13 +20,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use vrc_core::config::{Config, ConfigError, Language, OscConfig};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{AppSnapshot, State};
 use vrc_diagnostics::Diagnostics;
 use vrc_ipc::{IpcListener, IpcMessage};
-use vrc_osc::{OscError, OscEvent, OscService};
+use vrc_osc::{OscError, OscEvent, OscInitialState, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
 use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel};
@@ -56,6 +56,24 @@ const IPC_SHOW_COALESCE: Duration = Duration::from_millis(500);
 
 /// Maximum time shutdown waits for the remote effects dispatcher.
 const REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval for the shell event loop when no OSC retry is pending.
+const EVENT_LOOP_POLL: Duration = Duration::from_millis(250);
+
+/// Cadence of the tray watcher's elapsed-time refresh.
+const TRAY_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum time shutdown waits for the tray watcher thread.
+const TRAY_WATCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Maximum time shutdown waits for the tray command bridge.
+const TRAY_BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// First retry delay after an OSC bind failure.
+const OSC_RETRY_INITIAL: Duration = Duration::from_secs(1);
+
+/// Maximum retry delay for a persistent OSC bind failure.
+const OSC_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Startup flags accepted by the application binary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -310,24 +328,46 @@ pub fn spawn_controller_with_remote(
             let quit = effects
                 .iter()
                 .any(|effect| matches!(effect, SideEffect::Quit));
+            let had_effects = !effects.is_empty();
+            // A tray Quit can arrive while eframe blocks the shell main thread
+            // inside the settings window. Close that window from the worker so
+            // the queued Quit effect is actually processed.
+            if quit {
+                vrc_ui::request_close(&ui_context);
+            }
             let (local, remote) = partition_effects(effects);
             if !remote.is_empty() && remote_tx.send(remote).is_err() {
                 log::warn!("remote effects channel closed; dropping effects");
             }
 
             let updated = controller.snapshot();
-            *snapshot
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
+            let changed = store_snapshot(&snapshot, &updated);
             if !local.is_empty() {
                 let _ = events.send(ShellEvent::Effects(local));
             }
-            let _ = events.send(ShellEvent::Snapshot(updated));
+            // The settings window reads the shared snapshot directly. Only
+            // publish an event when a command produced effects or the state
+            // actually changed, so idle ticks cannot grow the shell queue.
+            if changed || had_effects {
+                let _ = events.send(ShellEvent::Snapshot(updated));
+            }
             if quit {
                 break;
             }
         }
     })
+}
+
+/// Store `updated` in the shared slot and report whether it changed.
+fn store_snapshot(snapshot: &Arc<RwLock<AppSnapshot>>, updated: &AppSnapshot) -> bool {
+    let mut shared = snapshot
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *shared == *updated {
+        return false;
+    }
+    *shared = updated.clone();
+    true
 }
 
 /// Publish one snapshot to the shared slot and the shell channel.
@@ -336,9 +376,7 @@ fn publish_snapshot(
     events: &Sender<ShellEvent>,
     updated: AppSnapshot,
 ) {
-    *snapshot
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
+    store_snapshot(snapshot, &updated);
     let _ = events.send(ShellEvent::Snapshot(updated));
 }
 
@@ -451,11 +489,14 @@ pub fn spawn_controller(
             let quit = effects
                 .iter()
                 .any(|effect| matches!(effect, SideEffect::Quit));
-            *snapshot
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated.clone();
-            let _ = events.send(ShellEvent::Effects(effects));
-            let _ = events.send(ShellEvent::Snapshot(updated));
+            let had_effects = !effects.is_empty();
+            let changed = store_snapshot(&snapshot, &updated);
+            if had_effects {
+                let _ = events.send(ShellEvent::Effects(effects));
+            }
+            if changed || had_effects {
+                let _ = events.send(ShellEvent::Snapshot(updated));
+            }
             if quit {
                 break;
             }
@@ -476,6 +517,85 @@ pub fn map_tray_command(command: TrayCommand) -> Command {
         TrayCommand::OpenFolder => Command::OpenOutputFolder,
         TrayCommand::CheckUpdate => Command::CheckUpdate,
         TrayCommand::Quit => Command::Quit,
+    }
+}
+
+/// Spawn the tray watcher thread.
+///
+/// The shell main thread can be blocked inside eframe while the settings
+/// window is open. The watcher reads the shared snapshot and locale directly
+/// and applies coalesced model updates to a `Send + Sync` tray backend, so the
+/// tray never goes stale and a burst of snapshots cannot grow a queue.
+fn spawn_tray_watcher(
+    tray: Arc<dyn TrayBackend>,
+    snapshot: Arc<RwLock<AppSnapshot>>,
+    i18n: Arc<RwLock<I18n>>,
+    stop: Arc<AtomicBool>,
+) -> (Sender<()>, JoinHandle<()>) {
+    // Capacity one is intentional: extra wakeups are redundant because the
+    // watcher always reads the latest shared snapshot.
+    let (wake, wake_rx) = bounded::<()>(1);
+    let handle = thread::Builder::new()
+        .name("vrc-tray-watcher".to_owned())
+        .spawn(move || {
+            let mut last_model: Option<TrayModel> = None;
+            let mut last_refresh = Instant::now();
+
+            while !stop.load(Ordering::SeqCst) {
+                let timeout = if last_model.is_none() {
+                    Duration::ZERO
+                } else {
+                    TRAY_WATCH_INTERVAL.saturating_sub(last_refresh.elapsed())
+                };
+                match wake_rx.recv_timeout(timeout) {
+                    Ok(()) => {
+                        // Collapse a burst before reading the shared state.
+                        while wake_rx.try_recv().is_ok() {}
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let model = {
+                    let snapshot = snapshot
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let i18n = i18n.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tray_model(&snapshot, &i18n)
+                };
+
+                if last_model.as_ref() != Some(&model) {
+                    tray.set_model(model.clone());
+                    last_model = Some(model);
+                }
+                // Refresh once per second even when nothing changed so an
+                // active recording's elapsed time keeps ticking.
+                last_refresh = Instant::now();
+            }
+        })
+        .expect("failed to spawn the tray watcher");
+
+    (wake, handle)
+}
+
+/// Join `handle` for at most `timeout`; a stuck thread is detached.
+fn join_bounded(handle: &mut Option<JoinHandle<()>>, timeout: Duration, name: &str) {
+    let Some(thread) = handle.take() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !thread.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if thread.is_finished() {
+        if thread.join().is_err() {
+            log::warn!("{name} thread panicked during shutdown");
+        }
+    } else {
+        log::warn!("{name} thread did not stop within {timeout:?}; detaching it");
     }
 }
 
@@ -561,8 +681,12 @@ pub struct Shell {
     ipc: Option<IpcListener>,
     commands: Sender<Command>,
     snapshot: Arc<RwLock<AppSnapshot>>,
-    tray: Option<Box<dyn TrayBackend>>,
+    tray: Option<Arc<dyn TrayBackend>>,
     tray_rx: Option<Receiver<TrayCommand>>,
+    tray_wake: Option<Sender<()>>,
+    tray_watcher: Option<JoinHandle<()>>,
+    tray_watch_stop: Arc<AtomicBool>,
+    tray_bridge_stop: Arc<AtomicBool>,
     effects_rx: Receiver<ShellEvent>,
     remote_tx: Option<Sender<Vec<SideEffect>>>,
     remote_rx: Option<Receiver<Vec<SideEffect>>>,
@@ -583,6 +707,8 @@ pub struct Shell {
     osc_tx: Option<Sender<OscEvent>>,
     osc_config: OscConfig,
     osc_startup_error: Option<OscError>,
+    osc_retry_at: Option<Instant>,
+    osc_retry_delay: Duration,
     first_run: bool,
     show_settings: bool,
     launched_by_autostart: bool,
@@ -615,6 +741,10 @@ impl Shell {
             snapshot,
             tray: None,
             tray_rx: Some(tray_rx),
+            tray_wake: None,
+            tray_watcher: None,
+            tray_watch_stop: Arc::new(AtomicBool::new(false)),
+            tray_bridge_stop: Arc::new(AtomicBool::new(false)),
             effects_rx,
             remote_tx: Some(remote_tx),
             remote_rx: Some(remote_rx),
@@ -635,6 +765,8 @@ impl Shell {
             osc_tx: None,
             osc_config,
             osc_startup_error: None,
+            osc_retry_at: None,
+            osc_retry_delay: OSC_RETRY_INITIAL,
             first_run,
             show_settings: false,
             launched_by_autostart: false,
@@ -673,6 +805,10 @@ impl Shell {
             snapshot: Arc::new(RwLock::new(AppSnapshot::default())),
             tray: None,
             tray_rx: Some(tray_rx),
+            tray_wake: None,
+            tray_watcher: None,
+            tray_watch_stop: Arc::new(AtomicBool::new(false)),
+            tray_bridge_stop: Arc::new(AtomicBool::new(false)),
             effects_rx,
             remote_tx: Some(remote_tx),
             remote_rx: Some(remote_rx),
@@ -693,6 +829,8 @@ impl Shell {
             osc_tx: None,
             osc_config,
             osc_startup_error: None,
+            osc_retry_at: None,
+            osc_retry_delay: OSC_RETRY_INITIAL,
             first_run,
             show_settings: false,
             launched_by_autostart: autostart,
@@ -723,7 +861,7 @@ impl Shell {
 
     /// Install the tray backend.
     pub fn with_tray(mut self, tray: Box<dyn TrayBackend>) -> Shell {
-        self.tray = Some(tray);
+        self.tray = Some(Arc::from(tray));
         self
     }
 
@@ -818,6 +956,7 @@ impl Shell {
         self.apply_autostart(self.config.system.autostart);
         self.refresh_tray_from_snapshot();
         self.notify_pending_osc_startup_error();
+        self.schedule_osc_retry_if_unavailable(Instant::now());
 
         if self.should_open_settings_on_start() {
             self.open_settings();
@@ -841,11 +980,22 @@ impl Shell {
             let _ =
                 spawn_ui_action_bridge(actions, self.commands.clone(), self.save_requested.clone());
         }
+        if let Some(tray) = self.tray.clone() {
+            let (wake, watcher) = spawn_tray_watcher(
+                tray,
+                self.snapshot.clone(),
+                self.i18n.clone(),
+                self.tray_watch_stop.clone(),
+            );
+            self.tray_wake = Some(wake);
+            self.tray_watcher = Some(watcher);
+        }
         if let Some(tray_rx) = self.tray_rx.take() {
-            self.tray_bridge = Some(spawn_tray_bridge(
+            self.tray_bridge = Some(spawn_tray_bridge_with_stop(
                 tray_rx,
                 self.commands.clone(),
                 self.focus_requested.clone(),
+                self.tray_bridge_stop.clone(),
             ));
         }
         let _ = spawn_tick(self.commands.clone());
@@ -856,12 +1006,21 @@ impl Shell {
 
     fn event_loop(&mut self) {
         while !self.quit {
-            match self.effects_rx.recv() {
+            let timeout = self
+                .osc_retry_at
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(EVENT_LOOP_POLL)
+                .min(EVENT_LOOP_POLL);
+            match self.effects_rx.recv_timeout(timeout) {
                 Ok(event) => self.handle_shell_event(event),
-                Err(_) => {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     log::warn!("controller channel closed; stopping the shell");
                     self.quit = true;
                 }
+            }
+            if !self.quit {
+                self.retry_osc_if_needed(Instant::now());
             }
         }
     }
@@ -901,40 +1060,22 @@ impl Shell {
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: AppSnapshot) {
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
-
-        let model = {
-            let i18n = self
-                .i18n
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tray_model(&snapshot, &i18n)
-        };
-        self.set_tray_model(model);
+    fn apply_snapshot(&mut self, _snapshot: AppSnapshot) {
+        // The controller already stores the latest snapshot in the shared
+        // slot. Writing a possibly older queued event here would regress it.
+        // The tray watcher reads the shared snapshot directly; the event is
+        // only a wake-up.
+        self.wake_tray_watcher();
     }
 
     fn refresh_tray_from_snapshot(&self) {
-        let model = {
-            let snapshot = self
-                .snapshot
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let i18n = self
-                .i18n
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tray_model(&snapshot, &i18n)
-        };
-        self.set_tray_model(model);
+        self.wake_tray_watcher();
     }
 
-    fn set_tray_model(&self, model: TrayModel) {
-        if let Some(tray) = &self.tray {
-            tray.set_model(model);
+    /// Wake the tray watcher; the bounded channel coalesces bursts.
+    fn wake_tray_watcher(&self) {
+        if let Some(wake) = &self.tray_wake {
+            let _ = wake.try_send(());
         }
     }
 
@@ -1143,27 +1284,29 @@ impl Shell {
         };
 
         if !self.config.osc.enabled {
+            self.disable_osc_while_recording();
             self.stop_osc_service();
             self.osc_config = self.config.osc.clone();
+            self.osc_retry_at = None;
             return;
         }
 
         let new_config = self.config.osc.clone();
         let old_config = self.osc_config.clone();
-        let source = self.config.audio.vrchat_system_audio;
         let same_listen_port = new_config.listen_port == old_config.listen_port;
         let old_service = self.current_osc();
 
         if same_listen_port && old_service.is_some() {
             self.stop_osc_service();
-            match OscService::start_with_source(new_config.clone(), tx.clone(), source) {
+            match self.start_osc(new_config.clone(), tx.clone()) {
                 Ok(service) => {
                     self.replace_osc(Some(service));
                     self.osc_config = new_config;
+                    self.clear_osc_retry();
                 }
                 Err(err) => {
                     self.notify_osc_error(&err);
-                    match OscService::start_with_source(old_config.clone(), tx, source) {
+                    match self.start_osc(old_config.clone(), tx) {
                         Ok(service) => {
                             log::info!("restored the previous OSC configuration");
                             self.replace_osc(Some(service));
@@ -1173,19 +1316,129 @@ impl Shell {
                             self.replace_osc(None);
                         }
                     }
+                    self.schedule_osc_retry(Instant::now());
                 }
             }
             return;
         }
 
-        match OscService::start_with_source(new_config.clone(), tx, source) {
+        match self.start_osc(new_config.clone(), tx) {
             Ok(service) => {
                 if let Some(old) = self.replace_osc(Some(service)) {
                     old.shutdown();
                 }
                 self.osc_config = new_config;
+                self.clear_osc_retry();
             }
-            Err(err) => self.notify_osc_error(&err),
+            Err(err) => {
+                self.notify_osc_error(&err);
+                self.schedule_osc_retry(Instant::now());
+            }
+        }
+    }
+
+    /// Send `set_record(false)` before disabling OSC during a recording.
+    ///
+    /// The service still has its enabled configuration at this point, so the
+    /// write-back reaches VRChat. A stop effect that was already queued becomes
+    /// idempotent instead of being silently dropped with the old service.
+    fn disable_osc_while_recording(&self) {
+        if !self.snapshot_state_recording() {
+            return;
+        }
+        if let Some(service) = self.current_osc() {
+            log::info!("disabling OSC during a recording; clearing VRChat's record toggle");
+            service.set_record(false);
+        }
+    }
+
+    /// Build the tracker state from what the controller is actually doing.
+    fn osc_initial_state(&self) -> OscInitialState {
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        OscInitialState::current(
+            snapshot.state.is_recording(),
+            snapshot.audio_mic_enabled,
+            snapshot.audio_vrchat_enabled,
+            snapshot.audio_vrchat_system_audio,
+        )
+    }
+
+    /// Start a replacement listener with restart semantics (no grace window).
+    fn start_osc(&self, config: OscConfig, tx: Sender<OscEvent>) -> Result<OscService, OscError> {
+        OscService::start_for_restart(config, tx, self.osc_initial_state())
+    }
+
+    fn snapshot_state_recording(&self) -> bool {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state
+            .is_recording()
+    }
+
+    /// Schedule the first periodic retry after startup or a failed restart.
+    fn schedule_osc_retry_if_unavailable(&mut self, now: Instant) {
+        if !self.config.osc.enabled || self.osc_tx.is_none() {
+            return;
+        }
+        let pending_config = self.config.osc != self.osc_config;
+        if (self.current_osc().is_none() || pending_config) && self.osc_retry_at.is_none() {
+            self.osc_retry_at = Some(now + self.osc_retry_delay);
+        }
+    }
+
+    /// Arm the next bounded retry with exponential backoff.
+    fn schedule_osc_retry(&mut self, now: Instant) {
+        if !self.config.osc.enabled || self.osc_tx.is_none() {
+            self.osc_retry_at = None;
+            return;
+        }
+        self.osc_retry_at = Some(now + self.osc_retry_delay);
+        self.osc_retry_delay = (self.osc_retry_delay * 2).min(OSC_RETRY_MAX);
+    }
+
+    fn clear_osc_retry(&mut self) {
+        self.osc_retry_at = None;
+        self.osc_retry_delay = OSC_RETRY_INITIAL;
+    }
+
+    /// Try to bind OSC again when a previous attempt failed and the backoff
+    /// deadline passed. Failures only schedule another attempt; they never
+    /// notify repeatedly or spin the event loop.
+    fn retry_osc_if_needed(&mut self, now: Instant) {
+        if !self.config.osc.enabled {
+            self.osc_retry_at = None;
+            return;
+        }
+        let Some(tx) = self.osc_tx.clone() else {
+            return;
+        };
+        if self.current_osc().is_some() && self.config.osc == self.osc_config {
+            self.clear_osc_retry();
+            return;
+        }
+        let due = self.osc_retry_at.is_some_and(|at| now >= at);
+        if !due {
+            return;
+        }
+
+        let config = self.config.osc.clone();
+        match self.start_osc(config.clone(), tx) {
+            Ok(service) => {
+                if let Some(old) = self.replace_osc(Some(service)) {
+                    old.shutdown();
+                }
+                self.osc_config = config;
+                self.clear_osc_retry();
+                log::info!("OSC listener recovered after a bind failure");
+            }
+            Err(err) => {
+                log::debug!("OSC retry failed: {err}");
+                self.schedule_osc_retry(now);
+            }
         }
     }
 
@@ -1273,13 +1526,26 @@ impl Shell {
         }
         self.stop_osc_service();
 
-        // Stop the SNI service first so the tray bridge's receiver disconnects.
+        // Stop command forwarding before the tray backend is dropped. The
+        // bridge polls with a timeout, so a backend that keeps its sender
+        // alive cannot hang shutdown.
+        self.tray_bridge_stop.store(true, Ordering::SeqCst);
+        join_bounded(
+            &mut self.tray_bridge,
+            TRAY_BRIDGE_SHUTDOWN_TIMEOUT,
+            "tray bridge",
+        );
+
+        self.tray_watch_stop.store(true, Ordering::SeqCst);
+        self.tray_wake = None;
+        join_bounded(
+            &mut self.tray_watcher,
+            TRAY_WATCH_SHUTDOWN_TIMEOUT,
+            "tray watcher",
+        );
+
+        // Dropping the backend removes the tray icon; its Drop is bounded.
         self.tray = None;
-        if let Some(handle) = self.tray_bridge.take() {
-            if handle.join().is_err() {
-                log::warn!("tray bridge thread panicked during shutdown");
-            }
-        }
     }
 }
 
@@ -1457,18 +1723,47 @@ pub fn spawn_osc_bridge(events: Receiver<OscEvent>, commands: Sender<Command>) -
 /// This thread owns `tray_rx`, so tray Start/Stop/Quit and focus requests keep
 /// working while eframe blocks the shell main thread. Focus is set directly
 /// because the UI polls it independently of the blocked shell loop.
+#[cfg(test)]
 fn spawn_tray_bridge(
     tray_rx: Receiver<TrayCommand>,
     commands: Sender<Command>,
     focus_requested: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
+    spawn_tray_bridge_with_stop(
+        tray_rx,
+        commands,
+        focus_requested,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Tray bridge variant with a shutdown flag.
+///
+/// The receiver is polled with a short timeout so shutdown can release the
+/// thread even when the tray backend or a D-Bus callback still holds a sender.
+fn spawn_tray_bridge_with_stop(
+    tray_rx: Receiver<TrayCommand>,
+    commands: Sender<Command>,
+    focus_requested: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     thread::spawn(move || {
-        for command in tray_rx {
-            if command == TrayCommand::OpenSettings {
-                focus_requested.store(true, Ordering::SeqCst);
+        loop {
+            match tray_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(command) => {
+                    if command == TrayCommand::OpenSettings {
+                        focus_requested.store(true, Ordering::SeqCst);
+                    }
+
+                    if commands.send(map_tray_command(command)).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
 
-            if commands.send(map_tray_command(command)).is_err() {
+            if stop.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -2081,6 +2376,124 @@ mod tests {
         shell.shutdown();
     }
 
+    fn recording_snapshot() -> AppSnapshot {
+        let plan = vrc_core::plan::RecordingPlan::from_config(
+            &Config::default(),
+            Local::now(),
+            Path::new("/tmp/vrc-shell-osc-test"),
+        );
+        AppSnapshot {
+            state: State::Recording(vrc_core::state::RecordingSession {
+                path: Path::new("/tmp/vrc-shell-osc-test/out.mp4").to_path_buf(),
+                started_at: Local::now(),
+                plan,
+                resolved: vrc_core::state::ResolvedPath {
+                    video: "pipewiresrc".into(),
+                    convert: "vapostproc".into(),
+                    encoder: "vah264enc".into(),
+                    zero_copy: true,
+                    cpu_fallback: false,
+                },
+                split_index: 0,
+            }),
+            ..AppSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn disabling_osc_while_recording_clears_the_record_toggle_first() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (osc_tx, _osc_rx) = unbounded();
+        let mut enabled = OscConfig {
+            enabled: true,
+            listen_port: 0,
+            vrchat_input_port: receiver.local_addr().unwrap().port(),
+            chatbox: false,
+            ..OscConfig::default()
+        };
+        let service =
+            OscService::start_with_source(enabled.clone(), osc_tx.clone(), false).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = Shell::for_test(dir.path(), false).with_osc(Some(service), osc_tx);
+        shell.osc_config = enabled.clone();
+        *shell.snapshot.write().unwrap() = recording_snapshot();
+
+        enabled.enabled = false;
+        shell.config.osc = enabled;
+        shell.restart_osc_if_changed();
+
+        let mut buffer = [0_u8; 2048];
+        let (len, _) = receiver
+            .recv_from(&mut buffer)
+            .expect("disabling OSC during a recording must write record=false");
+        let packet = &buffer[..len];
+        assert!(
+            packet
+                .windows(b"/avatar/parameters/VRCStreamCam_Record".len())
+                .any(|window| window == b"/avatar/parameters/VRCStreamCam_Record"),
+            "unexpected OSC packet: {packet:?}"
+        );
+        assert!(
+            packet.ends_with(b",F\0\0"),
+            "the record toggle must be cleared before the service shuts down: {packet:?}"
+        );
+        assert!(
+            shell.current_osc().is_none(),
+            "the disabled service must still be shut down"
+        );
+    }
+
+    #[test]
+    fn osc_bind_failure_is_retried_without_spinning() {
+        let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listen_port = blocker.local_addr().unwrap().port();
+        let (osc_tx, _osc_rx) = unbounded();
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = Shell::for_test(dir.path(), false).with_osc(None, osc_tx);
+        shell.config.osc = OscConfig {
+            enabled: true,
+            listen_port,
+            vrchat_input_port: 9001,
+            chatbox: false,
+            ..OscConfig::default()
+        };
+        shell.osc_config = shell.config.osc.clone();
+
+        let now = Instant::now();
+        shell.schedule_osc_retry_if_unavailable(now);
+        let first_retry = shell.osc_retry_at.expect("a retry must be scheduled");
+        assert!(first_retry > now, "startup must not retry immediately");
+
+        shell.retry_osc_if_needed(first_retry);
+        assert!(
+            shell.current_osc().is_none(),
+            "the port is still blocked by the test socket"
+        );
+        let second_retry = shell
+            .osc_retry_at
+            .expect("a failed retry must schedule another attempt");
+        assert!(
+            second_retry > first_retry,
+            "retries must back off instead of spinning"
+        );
+
+        drop(blocker);
+        shell.retry_osc_if_needed(second_retry);
+        assert!(
+            shell.current_osc().is_some(),
+            "the listener must recover once the port is free"
+        );
+        assert!(
+            shell.osc_retry_at.is_none(),
+            "a successful retry must clear the schedule"
+        );
+        shell.shutdown();
+    }
+
     #[test]
     fn osc_startup_error_notifies_the_user_from_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -2138,6 +2551,87 @@ mod tests {
     }
 
     #[test]
+    fn tray_bridge_stop_releases_a_live_sender() {
+        let (tray_tx, tray_rx) = unbounded();
+        let (commands_tx, _commands_rx) = unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_tray_bridge_with_stop(
+            tray_rx,
+            commands_tx,
+            Arc::new(AtomicBool::new(false)),
+            stop.clone(),
+        );
+
+        // Keep the tray sender alive: shutdown must not wait for disconnect.
+        stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the tray bridge ignored its stop flag"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        handle.join().unwrap();
+        drop(tray_tx);
+    }
+
+    #[test]
+    fn tray_watcher_updates_while_the_shell_main_thread_is_blocked() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingTray {
+            models: Mutex<Vec<TrayModel>>,
+        }
+        impl TrayBackend for RecordingTray {
+            fn set_model(&self, model: TrayModel) {
+                self.models.lock().unwrap().push(model);
+            }
+        }
+
+        let tray = Arc::new(RecordingTray::default());
+        let snapshot = Arc::new(RwLock::new(AppSnapshot::default()));
+        let i18n = Arc::new(RwLock::new(I18n::new(Language::En)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (wake, watcher) =
+            spawn_tray_watcher(tray.clone(), snapshot.clone(), i18n, stop.clone());
+
+        // The shell main thread is "inside eframe" and never drains events.
+        *snapshot.write().unwrap() = AppSnapshot {
+            state: State::Error(vrc_core::state::ErrorState {
+                kind: vrc_core::state::ErrorKind::Start,
+                message_key: "error.other",
+                detail: "boom".to_owned(),
+            }),
+            ..AppSnapshot::default()
+        };
+        wake.try_send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if tray
+                .models
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|model| model.state == vrc_platform::tray::TrayState::Error)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the tray stayed stale while the shell was blocked"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let mut handle = Some(watcher);
+        join_bounded(&mut handle, Duration::from_secs(1), "test tray watcher");
+    }
+
+    #[test]
     fn queued_snapshots_coalesce_to_one_tray_update() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2153,14 +2647,44 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let mut shell =
             Shell::for_test(dir.path(), false).with_tray(Box::new(CountingTray(count.clone())));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (wake, watcher) = spawn_tray_watcher(
+            shell.tray.clone().unwrap(),
+            shell.snapshot.clone(),
+            shell.i18n.clone(),
+            stop.clone(),
+        );
+        shell.tray_wake = Some(wake);
+        shell.tray_watcher = Some(watcher);
+        shell.tray_watch_stop = stop.clone();
+
         let events = (0..250)
             .map(|_| ShellEvent::Snapshot(AppSnapshot::default()))
             .collect();
         shell.apply_shell_events(events);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the tray watcher never applied the snapshot"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Give the watcher time to drain any duplicate wakeups.
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(
             count.load(Ordering::SeqCst),
             1,
-            "a burst of queued snapshots must not update the tray per snapshot"
+            "250 queued snapshots must coalesce into one tray model update"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        shell.tray_wake = None;
+        join_bounded(
+            &mut shell.tray_watcher,
+            Duration::from_secs(1),
+            "test tray watcher",
         );
     }
 }

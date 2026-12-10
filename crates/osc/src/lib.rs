@@ -30,6 +30,53 @@ pub enum OscEvent {
     VrchatAudioSource(bool),
 }
 
+/// Initial VRChat parameter state used by the edge tracker.
+///
+/// A normal startup uses VRChat's documented defaults and a two-second grace
+/// period. Restarting the service while a recording is active uses the actual
+/// application state and no grace, so the next stop or source toggle is never
+/// swallowed by a fresh grace window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OscInitialState {
+    /// Recording is currently active.
+    pub record: bool,
+    /// The microphone is enabled for the next recording.
+    pub mic: bool,
+    /// VRChat audio is enabled for the next recording.
+    pub vrchat_audio: bool,
+    /// VRChat audio is captured system-wide.
+    pub vrchat_system_audio: bool,
+}
+
+impl OscInitialState {
+    /// VRChat's documented startup values with app-only audio.
+    #[must_use]
+    pub const fn app_default() -> Self {
+        Self {
+            record: false,
+            mic: true,
+            vrchat_audio: true,
+            vrchat_system_audio: false,
+        }
+    }
+
+    /// Values matching the current controller state.
+    #[must_use]
+    pub const fn current(
+        record: bool,
+        mic: bool,
+        vrchat_audio: bool,
+        vrchat_system_audio: bool,
+    ) -> Self {
+        Self {
+            record,
+            mic,
+            vrchat_audio,
+            vrchat_system_audio,
+        }
+    }
+}
+
 /// OSC service failure.
 #[derive(Debug, thiserror::Error)]
 pub enum OscError {
@@ -119,11 +166,6 @@ impl TrackedParameter {
         }
     }
 
-    /// The initial value VRChat reports for this parameter.
-    fn initial(self) -> bool {
-        !matches!(self, Self::Record | Self::VrchatAudioSource)
-    }
-
     /// Build the application event for a changed value.
     fn event(self, value: bool) -> OscEvent {
         match self {
@@ -152,16 +194,24 @@ impl EdgeTracker {
     /// Create a tracker with defaults record=false, mic/VRChat audio=true, and
     /// app-only VRChat audio.
     pub fn new(grace: Duration) -> EdgeTracker {
-        Self::with_initial(grace, false)
+        Self::with_state(grace, OscInitialState::app_default())
     }
 
     /// Create a tracker whose initial VRChat audio source matches the running
     /// configuration. `vrchat_system_audio` is `true` for system-wide audio.
     pub fn with_initial(grace: Duration, vrchat_system_audio: bool) -> EdgeTracker {
+        let mut state = OscInitialState::app_default();
+        state.vrchat_system_audio = vrchat_system_audio;
+        Self::with_state(grace, state)
+    }
+
+    /// Create a tracker from the actual application state.
+    pub fn with_state(grace: Duration, state: OscInitialState) -> EdgeTracker {
         let mut last = [false; 4];
-        last[TrackedParameter::Mic.index()] = TrackedParameter::Mic.initial();
-        last[TrackedParameter::VrchatAudio.index()] = TrackedParameter::VrchatAudio.initial();
-        last[TrackedParameter::VrchatAudioSource.index()] = vrchat_system_audio;
+        last[TrackedParameter::Record.index()] = state.record;
+        last[TrackedParameter::Mic.index()] = state.mic;
+        last[TrackedParameter::VrchatAudio.index()] = state.vrchat_audio;
+        last[TrackedParameter::VrchatAudioSource.index()] = state.vrchat_system_audio;
         EdgeTracker {
             grace,
             started_at: None,
@@ -221,16 +271,46 @@ impl OscService {
         tx: Sender<OscEvent>,
         vrchat_system_audio: bool,
     ) -> Result<OscService, OscError> {
-        Self::start_with_grace_and_source(config, tx, DEFAULT_GRACE, vrchat_system_audio)
+        let mut state = OscInitialState::app_default();
+        state.vrchat_system_audio = vrchat_system_audio;
+        Self::start_with_grace_and_state(config, tx, DEFAULT_GRACE, state)
+    }
+
+    /// Restart the service from the actual application state without a grace
+    /// window.
+    ///
+    /// The listener is rebuilt while a recording may already be running, so
+    /// the tracker starts with that recording's values. Any subsequent stop or
+    /// source toggle is therefore an immediate edge instead of being ignored
+    /// for two seconds.
+    pub fn start_for_restart(
+        config: OscConfig,
+        tx: Sender<OscEvent>,
+        state: OscInitialState,
+    ) -> Result<OscService, OscError> {
+        Self::start_with_grace_and_state(config, tx, Duration::ZERO, state)
     }
 
     /// Start with a custom grace period and initial VRChat audio source.
     /// Production always uses two seconds; tests use this to avoid sleeping.
+    #[cfg(test)]
     fn start_with_grace_and_source(
         config: OscConfig,
         tx: Sender<OscEvent>,
         grace: Duration,
         vrchat_system_audio: bool,
+    ) -> Result<OscService, OscError> {
+        let mut state = OscInitialState::app_default();
+        state.vrchat_system_audio = vrchat_system_audio;
+        Self::start_with_grace_and_state(config, tx, grace, state)
+    }
+
+    /// Start with an explicit grace period and full tracked state.
+    fn start_with_grace_and_state(
+        config: OscConfig,
+        tx: Sender<OscEvent>,
+        grace: Duration,
+        state: OscInitialState,
     ) -> Result<OscService, OscError> {
         let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.listen_port));
         let listener_socket = UdpSocket::bind(listen_addr).map_err(|source| OscError::Bind {
@@ -255,7 +335,7 @@ impl OscService {
                     tx,
                     thread_stop,
                     grace,
-                    vrchat_system_audio,
+                    state,
                 )
             })?;
 
@@ -344,9 +424,9 @@ fn listen_loop(
     tx: Sender<OscEvent>,
     stop: Arc<AtomicBool>,
     grace: Duration,
-    vrchat_system_audio: bool,
+    state: OscInitialState,
 ) {
-    let mut tracker = EdgeTracker::with_initial(grace, vrchat_system_audio);
+    let mut tracker = EdgeTracker::with_state(grace, state);
     let mut buffer = vec![0_u8; 65_535];
 
     while !stop.load(Ordering::SeqCst) {
@@ -562,6 +642,53 @@ mod tests {
             Some(false)
         );
         assert_eq!(system.observe("vrchat_audio_source", true, now), Some(true));
+    }
+
+    #[test]
+    fn restart_tracker_uses_the_actual_state_without_grace() {
+        let now = Instant::now();
+        let state = OscInitialState::current(true, false, true, true);
+        let mut tracker = EdgeTracker::with_state(Duration::ZERO, state);
+
+        // VRChat's current values match the running recording: not edges.
+        assert_eq!(tracker.observe("record", true, now), None);
+        assert_eq!(tracker.observe("mic", false, now), None);
+        assert_eq!(tracker.observe("vrchat_audio", true, now), None);
+        assert_eq!(tracker.observe("vrchat_audio_source", true, now), None);
+
+        // A stop and a source toggle immediately after the restart must not be
+        // swallowed by a fresh grace window.
+        assert_eq!(tracker.observe("record", false, now), Some(false));
+        assert_eq!(
+            tracker.observe("vrchat_audio_source", false, now),
+            Some(false)
+        );
+        assert_eq!(tracker.observe("mic", true, now), Some(true));
+    }
+
+    #[test]
+    fn restart_service_reports_a_stop_without_waiting_for_grace() {
+        let (tx, rx) = unbounded();
+        let config = test_config();
+        let service = OscService::start_for_restart(
+            config,
+            tx,
+            OscInitialState::current(true, true, true, false),
+        )
+        .unwrap();
+        let port = service.local_addr().port();
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_Record", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::Record(false)),
+            "a stop during a restart must not be treated as an initial value"
+        );
+
+        service.shutdown();
     }
 
     #[test]
