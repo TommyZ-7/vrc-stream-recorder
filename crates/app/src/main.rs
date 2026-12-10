@@ -2,11 +2,21 @@
 
 //! Application entry point.
 
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use std::process::ExitCode;
 
 use vrc_app::shell::{AppArgs, AppArgsError, ApplyUpdateArgs};
 
 fn main() -> ExitCode {
+    // A Windows GUI build has no console by default. Attach to the launching
+    // terminal before argument errors or `--check`/`--debug` need to print.
+    #[cfg(target_os = "windows")]
+    vrc_app::platform_windows::attach_parent_console();
+
     let args = match AppArgs::parse_from(std::env::args_os()) {
         Ok(args) => args,
         Err(AppArgsError::Help) => {
@@ -221,6 +231,21 @@ fn run_app(args: AppArgs) -> ExitCode {
         WindowsNotifier, WindowsPaths, WindowsTray, ensure_windows_11, show_error_dialog,
     };
 
+    // `--check` is a CLI command: run it before the GUI-only Windows 11 gate
+    // and error dialog so a terminal invocation always prints its report.
+    if is_check_command(&args) {
+        let _ = platform_windows::configure_bundled_plugins();
+        if let Err(err) = vrc_gstpipe::init() {
+            eprintln!("GStreamer initialization failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        let diagnostics = Arc::new(Diagnostics::new(2000));
+        if let Err(err) = init_logging(diagnostics, args.debug) {
+            eprintln!("failed to install the diagnostics logger: {err}");
+        }
+        return platform_windows::check_command();
+    }
+
     // The Windows 11 gate runs before GStreamer or any window is created.
     if let Err(err) = ensure_windows_11() {
         let detail =
@@ -249,10 +274,6 @@ fn run_app(args: AppArgs) -> ExitCode {
         "GStreamer {} initialized (build API 1.24)",
         vrc_gstpipe::runtime_version()
     );
-
-    if args.check {
-        return platform_windows::check_command();
-    }
 
     if args.test_source && !cfg!(feature = "test-source") {
         eprintln!("--test-source requires a build with the `test-source` feature");
@@ -382,4 +403,24 @@ fn run_app(args: AppArgs) -> ExitCode {
 fn run_app(_args: AppArgs) -> ExitCode {
     eprintln!("VRC Stream Recorder is not supported on this platform yet");
     ExitCode::FAILURE
+}
+
+/// `--check` is handled before the Windows GUI gate.
+#[cfg(any(target_os = "windows", test))]
+fn is_check_command(args: &AppArgs) -> bool {
+    args.check
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_is_handled_before_the_gui_gate() {
+        let check = AppArgs::parse_from(["vrc-stream-recorder", "--check"]).unwrap();
+        assert!(is_check_command(&check));
+
+        let gui = AppArgs::parse_from(["vrc-stream-recorder"]).unwrap();
+        assert!(!is_check_command(&gui));
+    }
 }

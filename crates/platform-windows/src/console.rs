@@ -12,11 +12,16 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use vrc_platform::PlatformError;
-use windows::Win32::System::Console::{
-    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-    SetConsoleCtrlHandler,
+use windows::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::core::BOOL;
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
+    CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetStdHandle,
+};
+use windows::core::{BOOL, w};
 
 /// Sender used by the static control handler.
 static QUIT_TX: OnceLock<Sender<()>> = OnceLock::new();
@@ -44,7 +49,44 @@ pub fn install_quit_handler() -> Result<Receiver<()>, PlatformError> {
     Ok(rx)
 }
 
-/// Forward shutdown control events to the application worker.
+/// Attach this GUI process to the console that launched it, if any.
+///
+/// `--check`, `--help`, and `--debug` are normally run from a terminal while
+/// the binary is built with the `windows` subsystem, where the process starts
+/// without stdout/stderr. Attaching to the parent console and reopening
+/// `CONOUT$` restores normal CLI output without showing a modal dialog.
+pub fn attach_parent_console() {
+    // SAFETY: AttachConsole accepts the documented parent-process constant and
+    // fails harmlessly when the process was started from Explorer.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+
+    // Also refresh the handles when the process already had a console; this
+    // covers hosts that start the GUI from a console without inheriting the
+    // standard handles.
+    // SAFETY: `CONOUT$` is a static NUL-terminated name. The returned handle
+    // is intentionally kept open for the process lifetime.
+    unsafe {
+        if let Ok(handle) = CreateFileW(
+            w!("CONOUT$"),
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            if handle != INVALID_HANDLE_VALUE {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+                // `SetStdHandle` stores the raw handle; it is intentionally
+                // kept valid for the process lifetime instead of closed here.
+            }
+        }
+    }
+
+    log::debug!("parent console attach attempted (attached={attached})");
+}
+
 unsafe extern "system" fn handler(control: u32) -> BOOL {
     let handled = matches!(
         control,
