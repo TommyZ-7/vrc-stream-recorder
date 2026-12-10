@@ -189,12 +189,12 @@ fn create_private_file(path: &Path, replace: bool) -> Result<File, String> {
         .map_err(|err| format!("create {}: {err}", path.display()))
 }
 
-fn restrict_permissions(path: &Path) -> Result<(), String> {
+fn restrict_permissions(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("chmod 0600 {}: {err}", path.display()))?;
+        fs::set_permissions(_path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("chmod 0600 {}: {err}", _path.display()))?;
     }
     Ok(())
 }

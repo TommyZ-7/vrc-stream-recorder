@@ -9,9 +9,11 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use semver::Version;
+#[cfg(unix)]
+use vrc_updater::AppImageApplier;
 use vrc_updater::{
-    AppImageApplier, ArchApplier, CommandRunner, DebApplier, TarApplier, UpdateApplier,
-    UpdateAsset, UpdateError, UpdateInfo, WindowsInstallerApplier,
+    ArchApplier, CommandRunner, DebApplier, TarApplier, UpdateApplier, UpdateAsset, UpdateError,
+    UpdateInfo, WindowsInstallerApplier,
 };
 
 #[cfg(unix)]
