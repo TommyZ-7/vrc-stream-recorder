@@ -1363,7 +1363,7 @@ fn process_buffer(stream: &pw::stream::Stream, data: &mut CaptureData) {
             };
             let end = offset.saturating_add(size).min(bytes.len());
             if offset < end {
-                let len = end - offset;
+                let len = (end - offset).min(samples.len() - written);
                 samples[written..written + len].copy_from_slice(&bytes[offset..end]);
                 written += len;
             }
