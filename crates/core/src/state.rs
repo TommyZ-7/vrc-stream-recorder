@@ -125,6 +125,10 @@ pub struct AppSnapshot {
     pub pending_update: Option<String>,
     /// Whether the next recording captures system-wide VRChat audio.
     pub audio_vrchat_system_audio: bool,
+    /// Whether VRChat audio is enabled for the next recording.
+    pub audio_vrchat_enabled: bool,
+    /// Whether the microphone is enabled for the next recording.
+    pub audio_mic_enabled: bool,
 }
 
 impl Default for AppSnapshot {
@@ -136,6 +140,8 @@ impl Default for AppSnapshot {
             language: Language::Auto,
             pending_update: None,
             audio_vrchat_system_audio: false,
+            audio_vrchat_enabled: true,
+            audio_mic_enabled: true,
         }
     }
 }
@@ -205,6 +211,8 @@ mod tests {
         assert_eq!(snapshot.language, Language::Auto);
         assert!(snapshot.pending_update.is_none());
         assert!(!snapshot.audio_vrchat_system_audio);
+        assert!(snapshot.audio_vrchat_enabled);
+        assert!(snapshot.audio_mic_enabled);
     }
 
     #[test]
