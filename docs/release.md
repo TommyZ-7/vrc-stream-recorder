@@ -4,7 +4,7 @@
 リリース手順をまとめます。GitHub Actions の定義は
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) です。
 
-> **検証状況:** v0.2.1 までは GitHub Actions で pre-release を生成済みです。
+> **検証状況:** v0.2.2 までは GitHub Actions で pre-release を生成済みです。
 > ただし Windows 実機、AMD GPU、インストーラー、自動更新の実適用は未確認です。
 > CI の成功やパッケージの生成は、実機受け入れの証明ではありません。状況は
 > [受け入れ基準](acceptance.md) に記録します。
@@ -113,8 +113,8 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
 2. 変更をコミットします。`v<version>` タグを打って push します。
 
    ```bash
-   git tag v0.2.1
-   git push origin v0.2.1
+   git tag v0.2.2
+   git push origin v0.2.2
    ```
 
    タグの version は `Cargo.toml` の version と一致している必要があります。
@@ -176,7 +176,7 @@ version を source offer に記録します。Arch では
 portable prefix は Vulkan Video を無効化しています。
 
 `makepkg` は `sha256sums=('SKIP')` を使いません。`packaging/arch/PKGBUILD`
-のタグ source には v0.2.1 の実 SHA-256 を記載し、リリース / PR の Arch
+のタグ source には v0.2.2 の実 SHA-256 を記載し、リリース / PR の Arch
 ジョブはチェックアウトしたコミットからローカル source archive を作って
 その SHA-256 を `PKGBUILD` に挿入します。タグ URL は固定で、ブランチには
 依存しません。`pkgver` を上げる場合は PKGBUILD の source checksum も
@@ -185,7 +185,7 @@ portable prefix は Vulkan Video を無効化しています。
 5. 公開後、リリースページで次を確認します。
 
    ```bash
-   gh release download v0.2.1 \
+   gh release download v0.2.2 \
      --pattern SHA256SUMS --pattern latest.json --pattern latest.json.sig
    sha256sum -c SHA256SUMS
    cargo run -p vrc-xtask -- verify-manifest \
@@ -221,14 +221,14 @@ SHA-256 とサイズを計算し、次の形の JSON を書きます。
 
 ```json
 {
-  "version": "0.2.1",
+  "version": "0.2.2",
   "notes": {
     "ja": "...",
     "en": "..."
   },
   "assets": {
     "windows-x86_64": {
-      "url": "https://github.com/TommyZ-7/vrc-stream-recorder/releases/download/v0.2.1/VRCStreamRecorder-0.2.1-windows-x86_64-setup.exe",
+      "url": "https://github.com/TommyZ-7/vrc-stream-recorder/releases/download/v0.2.2/VRCStreamRecorder-0.2.2-windows-x86_64-setup.exe",
       "sha256": "...",
       "size": 123
     }
@@ -240,15 +240,15 @@ SHA-256 とサイズを計算し、次の形の JSON を書きます。
 
 ```bash
 scripts/make-latest-json.sh \
-  --version 0.2.1 \
+  --version 0.2.2 \
   --repo TommyZ-7/vrc-stream-recorder \
-  --tag v0.2.1 \
+  --tag v0.2.2 \
   --assets-dir dist \
-  --windows VRCStreamRecorder-0.2.1-windows-x86_64-setup.exe \
-  --appimage VRCStreamRecorder-0.2.1-linux-x86_64.AppImage \
-  --deb VRCStreamRecorder-0.2.1-linux-x86_64.deb \
-  --tar VRCStreamRecorder-0.2.1-linux-x86_64.tar.gz \
-  --arch vrc-stream-recorder-0.2.1-1-x86_64.pkg.tar.zst \
+  --windows VRCStreamRecorder-0.2.2-windows-x86_64-setup.exe \
+  --appimage VRCStreamRecorder-0.2.2-linux-x86_64.AppImage \
+  --deb VRCStreamRecorder-0.2.2-linux-x86_64.deb \
+  --tar VRCStreamRecorder-0.2.2-linux-x86_64.tar.gz \
+  --arch vrc-stream-recorder-0.2.2-1-x86_64.pkg.tar.zst \
   --notes-ja "..." --notes-en "..." \
   --out dist/latest.json
 ```
@@ -259,7 +259,7 @@ scripts/make-latest-json.sh \
 scripts/make-latest-json.sh \
   --check dist/latest.json \
   --assets-dir dist \
-  --version 0.2.1
+  --version 0.2.2
 ```
 
 署名は `latest.json` を書いた後に、そのファイルの**バイト列そのもの**に
@@ -305,10 +305,10 @@ VRC_SKIP_BUILD=1 ./scripts/build-tarball.sh
 
 # 2. アプリと第三者のソースを集める
 git archive --format=tar.gz \
-  --prefix="VRCStreamRecorder-0.2.1/" \
-  -o "dist/VRCStreamRecorder-0.2.1-source.tar.gz" HEAD
+  --prefix="VRCStreamRecorder-0.2.2/" \
+  -o "dist/VRCStreamRecorder-0.2.2-source.tar.gz" HEAD
 # Arch は検出したネイティブ GStreamer を渡す。例: 1.28.9 / 1.28.9-3
-./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1 \
+./scripts/collect-third-party-source.sh --output dist --app-version 0.2.2 \
   --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3
 
 # 3. マニフェスト、署名、チェックサム
@@ -321,29 +321,29 @@ cargo run -p vrc-xtask -- sign-manifest \
   | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 
 # 4. 11 資産だけを下書きでアップロードし、確認後に公開
-#    事前に v0.2.1 タグを release commit に push しておく
-git tag v0.2.1
-git push origin v0.2.1
+#    事前に v0.2.2 タグを release commit に push しておく
+git tag v0.2.2
+git push origin v0.2.2
 assets=(
   "dist/gstreamer-1.28.8-linux-x86_64.tar.xz"
-  "dist/VRCStreamRecorder-0.2.1-windows-x86_64-setup.exe"
-  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.AppImage"
-  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.deb"
-  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.tar.gz"
-  "dist/vrc-stream-recorder-0.2.1-1-x86_64.pkg.tar.zst"
-  "dist/VRCStreamRecorder-0.2.1-source.tar.gz"
+  "dist/VRCStreamRecorder-0.2.2-windows-x86_64-setup.exe"
+  "dist/VRCStreamRecorder-0.2.2-linux-x86_64.AppImage"
+  "dist/VRCStreamRecorder-0.2.2-linux-x86_64.deb"
+  "dist/VRCStreamRecorder-0.2.2-linux-x86_64.tar.gz"
+  "dist/vrc-stream-recorder-0.2.2-1-x86_64.pkg.tar.zst"
+  "dist/VRCStreamRecorder-0.2.2-source.tar.gz"
   "dist/third-party-source.tar.gz"
   "dist/latest.json"
   "dist/latest.json.sig"
   "dist/SHA256SUMS"
 )
-gh release create v0.2.1 --draft --verify-tag \
-  --title "VRC Stream Recorder 0.2.1" --notes-file release-notes.md
-gh release upload v0.2.1 "${assets[@]}"
+gh release create v0.2.2 --draft --verify-tag \
+  --title "VRC Stream Recorder 0.2.2" --notes-file release-notes.md
+gh release upload v0.2.2 "${assets[@]}"
 # 安定版:
-gh release edit v0.2.1 --draft=false --latest
+gh release edit v0.2.2 --draft=false --latest
 # プレリリース:
-# gh release edit v0.2.1 --draft=false --prerelease --latest=false
+# gh release edit v0.2.2 --draft=false --prerelease --latest=false
 ```
 
 `dist/*` をアップロードしないでください。古いライセンステキスト、
@@ -387,7 +387,7 @@ GStreamer 1.28.x を同梱します。x264 は `x264enc` として使います�
   --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3
 
 # 実際に収集する（リリース publish ジョブと同じ）
-./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1 \
+./scripts/collect-third-party-source.sh --output dist --app-version 0.2.2 \
   --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3 \
   --arch-gstreamer-packages "gstreamer=1.28.9-3;gst-plugins-base=1.28.9-3;..."
 ```

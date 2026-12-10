@@ -4268,7 +4268,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vrc-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -4297,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "log",
@@ -4310,7 +4310,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-diagnostics"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "log",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-gstpipe"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "gstreamer",
@@ -4332,7 +4332,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-ipc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-osc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -4357,7 +4357,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fs2",
  "gstreamer",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-platform-linux"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-platform-windows"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cc",
  "crossbeam-channel",
@@ -4405,7 +4405,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-spout2src"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cc",
  "gstreamer",
@@ -4414,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-test-support"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "gstreamer",
  "serde_json",
@@ -4424,7 +4424,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -4437,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-updater"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4454,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "vrc-xtask"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
