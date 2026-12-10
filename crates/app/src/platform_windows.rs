@@ -342,3 +342,8 @@ mod tests {
         }
     }
 }
+
+/// Attach a Windows GUI build to the launching terminal for CLI output.
+pub fn attach_parent_console() {
+    vrc_platform_windows::attach_parent_console();
+}
