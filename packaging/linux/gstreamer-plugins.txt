@@ -1,4 +1,6 @@
-# GStreamer 1.28.8 plugins bundled in every Linux package.
+# GStreamer 1.28.x plugins bundled in every Linux package. The Windows and
+# Ubuntu portable packages use the 1.28.8 prefix; the Arch package uses Arch's
+# native 1.28.x GStreamer build.
 #
 # One .so file name per line. Files are copied from the supplied
 # GSTREAMER_PREFIX's gstreamer-1.0 plugin directory. The list covers every

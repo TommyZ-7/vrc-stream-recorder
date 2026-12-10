@@ -1,4 +1,4 @@
-# Optional GStreamer 1.28.8 plugins bundled when the supplied prefix
+# Optional GStreamer 1.28.x plugins bundled when the supplied prefix
 # provides them.
 #
 # Required plugins are in gstreamer-plugins.txt: x264, VA-API, FDK AAC,

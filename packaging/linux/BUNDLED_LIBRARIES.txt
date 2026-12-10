@@ -4,8 +4,9 @@ VRC Stream Recorder - bundled distro ELF library inventory
 This inventory covers the non-GStreamer distro libraries copied into the
 private runtime by the Linux package staging. The portable Ubuntu 24.04 prefix
 and the Arch native package use the same library families, with distro-specific
-SONAMEs/versions. GStreamer 1.28.8 core/plugin sources are included in
-third-party-source.tar.gz.
+SONAMEs/versions. GStreamer 1.28.8 source covers the Windows installer and the
+Ubuntu portable packages; the Arch package uses Arch's native GStreamer 1.28.x
+and its matching source/provenance is recorded in third-party-source.tar.gz.
 
 Columns: bundled library | Arch package | Ubuntu 24.04 source package |
 license | upstream/source URL.
@@ -65,8 +66,11 @@ libz.so.1                             zlib-ng-compat               zlib         
 libzix-0.so.0                         zix                          zix                      0BSD OR ISC                        https://gitlab.com/drobilla/zix
 libzstd.so.1                          zstd                         libzstd                  BSD-3-Clause/GPL-2.0               https://facebook.github.io/zstd/
 
-GStreamer support libraries (libgst*.so) are LGPL-2.1-or-later and come from
-the GStreamer 1.28.8 source tarballs included in third-party-source.tar.gz:
+GStreamer support libraries (libgst*.so) are LGPL-2.1-or-later. The portable
+Ubuntu 24.04 packages use the GStreamer 1.28.8 source tarballs included in
+third-party-source.tar.gz. The Arch package uses Arch's native GStreamer
+package; its exact upstream and Arch packaging source are included under
+arch-gstreamer-<version>/ or recorded in ARCH-GSTREAMER-PROVENANCE.txt:
 libgstreamer-1.0, libgstbase-1.0, libgstapp-1.0, libgstaudio-1.0,
 libgstvideo-1.0, libgstpbutils-1.0, libgstallocators-1.0, libgstfft-1.0,
 libgstriff-1.0, libgstrtp-1.0, libgsttag-1.0, libgstcodecparsers-1.0,

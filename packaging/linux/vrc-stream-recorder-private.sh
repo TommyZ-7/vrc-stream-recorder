@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Wrapper installed by the deb and Arch packages. It runs the application with
-# the private GStreamer 1.28.8 runtime under /opt/vrc-stream-recorder and does
+# the private GStreamer 1.28.x runtime under /opt/vrc-stream-recorder and does
 # not load system GStreamer plugins.
 set -eu
 
