@@ -281,9 +281,17 @@ fn run_app(args: AppArgs) -> ExitCode {
     }
 
     let paths = WindowsPaths::from_env();
-    let (config, config_error) = Config::load_or_default(&paths.config_file());
+    let first_run = !paths.config_file().exists();
+    let (mut config, config_error) = Config::load_or_default(&paths.config_file());
     if let Some(err) = config_error {
         log::warn!("failed to load config, using defaults: {err}");
+    }
+    // The Windows installer may have created the per-user Run entry before the
+    // first launch. Adopt it into the in-memory config so the first-run window
+    // does not delete the user's installer choice. The config is persisted when
+    // the user saves (or when the first-run window is closed).
+    if first_run && platform_windows::autostart(paths.clone()).is_enabled() {
+        config.system.autostart = true;
     }
 
     let ipc = match IpcListener::bind(&vrc_platform_windows::pipe_path()) {
