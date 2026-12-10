@@ -132,6 +132,10 @@ if [[ -n "$arch_gstreamer_version" || -n "$arch_gstreamer_package_version" ]]; t
         exit 2
     fi
 fi
+if [[ -n "$arch_gstreamer_packages" && -z "$arch_gstreamer_version" ]]; then
+    echo "error: --arch-gstreamer-packages requires --arch-gstreamer and --arch-gstreamer-package-version" >&2
+    exit 2
+fi
 
 if [[ -z "$app_version" ]]; then
     app_version="$(awk '
