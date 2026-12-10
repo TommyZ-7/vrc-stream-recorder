@@ -191,6 +191,9 @@ fn known_videos_dir() -> Option<PathBuf> {
     // SAFETY: `FOLDERID_Videos` is a static GUID and no access token is used.
     // The returned pointer is freed exactly once below.
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
     // SAFETY: a successful SHGetKnownFolderPath returns a NUL-terminated
     // string owned by the caller.
     let text = unsafe { raw.to_string() }.ok();
