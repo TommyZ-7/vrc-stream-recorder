@@ -61,6 +61,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use crossbeam_channel::unbounded;
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
+    use vrc_app::immediate::spawn_signal_watcher;
     use vrc_app::platform_linux;
     use vrc_app::shell::{
         Shell, ShellEvent, spawn_controller_with_remote, spawn_osc_bridge, spawn_signal_bridge,
@@ -163,6 +164,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     let remote_tx = shell
         .remote_effects_sender()
         .expect("a freshly built shell always owns the remote effects sender");
+    let video = deps.video.clone();
     let controller = Controller::new(deps);
     let ui_context = shell.ui_context_handle();
     let controller_thread = spawn_controller_with_remote(
@@ -181,6 +183,9 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_launched_by_autostart(args.autostart)
         .with_show_settings(args.show_settings);
 
+    // Watch from startup regardless of immediate mode so enabling it can act
+    // on an already-present Spout sender. The handle lives until `run` returns.
+    let _immediate_watcher = spawn_signal_watcher(video, commands_tx.clone());
     let _signal_thread = spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 
     if let Some(err) = osc_startup_error {
@@ -217,6 +222,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use crossbeam_channel::unbounded;
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
+    use vrc_app::immediate::spawn_signal_watcher;
     use vrc_app::platform_windows;
     use vrc_app::shell::{
         Shell, ShellEvent, spawn_controller_with_remote, spawn_osc_bridge, tray_model,
@@ -352,6 +358,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     let remote_tx = shell
         .remote_effects_sender()
         .expect("a freshly built shell always owns the remote effects sender");
+    let video = deps.video.clone();
     let controller = Controller::new(deps);
     let ui_context = shell.ui_context_handle();
     let controller_thread = spawn_controller_with_remote(
@@ -370,6 +377,9 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_launched_by_autostart(args.autostart)
         .with_show_settings(args.show_settings);
 
+    // Watch from startup regardless of immediate mode so enabling it can act
+    // on an already-present Spout sender. The handle lives until `run` returns.
+    let _immediate_watcher = spawn_signal_watcher(video, commands_tx.clone());
     let _signal_thread =
         platform_windows::spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 

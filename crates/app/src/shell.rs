@@ -597,23 +597,48 @@ fn join_bounded(handle: &mut Option<JoinHandle<()>>, timeout: Duration, name: &s
 /// Build the tray model from the controller snapshot and the active locale.
 pub fn tray_model(snapshot: &AppSnapshot, i18n: &I18n) -> TrayModel {
     let labels = localized_tray_labels(i18n);
+    let immediate = snapshot.immediate_mode;
     let mut model = match &snapshot.state {
         State::Recording(session) => {
             let elapsed = Local::now()
                 .signed_duration_since(session.started_at)
                 .num_seconds()
                 .max(0);
-            TrayModel::recording(i18n.t("tray.recording"), format_elapsed(elapsed))
+            let label = if immediate {
+                i18n.t("tray.immediate_recording")
+            } else {
+                i18n.t("tray.recording")
+            };
+            TrayModel::recording(label, format_elapsed(elapsed))
         }
-        State::Error(_) => TrayModel::error(i18n.t("tray.error")),
+        State::Error(_) => {
+            let label = if immediate {
+                i18n.t("tray.immediate_failed")
+            } else {
+                i18n.t("tray.error")
+            };
+            TrayModel::error(label)
+        }
         State::Idle | State::Starting(_) | State::Stopping(_) => {
-            TrayModel::idle(i18n.t("tray.idle"))
+            let label = if immediate {
+                i18n.t("tray.immediate_waiting")
+            } else {
+                i18n.t("tray.idle")
+            };
+            TrayModel::idle(label)
         }
     }
     .with_labels(labels);
 
-    model.can_start = matches!(&snapshot.state, State::Idle | State::Error(_));
-    model.can_stop = snapshot.state.is_recording();
+    if immediate {
+        // Immediate mode owns the recorder; manual Start/Stop are ignored by
+        // the controller regardless of the current signal.
+        model.can_start = false;
+        model.can_stop = false;
+    } else {
+        model.can_start = matches!(&snapshot.state, State::Idle | State::Error(_));
+        model.can_stop = snapshot.state.is_recording();
+    }
 
     if snapshot.pending_update.is_some() {
         model.update_label = Some(i18n.t("tray.update_available").to_owned());

@@ -262,6 +262,55 @@ fn tray_model_localizes_idle_recording_and_error_states() {
 }
 
 #[test]
+fn tray_model_shows_immediate_mode_status_and_disables_manual_controls() {
+    let i18n = I18n::new(Language::En);
+
+    let waiting = tray_model(
+        &AppSnapshot {
+            immediate_mode: true,
+            ..AppSnapshot::default()
+        },
+        &i18n,
+    );
+    assert_eq!(waiting.state, TrayState::Idle);
+    assert_eq!(waiting.state_label, "Waiting for Spout Signal");
+    assert!(
+        !waiting.can_start,
+        "manual start must be disabled in immediate mode"
+    );
+    assert!(
+        !waiting.can_stop,
+        "manual stop must be disabled in immediate mode"
+    );
+
+    let mut immediate_recording = recording_snapshot();
+    immediate_recording.immediate_mode = true;
+    let recording = tray_model(&immediate_recording, &i18n);
+    assert_eq!(recording.state, TrayState::Recording);
+    assert_eq!(recording.state_label, "Immediate Recording");
+    assert!(recording.recording_time.is_some());
+    assert!(!recording.can_start);
+    assert!(!recording.can_stop);
+
+    let failed = tray_model(
+        &AppSnapshot {
+            immediate_mode: true,
+            state: State::Error(ErrorState {
+                kind: ErrorKind::Start,
+                message_key: "error.other",
+                detail: "boom".to_owned(),
+            }),
+            ..AppSnapshot::default()
+        },
+        &i18n,
+    );
+    assert_eq!(failed.state, TrayState::Error);
+    assert_eq!(failed.state_label, "Immediate Start Failed");
+    assert!(!failed.can_start);
+    assert!(!failed.can_stop);
+}
+
+#[test]
 fn tray_model_uses_the_pending_update_label() {
     let i18n = I18n::new(Language::En);
     let snapshot = AppSnapshot {

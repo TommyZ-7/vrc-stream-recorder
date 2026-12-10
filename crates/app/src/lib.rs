@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod controller;
+pub mod immediate;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 #[cfg(target_os = "windows")]
