@@ -12,13 +12,13 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use vrc_platform::PlatformError;
-use windows::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
-    CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows::core::{BOOL, w};
@@ -56,13 +56,27 @@ pub fn install_quit_handler() -> Result<Receiver<()>, PlatformError> {
 /// without stdout/stderr. Attaching to the parent console and reopening
 /// `CONOUT$` restores normal CLI output without showing a modal dialog.
 pub fn attach_parent_console() {
+    // Redirected stdout/stderr must be preserved. In particular, packaging
+    // scripts run `--check` with Start-Process redirection; replacing those
+    // pipes with CONOUT$ would hide the check output and break the release.
+    // SAFETY: GetStdHandle is safe to query; an invalid handle simply means
+    // that stream was not inherited.
+    let stdout_ready = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
+        .map(|handle| !handle.is_invalid())
+        .unwrap_or(false);
+    // SAFETY: same as stdout.
+    let stderr_ready = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
+        .map(|handle| !handle.is_invalid())
+        .unwrap_or(false);
+    if stdout_ready && stderr_ready {
+        return;
+    }
+
     // SAFETY: AttachConsole accepts the documented parent-process constant and
     // fails harmlessly when the process was started from Explorer.
     let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
 
-    // Also refresh the handles when the process already had a console; this
-    // covers hosts that start the GUI from a console without inheriting the
-    // standard handles.
+    // Fill only the missing streams. Existing redirected handles stay intact.
     // SAFETY: `CONOUT$` is a static NUL-terminated name. The returned handle
     // is intentionally kept open for the process lifetime.
     unsafe {
@@ -75,16 +89,22 @@ pub fn attach_parent_console() {
             FILE_ATTRIBUTE_NORMAL,
             None,
         ) {
-            if handle != INVALID_HANDLE_VALUE {
-                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
-                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            if !handle.is_invalid() {
+                if !stdout_ready {
+                    let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                }
+                if !stderr_ready {
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+                }
                 // `SetStdHandle` stores the raw handle; it is intentionally
                 // kept valid for the process lifetime instead of closed here.
             }
         }
     }
 
-    log::debug!("parent console attach attempted (attached={attached})");
+    log::debug!(
+        "parent console attach attempted (attached={attached}, stdout_ready={stdout_ready}, stderr_ready={stderr_ready})"
+    );
 }
 
 unsafe extern "system" fn handler(control: u32) -> BOOL {
