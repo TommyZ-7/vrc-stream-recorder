@@ -117,6 +117,14 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'gst\plugins\gstspout2.dll') -PathType Leaf)) {
         throw 'installed gstspout2.dll is missing'
     }
+    foreach ($name in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $name) -PathType Leaf)) {
+            throw "installed Visual C++ runtime DLL is missing: $name"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "gst\bin\$name") -PathType Leaf)) {
+            throw "installed gst\bin Visual C++ runtime DLL is missing: $name"
+        }
+    }
     $runValue = Get-RunValue
     if (-not $runValue -or $runValue -notmatch 'vrc-stream-recorder\.exe') {
         throw "autostart Run value was not created: $runValue"
@@ -126,13 +134,14 @@ try {
     # GStreamer variables and use a fresh registry so the check cannot pass by
     # loading a separately installed GStreamer.
     $saved = @{}
-    foreach ($variable in @('GST_PLUGIN_PATH', 'GST_PLUGIN_PATH_1_0', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0', 'GST_REGISTRY')) {
+    foreach ($variable in @('GST_PLUGIN_PATH', 'GST_PLUGIN_PATH_1_0', 'GST_PLUGIN_SYSTEM_PATH', 'GST_PLUGIN_SYSTEM_PATH_1_0', 'GST_REGISTRY', 'GST_REGISTRY_1_0')) {
         $saved[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
         [Environment]::SetEnvironmentVariable($variable, $null, 'Process')
     }
     $registry = Join-Path $env:TEMP ("vrc-installed-check-{0}.bin" -f $PID)
     try {
         [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
+        [Environment]::SetEnvironmentVariable('GST_REGISTRY_1_0', $registry, 'Process')
         $output = & $exe --check 2>&1
         $checkCode = $LASTEXITCODE
         $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"

@@ -12,6 +12,7 @@
       - GStreamer 1.28 is loaded;
       - every required element, including spout2src and wasapi2src, is present;
       - the staged gst\plugins directory contains gstspout2.dll;
+      - the app-local VC++ runtime DLLs are present in the root and gst\bin;
       - no GStreamer command-line tools or documentation were staged.
 
 .EXAMPLE
@@ -51,6 +52,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $DistDir 'gstreamer-1.0-0.dll') -Pat
     throw "gstreamer-1.0-0.dll must be next to vrc-stream-recorder.exe for the Windows loader"
 }
 
+# App-local Microsoft VC++ runtime. The installer must not rely on a machine-wide
+# VC++ redistributable being present on a clean Windows 11 system.
+foreach ($name in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $DistDir $name) -PathType Leaf)) {
+        throw "required Visual C++ runtime DLL is missing from the staged root: $name"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $runtime $name) -PathType Leaf)) {
+        throw "required Visual C++ runtime DLL is missing from gst\bin: $name"
+    }
+}
+
 foreach ($forbidden in @(
     'gst-inspect-1.0.exe',
     'gst-launch-1.0.exe',
@@ -69,7 +81,8 @@ foreach ($variable in @(
     'GST_PLUGIN_PATH_1_0',
     'GST_PLUGIN_SYSTEM_PATH',
     'GST_PLUGIN_SYSTEM_PATH_1_0',
-    'GST_REGISTRY'
+    'GST_REGISTRY',
+    'GST_REGISTRY_1_0'
 )) {
     $saved[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
 }
@@ -83,6 +96,7 @@ try {
         [Environment]::SetEnvironmentVariable($variable, $plugins, 'Process')
     }
     [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
+    [Environment]::SetEnvironmentVariable('GST_REGISTRY_1_0', $registry, 'Process')
 
     $output = & $exe --check 2>&1
     $exitCode = $LASTEXITCODE

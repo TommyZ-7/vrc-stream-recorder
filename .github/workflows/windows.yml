@@ -21,25 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install GStreamer 1.28
+      - name: Install GStreamer 1.28 (pinned and checksum-verified)
         shell: pwsh
-        run: |
-          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/1.28.8/msvc/gstreamer-1.0-msvc-x86_64-1.28.8.exe"
-          Invoke-WebRequest -Uri $url -OutFile gstreamer.exe
-          # GStreamer 1.28 installers use Inno Setup, where /DIR is the full
-          # install directory rather than a parent. Install directly at the
-          # root the rest of the plan expects, with development headers and
-          # pkg-config files. Older installers were split runtime/devel.
-          $installer = Start-Process .\gstreamer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel','/DIR=C:\gstreamer\1.0\msvc_x86_64' -Wait -PassThru
-          if ($installer.ExitCode -ne 0) {
-            throw "GStreamer installer failed with exit code $($installer.ExitCode)"
-          }
-          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" >> $env:GITHUB_ENV
-          echo "PKG_CONFIG_PATH=C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
-          echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
+        run: ./scripts/install-gstreamer-windows.ps1
       # Compile every target so Windows-only test code cannot rot. Linux-only
       # tests are cfg-gated and compile as empty crates on Windows.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo check --workspace --all-targets --locked
       - name: Compile Windows integration tests
         shell: pwsh
