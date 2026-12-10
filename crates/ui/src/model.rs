@@ -30,6 +30,7 @@ pub enum Field {
     DiskThreshold,
     Autostart,
     AutoUpdate,
+    ImmediateMode,
     Language,
 }
 
@@ -53,6 +54,7 @@ impl Field {
         Field::DiskThreshold,
         Field::Autostart,
         Field::AutoUpdate,
+        Field::ImmediateMode,
         Field::Language,
     ];
 
@@ -100,6 +102,10 @@ pub struct SettingsModel {
     pub pipeline_locked: bool,
     pub state_label: String,
     pub resolved_path: Option<ResolvedPath>,
+    /// Whether the controller is in immediate Spout mode.
+    pub immediate_mode: bool,
+    /// Whether a stable Spout signal is currently present.
+    pub immediate_signal: bool,
     /// Combined snapshot summary and recent diagnostics ring-buffer lines.
     pub diagnostics: String,
     pub update: Option<String>,
@@ -116,12 +122,8 @@ impl SettingsModel {
     /// Create a model from the current configuration and recording flag.
     pub fn new(config: Config, recording: bool) -> SettingsModel {
         let errors = config.validate().err().unwrap_or_default();
-        let state_label = if recording {
-            "settings.state.recording"
-        } else {
-            "settings.state.idle"
-        }
-        .to_string();
+        let immediate_mode = config.system.immediate_mode;
+        let state_label = recording_state_label(immediate_mode, recording).to_string();
         SettingsModel {
             draft: config.clone(),
             errors,
@@ -129,6 +131,8 @@ impl SettingsModel {
             pipeline_locked: recording,
             state_label,
             resolved_path: None,
+            immediate_mode,
+            immediate_signal: false,
             diagnostics: String::new(),
             update: None,
             started_at: None,
@@ -173,15 +177,30 @@ impl SettingsModel {
     pub fn set_recording(&mut self, recording: bool) {
         self.recording = recording;
         self.pipeline_locked = recording;
-        self.state_label = if recording {
-            "settings.state.recording"
-        } else {
-            "settings.state.idle"
-        }
-        .to_string();
+        self.state_label = recording_state_label(self.immediate_mode, recording).to_string();
         if !recording {
             self.started_at = None;
         }
+    }
+
+    /// Whether the manual Start button is available.
+    ///
+    /// Immediate mode owns the recorder, so manual start is disabled while it
+    /// is ON even when the recorder is idle or showing a start failure.
+    pub fn can_start(&self) -> bool {
+        !self.immediate_mode
+            && matches!(
+                self.state_label.as_str(),
+                "settings.state.idle" | "settings.state.error"
+            )
+    }
+
+    /// Whether the manual Stop button is available.
+    ///
+    /// Immediate mode owns the recorder, so manual stop is disabled while it
+    /// is ON; turning the mode OFF leaves the current recording running.
+    pub fn can_stop(&self) -> bool {
+        !self.immediate_mode && self.recording
     }
 
     /// Replace the diagnostic log text taken from the shared ring buffer.
@@ -200,20 +219,22 @@ impl SettingsModel {
             &snapshot.state,
             State::Starting(_) | State::Recording(_) | State::Stopping(_)
         );
-        self.state_label = match snapshot.state {
-            State::Idle => "settings.state.idle",
-            State::Starting(_) => "settings.state.starting",
-            State::Recording(_) => "settings.state.recording",
-            State::Stopping(_) => "settings.state.stopping",
-            State::Error(_) => "settings.state.error",
-        }
-        .to_string();
+        self.immediate_mode = snapshot.immediate_mode;
+        self.immediate_signal = snapshot.immediate_signal;
+        self.state_label = state_label(snapshot.immediate_mode, &snapshot.state).to_string();
         self.resolved_path = snapshot.resolved.clone();
         self.update = snapshot.pending_update.clone();
         self.started_at = match &snapshot.state {
             State::Recording(session) => Some(session.started_at),
             _ => None,
         };
+        // OSC can toggle immediate mode while the settings window is open.
+        // Sync the checkbox when the user has not edited it, even if other
+        // fields are dirty, so a save cannot clobber the OSC change.
+        if self.draft.system.immediate_mode == self.last_saved.system.immediate_mode {
+            self.draft.system.immediate_mode = snapshot.immediate_mode;
+            self.last_saved.system.immediate_mode = snapshot.immediate_mode;
+        }
         // OSC can change the source while the settings window is open. Sync it
         // when the user has not edited the source combo itself, even if other
         // fields are dirty, so a save cannot clobber the OSC change.
@@ -253,6 +274,35 @@ impl SettingsModel {
             (true, false) => self.log_text.clone(),
             (false, false) => format!("{}\n\n{}", self.summary, self.log_text),
         };
+    }
+}
+
+fn state_label(immediate_mode: bool, state: &State) -> &'static str {
+    if immediate_mode {
+        return match state {
+            State::Recording(_) => "settings.state.immediate_recording",
+            State::Error(_) => "settings.state.immediate_failed",
+            State::Idle | State::Starting(_) | State::Stopping(_) => {
+                "settings.state.immediate_waiting"
+            }
+        };
+    }
+
+    match state {
+        State::Idle => "settings.state.idle",
+        State::Starting(_) => "settings.state.starting",
+        State::Recording(_) => "settings.state.recording",
+        State::Stopping(_) => "settings.state.stopping",
+        State::Error(_) => "settings.state.error",
+    }
+}
+
+fn recording_state_label(immediate_mode: bool, recording: bool) -> &'static str {
+    match (immediate_mode, recording) {
+        (true, true) => "settings.state.immediate_recording",
+        (true, false) => "settings.state.immediate_waiting",
+        (false, true) => "settings.state.recording",
+        (false, false) => "settings.state.idle",
     }
 }
 
@@ -390,6 +440,7 @@ mod tests {
             Field::DiskThreshold,
             Field::Autostart,
             Field::AutoUpdate,
+            Field::ImmediateMode,
             Field::Language,
         ] {
             assert!(
@@ -397,6 +448,164 @@ mod tests {
                 "{field:?} must stay editable while recording"
             );
         }
+    }
+
+    #[test]
+    fn immediate_mode_field_is_editable_while_recording() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.set_recording(true);
+
+        assert!(
+            m.is_pipeline_field_enabled(Field::ImmediateMode),
+            "immediate mode must be editable while recording"
+        );
+        assert!(Field::ALL.contains(&Field::ImmediateMode));
+    }
+
+    #[test]
+    fn snapshot_updates_immediate_fields_and_disables_manual_controls() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.set_snapshot(&recording_snapshot());
+        assert!(
+            m.can_stop(),
+            "manual stop is available without immediate mode"
+        );
+        assert!(!m.can_start());
+
+        let mut snapshot = recording_snapshot();
+        snapshot.immediate_mode = true;
+        snapshot.immediate_signal = true;
+        m.set_snapshot(&snapshot);
+        assert!(m.immediate_mode);
+        assert!(m.immediate_signal);
+        assert!(!m.can_start(), "manual start is disabled in immediate mode");
+        assert!(!m.can_stop(), "manual stop is disabled in immediate mode");
+        assert_eq!(m.state_label, "settings.state.immediate_recording");
+
+        snapshot.state = State::Idle;
+        snapshot.immediate_mode = false;
+        snapshot.immediate_signal = false;
+        m.set_snapshot(&snapshot);
+        assert!(!m.immediate_mode, "OFF returns manual controls");
+        assert!(!m.immediate_signal);
+        assert!(m.can_start());
+        assert!(!m.can_stop());
+        assert_eq!(m.state_label, "settings.state.idle");
+    }
+
+    #[test]
+    fn immediate_mode_state_labels_match_recording_error_and_waiting() {
+        let mut m = SettingsModel::new(Config::default(), false);
+
+        let mut snapshot = AppSnapshot {
+            immediate_mode: true,
+            ..AppSnapshot::default()
+        };
+        m.set_snapshot(&snapshot);
+        assert_eq!(m.state_label, "settings.state.immediate_waiting");
+        assert!(!m.can_start());
+        assert!(!m.can_stop());
+
+        snapshot.immediate_signal = true;
+        m.set_snapshot(&snapshot);
+        assert_eq!(m.state_label, "settings.state.immediate_waiting");
+
+        snapshot.state = State::Error(vrc_core::state::ErrorState {
+            kind: vrc_core::state::ErrorKind::Start,
+            message_key: "error.other",
+            detail: "boom".into(),
+        });
+        m.set_snapshot(&snapshot);
+        assert_eq!(m.state_label, "settings.state.immediate_failed");
+        assert!(!m.can_start());
+        assert!(!m.can_stop());
+
+        snapshot.state = recording_snapshot().state;
+        m.set_snapshot(&snapshot);
+        assert_eq!(m.state_label, "settings.state.immediate_recording");
+        assert!(!m.can_start());
+        assert!(!m.can_stop());
+    }
+
+    #[test]
+    fn immediate_mode_state_and_control_labels_exist_in_both_languages() {
+        for language in [Language::En, Language::Ja] {
+            let i18n = I18n::new(language);
+            for key in [
+                "settings.system.immediate_mode",
+                "settings.system.immediate_mode_hint",
+                "settings.osc.immediate_mode_param",
+                "settings.state.immediate_waiting",
+                "settings.state.immediate_recording",
+                "settings.state.immediate_failed",
+            ] {
+                assert_ne!(i18n.t(key), key, "{key} is missing for {language:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chatbox_field_and_locale_keys_are_absent() {
+        let field_names = format!("{:?}", Field::ALL);
+        assert!(!field_names.contains("Chatbox"), "{field_names}");
+
+        for language in [Language::En, Language::Ja] {
+            let i18n = I18n::new(language);
+            assert!(
+                !i18n
+                    .keys()
+                    .any(|key| key.to_ascii_lowercase().contains("chatbox")),
+                "chatbox keys must be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn osc_immediate_mode_parameter_is_editable_and_saved() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+        assert_eq!(
+            m.draft.osc.immediate_mode_param,
+            "VRCStreamCam_ImmediateMode"
+        );
+
+        m.draft.osc.immediate_mode_param = "CustomImmediate".into();
+        m.validate();
+        assert!(m.errors.is_empty());
+        assert!(m.can_save());
+        assert!(m.save(&actions));
+
+        match rx.try_recv() {
+            Ok(UiAction::SaveConfig(config)) => {
+                assert_eq!(config.osc.immediate_mode_param, "CustomImmediate");
+            }
+            other => panic!("expected SaveConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_syncs_immediate_mode_when_the_draft_is_clean() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        assert!(!m.draft.system.immediate_mode);
+
+        m.set_snapshot(&AppSnapshot {
+            immediate_mode: true,
+            ..AppSnapshot::default()
+        });
+        assert!(m.draft.system.immediate_mode);
+        assert!(m.last_saved.system.immediate_mode);
+        assert!(!m.can_save(), "syncing must not mark the model dirty");
+
+        m.draft.system.immediate_mode = false;
+        m.set_snapshot(&AppSnapshot {
+            immediate_mode: true,
+            ..AppSnapshot::default()
+        });
+        assert!(
+            !m.draft.system.immediate_mode,
+            "an explicit checkbox edit wins"
+        );
+        assert!(m.can_save());
     }
 
     #[test]

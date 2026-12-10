@@ -157,15 +157,12 @@ impl SettingsApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_stop = self.model.recording;
+                    let can_stop = self.model.can_stop();
                     let stop = ui.add_enabled(can_stop, egui::Button::new(i18n.t("settings.stop")));
                     if stop.clicked() {
                         self.send(UiAction::Stop);
                     }
-                    let can_start = matches!(
-                        self.model.state_label.as_str(),
-                        "settings.state.idle" | "settings.state.error"
-                    );
+                    let can_start = self.model.can_start();
                     let start =
                         ui.add_enabled(can_start, egui::Button::new(i18n.t("settings.start")));
                     if start.clicked() {
@@ -545,6 +542,10 @@ impl SettingsApp {
                         "settings.osc.vrchat_audio_source_param",
                         &mut self.model.draft.osc.vrchat_audio_source_param,
                     ),
+                    (
+                        "settings.osc.immediate_mode_param",
+                        &mut self.model.draft.osc.immediate_mode_param,
+                    ),
                 ] {
                     ui.label(i18n.t(label));
                     ui.add_enabled(
@@ -591,6 +592,21 @@ impl SettingsApp {
                 ui.add_enabled(
                     enabled,
                     egui::Checkbox::without_text(&mut self.model.draft.system.auto_update),
+                );
+                ui.end_row();
+
+                let enabled = self.field_enabled(Field::ImmediateMode);
+                ui.label(i18n.t("settings.system.immediate_mode"));
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.checkbox(&mut self.model.draft.system.immediate_mode, "");
+                });
+                ui.end_row();
+
+                ui.label("");
+                ui.label(
+                    egui::RichText::new(i18n.t("settings.system.immediate_mode_hint"))
+                        .weak()
+                        .small(),
                 );
                 ui.end_row();
 
@@ -860,9 +876,9 @@ fn state_badge<'a>(state_label: &'a str, i18n: &'a I18n) -> (egui::Color32, &'a 
 
 fn state_color(state_label: &str) -> egui::Color32 {
     match state_label {
-        "settings.state.recording" => theme::RECORDING,
+        "settings.state.recording" | "settings.state.immediate_recording" => theme::RECORDING,
         "settings.state.starting" | "settings.state.stopping" => theme::WARNING,
-        "settings.state.error" => theme::ERROR,
+        "settings.state.error" | "settings.state.immediate_failed" => theme::ERROR,
         _ => theme::ACCENT,
     }
 }
@@ -1023,6 +1039,54 @@ mod tests {
         app.tab = Tab::Osc;
         let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
         assert!(!output.shapes.is_empty(), "the OSC tab should paint");
+    }
+
+    #[test]
+    fn osc_immediate_mode_parameter_is_localized_and_rendered() {
+        for language in [Language::En, Language::Ja] {
+            let i18n = I18n::new(language);
+            assert_ne!(
+                i18n.t("settings.osc.immediate_mode_param"),
+                "settings.osc.immediate_mode_param"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        let mut config = Config::default();
+        config.osc.immediate_mode_param = "CustomImmediate".into();
+        let mut app = SettingsApp::with_context(&ctx, deps, config.clone(), true);
+
+        app.tab = Tab::Osc;
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        assert!(!output.shapes.is_empty(), "the OSC tab should paint");
+        assert_eq!(app.model.draft.osc.immediate_mode_param, "CustomImmediate");
+        assert_eq!(app.model.draft, config);
+    }
+
+    #[test]
+    fn immediate_mode_snapshot_renders_the_waiting_state_and_disables_manual_controls() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        *deps
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = AppSnapshot {
+            immediate_mode: true,
+            immediate_signal: false,
+            ..AppSnapshot::default()
+        };
+        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+
+        assert!(app.model.immediate_mode);
+        assert!(!app.model.immediate_signal);
+        assert_eq!(app.model.state_label, "settings.state.immediate_waiting");
+        assert!(!app.model.can_start());
+        assert!(!app.model.can_stop());
+
+        app.tab = Tab::System;
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        assert!(!output.shapes.is_empty(), "the System tab should paint");
     }
 
     #[test]
