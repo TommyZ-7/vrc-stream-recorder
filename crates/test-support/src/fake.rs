@@ -140,6 +140,10 @@ impl VideoInput for FakeVideoInput {
         Ok(bin.upcast())
     }
 
+    fn signal_present(&self) -> Result<bool, StartError> {
+        Ok(!self.missing.load(Ordering::SeqCst))
+    }
+
     fn last_new_frame(&self) -> Option<Instant> {
         *self.last_frame.lock().unwrap()
     }
@@ -391,4 +395,20 @@ impl DiskSpace for FakeDisk {
 
 fn gb_to_bytes(gb: f64) -> u64 {
     (gb * GIB) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_present_reflects_the_missing_flag() {
+        let input = FakeVideoInput::new();
+
+        assert_eq!(input.signal_present(), Ok(true));
+
+        input.set_missing(true);
+
+        assert_eq!(input.signal_present(), Ok(false));
+    }
 }

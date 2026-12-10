@@ -202,7 +202,7 @@ impl TestHarness {
         let deps = ControllerDeps {
             config,
             paths: Box::new(paths),
-            video: Box::new(video.clone()),
+            video: Arc::new(video.clone()),
             vrchat_audio: Box::new(vrchat_audio.clone()),
             mic_audio: Box::new(mic_audio.clone()),
             engine: Box::new(engine.clone()),

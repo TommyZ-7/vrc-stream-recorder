@@ -3,6 +3,7 @@
 //! Resolution-change split tests against the real GStreamer engine.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
@@ -78,7 +79,7 @@ impl RealHarness {
         let deps = ControllerDeps {
             config,
             paths: Box::new(paths),
-            video: Box::new(video.clone()),
+            video: Arc::new(video.clone()),
             vrchat_audio: Box::new(vrchat_audio.clone()),
             mic_audio: Box::new(FakeAudioInput::new("mic")),
             engine: Box::new(GstEngine::new().unwrap()),

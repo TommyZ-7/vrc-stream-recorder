@@ -8,6 +8,7 @@
 //! those integrations and tests can assert on exactly what was requested.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vrc_core::config::{Config, Language};
@@ -49,8 +50,8 @@ pub struct ControllerDeps {
     pub config: Config,
     /// Platform directories.
     pub paths: Box<dyn AppPaths>,
-    /// VRChat camera capture.
-    pub video: Box<dyn VideoInput>,
+    /// VRChat camera capture, shared with the immediate-signal watcher.
+    pub video: Arc<dyn VideoInput>,
     /// VRChat application audio capture.
     pub vrchat_audio: Box<dyn AudioInput>,
     /// Microphone capture.
@@ -93,7 +94,7 @@ pub enum SideEffect {
 pub struct Controller {
     config: Config,
     paths: Box<dyn AppPaths>,
-    video: Box<dyn VideoInput>,
+    video: Arc<dyn VideoInput>,
     vrchat_audio: Box<dyn AudioInput>,
     mic_audio: Box<dyn AudioInput>,
     engine: Box<dyn RecordingEngine>,

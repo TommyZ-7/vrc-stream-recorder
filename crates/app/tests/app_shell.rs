@@ -333,7 +333,7 @@ fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
     let dir = tempfile::tempdir().unwrap();
     let video = FakeVideoInput::new();
     video.set_missing(true);
-    let controller = startable_controller(Box::new(TinyEngine), Box::new(video), dir.path());
+    let controller = startable_controller(Box::new(TinyEngine), Arc::new(video), dir.path());
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
@@ -402,7 +402,7 @@ fn blocking_start_publishes_starting_before_completion() {
     };
     let controller = startable_controller(
         Box::new(engine),
-        Box::new(FakeVideoInput::new()),
+        Arc::new(FakeVideoInput::new()),
         dir.path(),
     );
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
@@ -542,7 +542,7 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
     let dir = tempfile::tempdir().unwrap();
     let controller = startable_controller(
         Box::new(PanicEngine),
-        Box::new(FakeVideoInput::new()),
+        Arc::new(FakeVideoInput::new()),
         dir.path(),
     );
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
@@ -603,7 +603,7 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
 
 fn startable_controller(
     engine: Box<dyn RecordingEngine>,
-    video: Box<dyn vrc_platform::VideoInput>,
+    video: Arc<dyn vrc_platform::VideoInput>,
     root: &Path,
 ) -> Controller {
     let mut config = Config::default();
@@ -632,7 +632,7 @@ fn test_controller() -> Controller {
         paths: Box::new(FakePaths::new(std::path::PathBuf::from(
             "/tmp/vrc-app-shell-test",
         ))),
-        video: Box::new(FakeVideoInput::new()),
+        video: Arc::new(FakeVideoInput::new()),
         vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
         mic_audio: Box::new(FakeAudioInput::new("mic")),
         engine: Box::new(TinyEngine),

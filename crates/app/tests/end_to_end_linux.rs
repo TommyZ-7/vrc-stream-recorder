@@ -13,6 +13,7 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use vrc_app::commands::{Command, StartOrigin, StopOrigin};
@@ -61,7 +62,7 @@ impl RealHarness {
         let deps = ControllerDeps {
             config,
             paths: Box::new(paths),
-            video: Box::new(FakeVideoInput::new()),
+            video: Arc::new(FakeVideoInput::new()),
             vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
             mic_audio: Box::new(FakeAudioInput::new("mic")),
             engine: Box::new(GstEngine::new().expect("failed to create the GStreamer engine")),

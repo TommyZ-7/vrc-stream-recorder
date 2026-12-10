@@ -47,6 +47,13 @@ pub trait VideoInput: Send + Sync {
     /// Build the source element for a recording pipeline.
     fn build_src(&self, info: &VideoInputInfo) -> Result<gst::Element, StartError>;
 
+    /// Whether a sender is currently publishing a signal.
+    ///
+    /// This is a lightweight check for the immediate-mode watcher. It must not
+    /// build a capture pipeline or wait for a frame. A missing sender is
+    /// `Ok(false)`; only an inability to determine presence is an error.
+    fn signal_present(&self) -> Result<bool, StartError>;
+
     /// When the source last delivered a new frame, if it ever has.
     ///
     /// The recording controller uses this to detect a stalled capture without

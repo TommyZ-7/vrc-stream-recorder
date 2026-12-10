@@ -98,6 +98,10 @@ impl VideoInput for WindowsTestVideoInput {
         Ok(bin.upcast())
     }
 
+    fn signal_present(&self) -> Result<bool, StartError> {
+        Ok(true)
+    }
+
     fn last_new_frame(&self) -> Option<Instant> {
         *self
             .last_frame

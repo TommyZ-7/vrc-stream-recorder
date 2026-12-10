@@ -224,6 +224,11 @@ impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
         Ok(src)
     }
 
+    fn signal_present(&self) -> Result<bool, StartError> {
+        let nodes = self.discover_nodes()?;
+        Ok(select_vrc_node(&nodes).is_some())
+    }
+
     fn last_new_frame(&self) -> Option<Instant> {
         last_frame_time(&self.last_frame)
     }
@@ -301,6 +306,10 @@ impl VideoInput for TestVideoInput {
             .map_err(|err| pipeline_error(format!("failed to export test source: {err}")))?;
 
         Ok(bin.upcast())
+    }
+
+    fn signal_present(&self) -> Result<bool, StartError> {
+        Ok(true)
     }
 
     fn last_new_frame(&self) -> Option<Instant> {
@@ -805,6 +814,44 @@ mod tests {
     }
 
     #[test]
+    fn signal_present_detects_the_vrc_sender_without_a_pipeline() {
+        let runner = FakeRunner::ok(FIXTURE);
+        let input = PipeWireVideoInput::new(runner.clone());
+
+        assert_eq!(input.signal_present(), Ok(true));
+        assert_eq!(runner.calls(), vec![("pw-dump".to_owned(), Vec::new())]);
+    }
+
+    #[test]
+    fn signal_present_is_false_without_a_vrc_node() {
+        let json = r#"[
+            {
+                "id": 7,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Video/Source",
+                        "node.name": "camera",
+                        "node.description": "Webcam"
+                    }
+                }
+            }
+        ]"#;
+        let input = PipeWireVideoInput::new(FakeRunner::ok(json));
+
+        assert_eq!(input.signal_present(), Ok(false));
+    }
+
+    #[test]
+    fn signal_present_propagates_discovery_failures() {
+        let input = PipeWireVideoInput::new(FakeRunner::failing());
+
+        let error = input.signal_present().unwrap_err();
+
+        assert!(matches!(error, StartError::VideoUnavailable(_)));
+    }
+
+    #[test]
     fn probe_without_a_vrc_sender_reports_it_as_unavailable() {
         let input = PipeWireVideoInput::new(FakeRunner::ok("[]"));
 
@@ -1069,6 +1116,13 @@ mod tests {
     #[cfg(feature = "test-source")]
     mod test_source {
         use super::*;
+
+        #[test]
+        fn signal_present_is_always_true_for_the_test_source() {
+            let input = TestVideoInput::new();
+
+            assert_eq!(input.signal_present(), Ok(true));
+        }
 
         #[test]
         fn probe_reports_1080p_bgra_without_counting_a_frame() {
