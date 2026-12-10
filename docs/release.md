@@ -322,6 +322,9 @@ cargo run -p vrc-xtask -- sign-manifest \
   | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 
 # 4. 11 資産だけを下書きでアップロードし、確認後に公開
+#    事前に v0.2.1 タグを release commit に push しておく
+git tag v0.2.1
+git push origin v0.2.1
 assets=(
   "dist/gstreamer-1.28.8-linux-x86_64.tar.xz"
   "dist/VRCStreamRecorder-0.2.1-windows-x86_64-setup.exe"
