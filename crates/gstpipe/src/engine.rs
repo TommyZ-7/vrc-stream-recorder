@@ -1058,6 +1058,56 @@ mod tests {
     }
 
     #[test]
+    fn spout_format_change_element_message_is_reported_as_a_resolution_change() {
+        crate::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let bus = pipeline.bus().unwrap();
+        let structure = gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+            .field("width", 1280u32)
+            .field("height", 720u32)
+            .field("dxgi-format", 87u32)
+            .build();
+        pipeline
+            .post_message(
+                gst::message::Element::builder(structure)
+                    .src(&pipeline)
+                    .build(),
+            )
+            .unwrap();
+
+        let mut engine = GstEngine {
+            active: Some(ActivePipeline {
+                pipeline,
+                bus,
+                output_path: PathBuf::new(),
+                session: idle_session(),
+                resolution: Arc::new(Mutex::new(None)),
+                blocked: Arc::new(AtomicBool::new(false)),
+                last_resolution: None,
+                blocked_reported: false,
+                _video_probe: None,
+                terminal: None,
+                video_buffers: Arc::new(AtomicU64::new(0)),
+                audio_buffers: Vec::new(),
+                audio_expected: false,
+                _handles: Vec::new(),
+            }),
+        };
+
+        let events = engine.poll_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                EngineEvent::ResolutionChanged {
+                    width: 1280,
+                    height: 720
+                }
+            )),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
     fn active_pipeline_owns_audio_handles_until_dropped() {
         crate::init().unwrap();
         let pipeline = gst::Pipeline::new();
