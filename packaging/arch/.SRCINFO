@@ -1,6 +1,6 @@
 pkgbase = vrc-stream-recorder
 	pkgdesc = VRChat Stream Camera recorder
-	pkgver = 0.2.1
+	pkgver = 0.2.2
 	pkgrel = 1
 	url = https://github.com/TommyZ-7/vrc-stream-recorder
 	install = vrc-stream-recorder.install
@@ -51,7 +51,7 @@ pkgbase = vrc-stream-recorder
 	optdepends = nvidia-utils: NVENC H.264 encoder
 	optdepends = intel-media-driver: Intel QSV / VA-API backend
 	options = !lto
-	source = vrc-stream-recorder-0.2.1.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.2.1.tar.gz
+	source = vrc-stream-recorder-0.2.2.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.2.2.tar.gz
 	sha256sums = c5d84386fea6fb1cc832368ced9a9f601edd6650e44985a853a7bfd67b9044de
 
 pkgname = vrc-stream-recorder

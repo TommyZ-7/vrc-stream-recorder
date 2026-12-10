@@ -24,7 +24,7 @@
 # Usage:
 #   scripts/acceptance-linux.sh --quick
 #   scripts/acceptance-linux.sh                  # full 30-second matrix
-#   scripts/acceptance-linux.sh --app ./dist/VRCStreamRecorder-0.2.1-linux-x86_64.AppImage --quick
+#   scripts/acceptance-linux.sh --app ./dist/VRCStreamRecorder-0.2.2-linux-x86_64.AppImage --quick
 #   sudo scripts/acceptance-linux.sh --disk-test
 #
 # Exit code 0 means every case that ran passed. Skipped cases (no root, no

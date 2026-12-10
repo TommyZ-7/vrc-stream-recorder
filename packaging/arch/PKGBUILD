@@ -10,7 +10,7 @@
 # Arch packaging version detected by CI; see docs/release.md.
 
 pkgname=vrc-stream-recorder
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="VRChat Stream Camera recorder"
 arch=('x86_64')
@@ -72,7 +72,7 @@ optdepends=(
 )
 install="$pkgname.install"
 # Keep the tag URL (not a branch) and replace the checksum when pkgver changes:
-#   curl -fL https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.2.1.tar.gz | sha256sum
+#   curl -fL https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.2.2.tar.gz | sha256sum
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('c5d84386fea6fb1cc832368ced9a9f601edd6650e44985a853a7bfd67b9044de')
 
