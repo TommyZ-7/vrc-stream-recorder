@@ -12,7 +12,7 @@ use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::plan::AudioPlan;
 use vrc_core::state::{RecordingSession, ResolvedPath, State, StopReason};
-use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_osc::OscEvent;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
@@ -84,10 +84,10 @@ impl RecordingEngine for FakeEngine {
         })
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
-        Err(StartError::Other(
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
+        Err(SplitError::Start(StartError::Other(
             "FakeEngine does not implement split".into(),
-        ))
+        )))
     }
 
     fn poll_events(&mut self) -> Vec<EngineEvent> {
@@ -221,8 +221,12 @@ fn osc_audio_toggles_apply_to_the_next_recording_only() {
 
     let effects = h.handle(Command::Osc(OscEvent::Mic(false)));
     assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert!(!h.controller.snapshot().audio_mic_enabled);
     let effects = h.handle(Command::Osc(OscEvent::VrchatAudio(false)));
     assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    let snapshot = h.controller.snapshot();
+    assert!(!snapshot.audio_vrchat_enabled);
+    assert!(!snapshot.audio_mic_enabled);
 
     assert_eq!(
         h.recording_plan().audio,

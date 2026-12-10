@@ -48,6 +48,7 @@ struct RealHarness {
     controller: HarnessController,
     video: FakeVideoInput,
     vrchat_audio: FakeAudioInput,
+    disk: FakeDisk,
     osc: FakeOsc,
     output_dir: PathBuf,
     _temp: tempfile::TempDir,
@@ -86,7 +87,7 @@ impl RealHarness {
             notifier: Box::new(notifier.clone()),
             osc: Box::new(osc.clone()),
             clock: Box::new(FakeClock::new(Instant::now())),
-            disk: Box::new(disk),
+            disk: Box::new(disk.clone()),
             update: None,
         };
 
@@ -100,6 +101,7 @@ impl RealHarness {
             controller,
             video,
             vrchat_audio,
+            disk,
             osc,
             output_dir,
             _temp: temp,
@@ -294,6 +296,46 @@ fn resolution_change_splits_files_and_keeps_recording_state() {
     let second = assert_playable(&files[1]);
     assert_eq!(first["streams"][0]["width"], 1920);
     assert_eq!(second["streams"][0]["width"], 1280);
+}
+
+#[test]
+fn split_with_low_disk_finalizes_the_old_file_and_does_not_start_one() {
+    let mut h = RealHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    h.wait_for_frame();
+    h.controller.handle(Command::Tick);
+    assert_eq!(h.output_files().len(), 1);
+
+    // The threshold is 1 GiB, so a split requires 2 GiB like a normal start.
+    h.disk.set_gb(1.5);
+    h.video.change_resolution(1280, 720);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        h.controller.handle(Command::Tick);
+        if matches!(h.controller.snapshot().state, State::Error(_)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the split disk failure; state {:?}",
+            h.controller.snapshot().state
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let snapshot = h.controller.snapshot();
+    let State::Error(error) = &snapshot.state else {
+        panic!("expected a disk start error, got {:?}", snapshot.state);
+    };
+    assert_eq!(error.kind, vrc_core::state::ErrorKind::Start);
+    assert_eq!(error.message_key, "error.disk_low");
+
+    let files = h.output_files();
+    assert_eq!(files.len(), 1, "the split must not open a new file");
+    assert_playable(&files[0]);
 }
 
 #[test]

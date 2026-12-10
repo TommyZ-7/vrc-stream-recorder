@@ -15,7 +15,7 @@ use vrc_app::update::UpdateBackend;
 use vrc_core::config::{Config, EncoderId, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::state::{RecordingSession, ResolvedPath, State, StopReason};
-use vrc_gstpipe::engine::{FinalizeResult, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_platform::audio::Notification;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
@@ -136,8 +136,10 @@ impl RecordingEngine for FakeEngine {
         })
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
-        Err(StartError::Other("split is not implemented".into()))
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
+        Err(SplitError::Start(StartError::Other(
+            "split is not implemented".into(),
+        )))
     }
 
     fn poll_events(&mut self) -> Vec<vrc_gstpipe::engine::EngineEvent> {

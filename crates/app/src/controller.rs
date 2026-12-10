@@ -7,7 +7,7 @@
 //! instead of touching the tray, OSC, or UI directly, so the app shell owns
 //! those integrations and tests can assert on exactly what was requested.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vrc_core::config::{Config, Language};
@@ -21,7 +21,7 @@ use vrc_core::state::{
 };
 use vrc_gstpipe::audio::build_audio_tracks;
 use vrc_gstpipe::encoder::{ResolvedEncoder, resolve_encoders};
-use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, RecordingEngine, SplitError, StartRequest};
 use vrc_osc::OscEvent;
 use vrc_platform::audio::{
     AudioInput, AudioSourceConfig, Clock, DiskSpace, Notification, Notifier, OscSink,
@@ -183,6 +183,8 @@ impl Controller {
                 .as_ref()
                 .map(|update| update.version.to_string()),
             audio_vrchat_system_audio: self.config.audio.vrchat_system_audio,
+            audio_vrchat_enabled: self.config.audio.vrchat_enabled,
+            audio_mic_enabled: self.config.audio.mic_enabled,
         }
     }
 
@@ -356,9 +358,6 @@ impl Controller {
             available as f64 / GIB as f64,
         );
 
-        let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
-            .with_source_size(info.width, info.height);
-
         self.state = State::Starting(StartStep::ProbeEncoder);
         log::info!(
             "start: resolving encoders (configured={:?})",
@@ -387,6 +386,11 @@ impl Controller {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+
+        // All preflight checks succeeded. Stamp the recording start now that
+        // the plan can no longer be discarded by a failed probe.
+        let plan = RecordingPlan::from_config(&self.config, chrono::Local::now(), &output_dir)
+            .with_source_size(info.width, info.height);
 
         self.state = State::Starting(StartStep::BuildPipeline);
         log::info!(
@@ -423,6 +427,21 @@ impl Controller {
     }
 
     fn fail_start(&mut self, err: StartError) -> Vec<SideEffect> {
+        // A raced or partially failed start can leave the engine active while
+        // the controller never entered Recording. Finalize that file before
+        // publishing the start error.
+        if self.engine.is_recording() {
+            log::warn!("start failed while the engine was active; stopping it");
+            match self.engine.stop(StopReason::PipelineError) {
+                Ok(result) => log::info!(
+                    "start cleanup finalized: path={} bytes={}",
+                    result.path.display(),
+                    result.bytes,
+                ),
+                Err(stop_err) => log::warn!("start cleanup finalization failed: {stop_err}"),
+            }
+        }
+
         let detail = err.detail();
         log::warn!("recording start failed: {detail}");
         let error = ErrorState {
@@ -432,6 +451,7 @@ impl Controller {
         };
         self.last_error = Some(error.clone());
         self.state = State::Error(error);
+        self.resolved = None;
         self.video_info = None;
         self.encoders.clear();
         self.last_frame_at = None;
@@ -450,7 +470,7 @@ impl Controller {
         self.video_info = None;
         self.encoders.clear();
 
-        if !self.state.is_recording() {
+        if !self.state.is_recording() && !self.engine.is_recording() {
             if matches!(&self.state, State::Starting(_)) {
                 log::info!("stop: rejected because start is still running");
                 return vec![SideEffect::Notify(Notification::Other(
@@ -499,7 +519,22 @@ impl Controller {
     }
 
     fn fail_finalize(&mut self, err: FinalizeError) -> Vec<SideEffect> {
-        let detail = err.to_string();
+        self.fail_finalize_with_path(err, None)
+    }
+
+    /// Report a finalization failure, naming the file when it is known.
+    ///
+    /// A failed split keeps the old session path available; including it in
+    /// the diagnostic lets the user find the file that may need repair.
+    fn fail_finalize_with_path(
+        &mut self,
+        err: FinalizeError,
+        path: Option<&Path>,
+    ) -> Vec<SideEffect> {
+        let detail = match path {
+            Some(path) => format!("{err} (recording file: {})", path.display()),
+            None => err.to_string(),
+        };
         log::error!("recording finalization failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Finalize,
@@ -518,7 +553,7 @@ impl Controller {
 
     fn quit(&mut self) -> Vec<SideEffect> {
         log::info!("quit: requested");
-        let mut effects = if self.state.is_recording() {
+        let mut effects = if self.state.is_recording() || self.engine.is_recording() {
             self.stop(StopOrigin::AppExit)
         } else if matches!(&self.state, State::Starting(_) | State::Stopping(_)) {
             vec![SideEffect::Notify(Notification::Other(
@@ -598,6 +633,7 @@ impl Controller {
             return Vec::new();
         };
         let plan = session.plan.clone();
+        let old_path = session.path.clone();
         let Some(stored_info) = self.video_info.clone() else {
             return self.split_preparation_failed(StartError::Other(
                 "the video input info is unavailable".into(),
@@ -605,6 +641,12 @@ impl Controller {
         };
         let encoders = self.encoders.clone();
         let audio_plan = plan.audio.clone();
+        let output_dir = plan.output_dir.clone();
+        let required_gb = self.config.system.disk_threshold_gb.saturating_add(1);
+        let required_bytes = u64::from(required_gb) * GIB;
+        let disk = self.disk.as_ref();
+        let language = self.config.system.language;
+        let os_locale = sys_locale::get_locale();
         let video_input = self.video.as_ref();
         let vrchat_input = self.vrchat_audio.as_ref();
         let mic_input = self.mic_audio.as_ref();
@@ -615,6 +657,27 @@ impl Controller {
         // instead of trusting a resolution event that may already be stale.
         let result = {
             let mut build = || -> Result<StartRequest, StartError> {
+                // Match the normal start preflight before touching the source:
+                // the old file is already finalized and a new one must not be
+                // opened on a nearly full disk.
+                std::fs::create_dir_all(&output_dir).map_err(|err| {
+                    StartError::OutputDirUnavailable(format!("{}: {err}", output_dir.display()))
+                })?;
+                let available = disk.available(&output_dir).map_err(|err| {
+                    StartError::Other(localized_tf_text(
+                        language,
+                        os_locale.as_deref(),
+                        "notify.disk_check_failed",
+                        &[("detail", &err.to_string())],
+                    ))
+                })?;
+                if available < required_bytes {
+                    return Err(StartError::DiskSpaceLow {
+                        available_gb: available as f64 / GIB as f64,
+                        required_gb,
+                    });
+                }
+
                 let info = video_input.probe()?;
                 let mut new_plan = plan.clone().with_source_size(info.width, info.height);
                 new_plan.started_at = chrono::Local::now();
@@ -674,8 +737,17 @@ impl Controller {
                 self.last_disk_check = Some(now);
                 vec![SideEffect::SnapshotChanged]
             }
-            Err(err) if self.engine.is_recording() => self.split_preparation_failed(err),
-            Err(err) => self.fail_start(err),
+            Err(SplitError::Finalize(err)) => {
+                log::error!(
+                    "split: finalizing the previous file {} failed",
+                    old_path.display()
+                );
+                self.fail_finalize_with_path(err, Some(&old_path))
+            }
+            Err(SplitError::Start(err)) if self.engine.is_recording() => {
+                self.split_preparation_failed(err)
+            }
+            Err(SplitError::Start(err)) => self.fail_start(err),
         }
     }
 

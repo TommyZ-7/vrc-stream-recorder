@@ -27,7 +27,7 @@ use vrc_core::state::{
     AppSnapshot, ErrorKind, ErrorState, RecordingSession, ResolvedPath, StartStep, State,
     StopReason,
 };
-use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, StartRequest};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_platform::audio::Notification;
 use vrc_platform::tray::{TrayCommand, TrayState};
 #[cfg(target_os = "linux")]
@@ -600,7 +600,7 @@ impl RecordingEngine for TinyEngine {
         panic!("the shell test must not stop a recording")
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("the shell test must not split a recording")
     }
 
@@ -635,7 +635,7 @@ impl RecordingEngine for BlockingEngine {
         })
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("the blocking engine test must not split")
     }
 
@@ -660,7 +660,7 @@ impl RecordingEngine for PanicEngine {
         panic!("fake engine panic while stopping")
     }
 
-    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, StartError> {
+    fn split(&mut self, _req: StartRequest) -> Result<RecordingSession, SplitError> {
         panic!("fake engine panic while splitting")
     }
 
