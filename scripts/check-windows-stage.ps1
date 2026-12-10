@@ -88,6 +88,8 @@ foreach ($variable in @(
 }
 
 $registry = Join-Path $env:TEMP ("vrc-stream-recorder-check-{0}.bin" -f $PID)
+$stdoutPath = Join-Path $env:TEMP ("vrc-stream-recorder-check-{0}.out" -f $PID)
+$stderrPath = Join-Path $env:TEMP ("vrc-stream-recorder-check-{0}.err" -f $PID)
 $exitCode = 1
 $text = ''
 try {
@@ -98,16 +100,30 @@ try {
     [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
     [Environment]::SetEnvironmentVariable('GST_REGISTRY_1_0', $registry, 'Process')
 
-    $output = & $exe --check 2>&1
-    $exitCode = $LASTEXITCODE
+    # The release application uses the Windows GUI subsystem, so PowerShell's
+    # call operator does not wait for it and $LASTEXITCODE is not set. Launch it
+    # explicitly, wait for completion, and capture both streams.
+    $process = Start-Process -FilePath $exe -ArgumentList '--check' `
+        -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+    $exitCode = $process.ExitCode
+    $output = @()
+    if (Test-Path -LiteralPath $stdoutPath) {
+        $output += Get-Content -LiteralPath $stdoutPath
+    }
+    if (Test-Path -LiteralPath $stderrPath) {
+        $output += Get-Content -LiteralPath $stderrPath
+    }
     $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
     Write-Host $text
 } finally {
     foreach ($variable in $saved.Keys) {
         [Environment]::SetEnvironmentVariable($variable, $saved[$variable], 'Process')
     }
-    if (Test-Path -LiteralPath $registry) {
-        Remove-Item -LiteralPath $registry -Force -ErrorAction SilentlyContinue
+    foreach ($path in @($registry, $stdoutPath, $stderrPath)) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
