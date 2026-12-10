@@ -71,7 +71,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
     use vrc_ipc::IpcListener;
-    use vrc_osc::OscService;
+    use vrc_osc::{OscInitialState, OscService};
     use vrc_platform::AppPaths;
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_linux::{LinuxNotifier, LinuxPaths, LinuxTray};
@@ -134,12 +134,15 @@ fn run_app(args: AppArgs) -> ExitCode {
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
+    let osc_state = OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start_with_source(
-            config.osc.clone(),
-            osc_tx.clone(),
-            config.audio.vrchat_system_audio,
-        ) {
+        match OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");
@@ -231,7 +234,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
     use vrc_ipc::IpcListener;
-    use vrc_osc::OscService;
+    use vrc_osc::{OscInitialState, OscService};
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_windows::{
         WindowsNotifier, WindowsPaths, WindowsTray, ensure_windows_11, show_error_dialog,
@@ -328,12 +331,15 @@ fn run_app(args: AppArgs) -> ExitCode {
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
+    let osc_state = OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start_with_source(
-            config.osc.clone(),
-            osc_tx.clone(),
-            config.audio.vrchat_system_audio,
-        ) {
+        match OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");

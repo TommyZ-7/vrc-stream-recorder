@@ -211,18 +211,29 @@ impl Controller {
     /// Invalid commands return `None` so an active recording is never replaced
     /// by a provisional state that does not match reality.
     pub fn provisional_snapshot(&self, command: &Command) -> Option<AppSnapshot> {
-        let idle_or_error = matches!(&self.state, State::Idle | State::Error(_));
         let state = match command {
-            Command::Start { origin } if self.start_allowed(*origin) && idle_or_error => {
+            Command::Start { origin } if self.start_allowed(*origin) && self.idle_or_error() => {
                 State::Starting(StartStep::CheckVideo)
             }
             Command::ImmediateSignal { present: true }
-                if self.immediate_mode_enabled() && !self.immediate_latched && idle_or_error =>
+                if self.predicts_immediate_start(self.immediate_mode_enabled(), true) =>
+            {
+                State::Starting(StartStep::CheckVideo)
+            }
+            Command::Osc(OscEvent::ImmediateMode(true))
+                if self.predicts_immediate_start(true, self.immediate_signal) =>
+            {
+                State::Starting(StartStep::CheckVideo)
+            }
+            Command::SaveConfig(config)
+                if config.system.immediate_mode
+                    && config.validate().is_ok()
+                    && self.predicts_immediate_start(true, self.immediate_signal) =>
             {
                 State::Starting(StartStep::CheckVideo)
             }
             Command::Osc(OscEvent::Record(true))
-                if !self.immediate_mode_enabled() && idle_or_error =>
+                if !self.immediate_mode_enabled() && self.idle_or_error() =>
             {
                 State::Starting(StartStep::CheckVideo)
             }
@@ -280,7 +291,31 @@ impl Controller {
                 config.audio.vrchat_system_audio = system_wide;
                 self.save_config(config)
             }
+            OscEvent::ImmediateMode(enabled) => {
+                log::info!("OSC immediate mode: enabled={enabled}");
+                let mut config = self.config.clone();
+                config.system.immediate_mode = enabled;
+                self.save_config(config)
+            }
         }
+    }
+
+    /// Whether the recorder is idle or showing a recoverable error.
+    fn idle_or_error(&self) -> bool {
+        matches!(&self.state, State::Idle | State::Error(_))
+    }
+
+    /// Whether enabling immediate mode now would attempt a start.
+    ///
+    /// A mode that is currently off re-arms the latch before starting; a mode
+    /// that is already on keeps it. This mirrors the start gate so a
+    /// provisional snapshot never promises a start that stays latched.
+    fn predicts_immediate_start(&self, mode_after: bool, signal_present: bool) -> bool {
+        if !mode_after || !signal_present {
+            return false;
+        }
+        let latched = self.immediate_mode_enabled() && self.immediate_latched;
+        !latched && self.idle_or_error()
     }
 
     /// Whether immediate Spout recording is enabled.
@@ -332,6 +367,16 @@ impl Controller {
 
         self.immediate_latched = true;
         self.start(StartOrigin::Immediate)
+    }
+
+    /// Latch an immediate-mode failure while the Spout signal stays present.
+    ///
+    /// The watcher only publishes transitions, so a persistent fault must not
+    /// be retried until the signal disappears or the mode is re-enabled.
+    fn latch_immediate_failure(&mut self) {
+        if self.immediate_mode_enabled() && self.immediate_signal {
+            self.immediate_latched = true;
+        }
     }
 
     fn start(&mut self, origin: StartOrigin) -> Vec<SideEffect> {
@@ -501,6 +546,7 @@ impl Controller {
     }
 
     fn fail_start(&mut self, err: StartError) -> Vec<SideEffect> {
+        self.latch_immediate_failure();
         // A raced or partially failed start can leave the engine active while
         // the controller never entered Recording. Finalize that file before
         // publishing the start error.
@@ -561,11 +607,8 @@ impl Controller {
 
         // An automatic stop keeps immediate mode latched while the signal is
         // still present, so a persistent fault cannot restart in a loop.
-        if matches!(origin, StopOrigin::Auto(_))
-            && self.immediate_mode_enabled()
-            && self.immediate_signal
-        {
-            self.immediate_latched = true;
+        if matches!(origin, StopOrigin::Auto(_)) {
+            self.latch_immediate_failure();
         }
 
         let reason = stop_reason(origin);
@@ -614,6 +657,7 @@ impl Controller {
         err: FinalizeError,
         path: Option<&Path>,
     ) -> Vec<SideEffect> {
+        self.latch_immediate_failure();
         let detail = match path {
             Some(path) => format!("{err} (recording file: {})", path.display()),
             None => err.to_string(),
@@ -907,8 +951,13 @@ impl Controller {
                     self.immediate_latched = false;
                 }
 
-                let mut effects = vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged];
-                effects.extend(self.try_immediate_start());
+                let mut effects = vec![SideEffect::ConfigSaved];
+                let start_effects = self.try_immediate_start();
+                let start_changed_snapshot = start_effects.contains(&SideEffect::SnapshotChanged);
+                effects.extend(start_effects);
+                if !start_changed_snapshot {
+                    effects.push(SideEffect::SnapshotChanged);
+                }
                 effects
             }
             Err(errors) => {

@@ -1383,6 +1383,7 @@ impl Shell {
             snapshot.audio_mic_enabled,
             snapshot.audio_vrchat_enabled,
             snapshot.audio_vrchat_system_audio,
+            snapshot.immediate_mode,
         )
     }
 
@@ -2373,7 +2374,17 @@ mod tests {
         shell.current_osc().unwrap().set_record(true);
         let mut buffer = [0_u8; 1024];
         let (len, _) = receiver.recv_from(&mut buffer).unwrap();
-        assert!(len > 0, "the restarted service must still send write-back");
+        let packet = &buffer[..len];
+        assert!(
+            packet
+                .windows(b"/avatar/parameters/RestartedRecord".len())
+                .any(|window| window == b"/avatar/parameters/RestartedRecord"),
+            "the restarted service must write the changed record parameter: {packet:?}"
+        );
+        assert!(
+            packet.ends_with(b",T\0\0"),
+            "record=true expected: {packet:?}"
+        );
 
         // A conflicting listen port must leave the previous service running.
         let old_port = shell.current_osc().unwrap().local_addr().port();
@@ -2423,6 +2434,27 @@ mod tests {
             }),
             ..AppSnapshot::default()
         }
+    }
+
+    #[test]
+    fn osc_initial_state_follows_the_snapshot_including_immediate_mode() {
+        let (osc_tx, _osc_rx) = unbounded();
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::for_test(dir.path(), false).with_osc(None, osc_tx);
+
+        let mut snapshot = recording_snapshot();
+        snapshot.audio_mic_enabled = false;
+        snapshot.audio_vrchat_enabled = false;
+        snapshot.audio_vrchat_system_audio = true;
+        snapshot.immediate_mode = true;
+        *shell.snapshot.write().unwrap() = snapshot;
+
+        let state = shell.osc_initial_state();
+        assert!(state.record);
+        assert!(!state.mic);
+        assert!(!state.vrchat_audio);
+        assert!(state.vrchat_system_audio);
+        assert!(state.immediate_mode);
     }
 
     #[test]
