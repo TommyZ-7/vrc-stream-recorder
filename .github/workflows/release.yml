@@ -567,6 +567,8 @@ jobs:
             --out dist/latest.json.sig
           rm -f "$key_file"
           test -s dist/latest.json.sig
+          # Verify against the full trusted set embedded in the binaries. During
+          # rotation this may be old,new; sign-manifest must use one of them.
           cargo run --locked -p vrc-xtask -- verify-manifest \
             --manifest dist/latest.json \
             --sig dist/latest.json.sig \
