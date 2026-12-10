@@ -1,9 +1,13 @@
 # Maintainer: TommyZ-7 <tommyz7@users.noreply.github.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# The application and a private GStreamer 1.28.8 runtime are installed under
-# /opt/vrc-stream-recorder. GStreamer packages are build-time dependencies only;
-# the installed package has no GStreamer runtime dependency.
+# The application and a private copy of Arch's native GStreamer 1.28.x runtime
+# are installed under /opt/vrc-stream-recorder. GStreamer packages are
+# build-time dependencies only; the installed package has no GStreamer runtime
+# dependency. Unlike the Windows and Ubuntu portable packages, this package does
+# not bundle GStreamer 1.28.8 from upstream: it stages the Arch Linux packages
+# that are installed in the build container. The corresponding source is the
+# Arch packaging version detected by CI; see docs/release.md.
 
 pkgname=vrc-stream-recorder
 pkgver=0.2.1
@@ -67,8 +71,10 @@ optdepends=(
     'intel-media-driver: Intel QSV / VA-API backend'
 )
 install="$pkgname.install"
+# Keep the tag URL (not a branch) and replace the checksum when pkgver changes:
+#   curl -fL https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v0.2.1.tar.gz | sha256sum
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TommyZ-7/vrc-stream-recorder/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('c5d84386fea6fb1cc832368ced9a9f601edd6650e44985a853a7bfd67b9044de')
 
 build() {
     cd "$pkgname-$pkgver"
