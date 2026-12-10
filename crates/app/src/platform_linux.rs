@@ -57,26 +57,62 @@ pub fn build_platform(
 
 /// Autostart manager for the current executable.
 ///
-/// Packaged Linux builds keep the real binary under `/opt` and expose a
-/// wrapper in `/usr/bin` that sets the bundled GStreamer environment. An
-/// autostart entry must invoke the wrapper, not the private binary directly.
+/// The entry must invoke a stable launcher rather than a versioned or private
+/// binary. AppImages expose `$APPIMAGE`; packaged `/opt` builds use the
+/// `/usr/bin` wrapper; portable tarballs keep their root launcher next to the
+/// private `usr/bin` binary. Source builds use the current executable.
 pub fn autostart(paths: LinuxPaths) -> LinuxAutostart {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder"));
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let wrapper = PathBuf::from("/usr/bin/vrc-stream-recorder");
+    let portable = portable_launcher(&exe, Path::is_file);
+
     LinuxAutostart {
         paths,
-        exe: packaged_launcher(exe, wrapper.exists()),
+        exe: autostart_launcher(exe, appimage, wrapper.is_file(), portable),
     }
 }
 
-/// Choose the installed wrapper for a packaged private executable.
-fn packaged_launcher(exe: PathBuf, wrapper_exists: bool) -> PathBuf {
-    let private_prefix = Path::new("/opt/vrc-stream-recorder");
-    if wrapper_exists && exe.starts_with(private_prefix) {
-        PathBuf::from("/usr/bin/vrc-stream-recorder")
-    } else {
-        exe
+/// Choose the executable written to the autostart entry.
+///
+/// `portable` is the already-resolved root launcher for a tarball install.
+fn autostart_launcher(
+    exe: PathBuf,
+    appimage: Option<PathBuf>,
+    wrapper_exists: bool,
+    portable: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(appimage) = appimage {
+        return appimage;
     }
+
+    if wrapper_exists && exe.starts_with("/opt/vrc-stream-recorder") {
+        return PathBuf::from("/usr/bin/vrc-stream-recorder");
+    }
+
+    portable.unwrap_or(exe)
+}
+
+/// Resolve the stable root launcher of a portable tar install.
+///
+/// Portable builds place the real binary at `<root>/usr/bin/vrc-stream-recorder`
+/// and a launcher at `<root>/vrc-stream-recorder` that sets up the bundled
+/// runtime. Only that exact layout is recognized, so a source build under
+/// `target/release` is never mistaken for a portable install.
+fn portable_launcher(exe: &Path, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let file_name = exe.file_name()?;
+    if file_name != "vrc-stream-recorder" {
+        return None;
+    }
+    let bin = exe.parent()?;
+    let usr = bin.parent()?;
+    if bin.file_name()? != "bin" || usr.file_name()? != "usr" {
+        return None;
+    }
+    let root = usr.parent()?;
+    let launcher = root.join("vrc-stream-recorder");
+
+    (is_file(&launcher) && launcher != exe).then_some(launcher)
 }
 
 /// Print the `--check` environment report.
@@ -262,9 +298,11 @@ mod tests {
     #[test]
     fn packaged_private_binary_uses_the_installed_wrapper() {
         assert_eq!(
-            packaged_launcher(
+            autostart_launcher(
                 PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
-                true
+                None,
+                true,
+                None,
             ),
             PathBuf::from("/usr/bin/vrc-stream-recorder")
         );
@@ -273,13 +311,89 @@ mod tests {
     #[test]
     fn uninstalled_or_source_binary_is_kept() {
         let source = PathBuf::from("/home/user/target/release/vrc-stream-recorder");
-        assert_eq!(packaged_launcher(source.clone(), true), source);
+        assert_eq!(autostart_launcher(source.clone(), None, true, None), source);
         assert_eq!(
-            packaged_launcher(
+            autostart_launcher(
                 PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
-                false
+                None,
+                false,
+                None,
             ),
             PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder")
+        );
+    }
+
+    #[test]
+    fn appimage_path_wins_over_packaged_and_portable_launchers() {
+        let appimage = PathBuf::from("/home/user/Apps/VRC Stream Recorder.AppImage");
+
+        assert_eq!(
+            autostart_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                Some(appimage.clone()),
+                true,
+                Some(PathBuf::from("/portable/vrc-stream-recorder")),
+            ),
+            appimage
+        );
+    }
+
+    #[test]
+    fn portable_launcher_wins_over_the_private_binary() {
+        let private = PathBuf::from("/home/user/VRCStreamRecorder/usr/bin/vrc-stream-recorder");
+        let launcher = PathBuf::from("/home/user/VRCStreamRecorder/vrc-stream-recorder");
+
+        assert_eq!(
+            autostart_launcher(private, None, false, Some(launcher.clone())),
+            launcher
+        );
+    }
+
+    #[test]
+    fn portable_launcher_is_only_recognized_for_the_usr_bin_layout() {
+        let root = Path::new("/home/user/VRCStreamRecorder");
+        let private = root.join("usr/bin/vrc-stream-recorder");
+        let launcher = root.join("vrc-stream-recorder");
+
+        assert_eq!(
+            portable_launcher(&private, |path| path == launcher),
+            Some(launcher)
+        );
+        assert_eq!(
+            portable_launcher(&private, |_| false),
+            None,
+            "a missing root launcher must not be used"
+        );
+        assert_eq!(
+            portable_launcher(
+                Path::new("/home/user/target/release/vrc-stream-recorder"),
+                |_| true
+            ),
+            None,
+            "source builds must not be treated as portable installs"
+        );
+    }
+
+    #[test]
+    fn appimage_exec_line_is_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let appimage = PathBuf::from("/home/user/My Apps/VRC Stream Recorder.AppImage");
+        let auto = LinuxAutostart {
+            paths: LinuxPaths::for_test(dir.path()),
+            exe: autostart_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                Some(appimage),
+                true,
+                None,
+            ),
+        };
+
+        auto.set(true).unwrap();
+
+        let text = std::fs::read_to_string(auto.desktop_path()).unwrap();
+        assert!(
+            text.contains("Exec=\"/home/user/My Apps/VRC Stream Recorder.AppImage\" --autostart"),
+            "Exec line was not quoted: {text}"
         );
     }
 }
