@@ -9,9 +9,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::time::Duration;
 
 use crate::UpdateError;
 use crate::client::UpdateInfo;
+
+/// Maximum time a detached restart helper waits for the old process to exit.
+///
+/// The old process normally exits within a few seconds after the updater
+/// returns. The bound keeps a wedged shutdown from leaving a helper behind
+/// forever.
+const RELAUNCH_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Runs package-manager and helper commands for an update.
 pub trait CommandRunner: Send {
@@ -32,6 +40,37 @@ pub trait CommandRunner: Send {
             .spawn()
             .map(|_child| ())
             .map_err(UpdateError::Io)
+    }
+
+    /// Start `program` after the process `wait_pid` exits, waiting at most
+    /// `timeout`, and return without waiting for the new process.
+    ///
+    /// The restart must not race the old instance: the new process would hit
+    /// the single-instance IPC, ask the old instance to show its window, and
+    /// exit while the old instance shuts down. On Unix the relaunch runs in a
+    /// small detached shell helper so it survives the old process. Other
+    /// platforms never use this path (Windows relaunches from the installer).
+    #[cfg(unix)]
+    fn spawn_after_exit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        wait_pid: u32,
+        timeout: Duration,
+    ) -> Result<(), UpdateError> {
+        spawn_after_pid_exit(program, args, wait_pid, timeout)
+    }
+
+    /// Fallback for platforms that do not use the detached Unix relauncher.
+    #[cfg(not(unix))]
+    fn spawn_after_exit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        _wait_pid: u32,
+        _timeout: Duration,
+    ) -> Result<(), UpdateError> {
+        self.spawn(program, args)
     }
 }
 
@@ -75,13 +114,18 @@ impl UpdateApplier for WindowsInstallerApplier {
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
+            // The installer closes the old instance so it can replace the
+            // running executable. Its silent [Run] entry starts the new
+            // version after setup finishes, so a silent update never leaves
+            // the user without a running app.
             "/CLOSEAPPLICATIONS",
         ]);
         let status = runner.run(&installer_text, &args)?;
         if status.success() {
+            // The installer owns the relaunch. Keeping the setup executable on
+            // failure lets the user retry it manually.
             Ok(())
         } else {
-            remove_file(installer);
             Err(UpdateError::CommandFailed(installer_text))
         }
     }
@@ -128,6 +172,11 @@ impl UpdateApplier for AppImageApplier {
             .parent()
             .ok_or_else(|| UpdateError::Unsupported("AppImage executable has no parent".into()))?;
         let backup = self.executable.with_extension("old");
+        // A previous successful update normally removes this backup. Removing
+        // it here also recovers from a crash between the replace and cleanup.
+        if backup.exists() {
+            std::fs::remove_file(&backup)?;
+        }
         std::fs::copy(&self.executable, &backup)?;
 
         let mut temp = tempfile::Builder::new()
@@ -145,11 +194,28 @@ impl UpdateApplier for AppImageApplier {
         drop(persisted);
 
         let program = path_text(&self.executable);
-        if let Err(err) = runner.spawn(&program, &[]) {
-            // The swap succeeded but the new process could not start. Restore
-            // the previous executable so the next launch still works.
-            let _ = std::fs::copy(&backup, &self.executable);
+        if let Err(err) =
+            runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)
+        {
+            // The swap succeeded but the new process could not be scheduled.
+            // Restore the previous executable so the next launch still works.
+            // Renaming is atomic and works while the old inode is running.
+            if let Err(restore) = std::fs::rename(&backup, &self.executable) {
+                log::warn!(
+                    "could not restore AppImage backup {}: {restore}; keeping it for manual recovery",
+                    backup.display()
+                );
+            }
             return Err(err);
+        }
+
+        // The old process is still running from the replaced inode, so the
+        // backup copy is no longer needed once the relaunch is scheduled.
+        if let Err(err) = std::fs::remove_file(&backup) {
+            log::warn!(
+                "could not remove AppImage update backup {}: {err}",
+                backup.display()
+            );
         }
 
         Ok(())
@@ -180,35 +246,25 @@ impl DebApplier {
 impl UpdateApplier for DebApplier {
     fn apply(
         &self,
-        _info: &UpdateInfo,
+        info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
     ) -> Result<(), UpdateError> {
         let installer_text = path_text(installer);
-        let installed = runner.run(
+        let status = runner.run(
             "pkexec",
-            &strings(&["apt-get", "install", "-y", &installer_text]),
+            &pkexec_root_install_args(installer, &info.asset.sha256, DEB_INSTALL_COMMAND),
         )?;
-        let installed = if installed.success() {
-            true
-        } else {
-            runner
-                .run("pkexec", &strings(&["dpkg", "-i", &installer_text]))?
-                .success()
-        };
-
-        if !installed {
-            remove_file(installer);
+        if !status.success() {
+            // Keep the downloaded package: it is the only copy the user can
+            // retry without downloading the update again.
             return Err(UpdateError::CommandFailed(format!(
-                "pkexec apt-get install {installer_text}"
+                "pkexec staged install of {installer_text}"
             )));
         }
 
         let program = path_text(&self.executable);
-        if let Err(err) = runner.spawn(&program, &[]) {
-            remove_file(installer);
-            return Err(err);
-        }
+        runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)?;
         Ok(())
     }
 }
@@ -237,27 +293,23 @@ impl ArchApplier {
 impl UpdateApplier for ArchApplier {
     fn apply(
         &self,
-        _info: &UpdateInfo,
+        info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
     ) -> Result<(), UpdateError> {
         let installer_text = path_text(installer);
         let status = runner.run(
             "pkexec",
-            &strings(&["pacman", "-U", "--noconfirm", &installer_text]),
+            &pkexec_root_install_args(installer, &info.asset.sha256, ARCH_INSTALL_COMMAND),
         )?;
         if !status.success() {
-            remove_file(installer);
             return Err(UpdateError::CommandFailed(format!(
-                "pkexec pacman -U --noconfirm {installer_text}"
+                "pkexec staged install of {installer_text}"
             )));
         }
 
         let program = path_text(&self.executable);
-        if let Err(err) = runner.spawn(&program, &[]) {
-            remove_file(installer);
-            return Err(err);
-        }
+        runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)?;
         Ok(())
     }
 }
@@ -321,10 +373,9 @@ impl UpdateApplier for TarApplier {
             &std::process::id().to_string(),
         ]);
         let program = path_text(&self.executable);
-        if let Err(err) = runner.spawn(&program, &args) {
-            remove_file(installer);
-            return Err(err);
-        }
+        // The helper never consumed the archive on a failed launch, so keep it
+        // for a manual retry or the command in the NotWritable message.
+        runner.spawn(&program, &args)?;
         Ok(())
     }
 }
@@ -354,6 +405,103 @@ pub fn portable_install_dir(executable: &Path) -> PathBuf {
     parent.to_path_buf()
 }
 
+/// Shell script used by the root-side package staging step.
+///
+/// The downloaded package path, its expected SHA-256, and the temporary base
+/// directory arrive as positional arguments, never interpolated into the
+/// script. Root copies the package into a private `mktemp` directory, verifies
+/// the copied bytes again, and only then installs from that path. A package
+/// swapped in the user's cache between download verification and `pkexec`
+/// therefore fails the root-side hash check instead of being installed.
+///
+/// The actual root ownership, cleanup, and PolicyKit behavior is not exercised
+/// by the unprivileged test suite; see the audit report.
+const ROOT_STAGING_SCRIPT: &str = r#"set -eu
+src=$1
+expected=$2
+base=$3
+umask 077
+dir=$(mktemp -d "$base/vrc-stream-recorder-update.XXXXXXXXXX")
+cleanup() { rm -rf -- "$dir"; }
+trap cleanup EXIT HUP INT TERM
+dest="$dir/package"
+install -m 0600 -- "$src" "$dest"
+actual=$(sha256sum -- "$dest" | awk '{print $1}')
+if [ "$actual" != "$expected" ]; then
+    echo "update package checksum mismatch" >&2
+    exit 65
+fi
+"#;
+
+/// Debian/Ubuntu install command run inside [`ROOT_STAGING_SCRIPT`].
+const DEB_INSTALL_COMMAND: &str = "apt-get install -y -- \"$dest\" || dpkg -i -- \"$dest\"\n";
+
+/// Arch Linux install command run inside [`ROOT_STAGING_SCRIPT`].
+const ARCH_INSTALL_COMMAND: &str = "pacman -U --noconfirm -- \"$dest\"\n";
+
+/// Build the `pkexec` arguments that stage, re-verify, and install a package.
+fn pkexec_root_install_args(
+    installer: &Path,
+    expected_sha256: &str,
+    install_command: &str,
+) -> Vec<String> {
+    let script = format!("{ROOT_STAGING_SCRIPT}{install_command}");
+    strings(&[
+        "/bin/sh",
+        "-c",
+        &script,
+        "vrc-update",
+        &path_text(installer),
+        &expected_sha256.to_ascii_lowercase(),
+        // Root-owned mktemp directory under a sticky, non-user-private path.
+        "/var/tmp",
+    ])
+}
+
+/// Start `program` after `wait_pid` exits, or after `timeout` elapses.
+///
+/// `/bin/sh` runs a fixed script; the PID, timeout, executable, and arguments
+/// are positional parameters, so paths containing spaces or shell
+/// metacharacters are never evaluated as shell syntax.
+#[cfg(unix)]
+fn spawn_after_pid_exit(
+    program: &str,
+    args: &[String],
+    wait_pid: u32,
+    timeout: Duration,
+) -> Result<(), UpdateError> {
+    use std::os::unix::process::CommandExt as _;
+
+    const RELAUNCH_SCRIPT: &str = r#"pid=$1
+timeout_ms=$2
+shift 2
+exe=$1
+shift
+waited=0
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$timeout_ms" ]; then
+        break
+    fi
+    sleep 0.1
+    waited=$((waited + 100))
+done
+exec "$exe" "$@"
+"#;
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(RELAUNCH_SCRIPT)
+        .arg("vrc-update-relaunch")
+        .arg(wait_pid.to_string())
+        .arg(timeout.as_millis().to_string())
+        .arg(program)
+        .args(args)
+        // Keep the helper alive if the old process's terminal goes away.
+        .process_group(0);
+    command.spawn().map(|_child| ()).map_err(UpdateError::Io)
+}
+
 fn current_exe() -> Result<PathBuf, UpdateError> {
     std::env::current_exe().map_err(UpdateError::Io)
 }
@@ -364,10 +512,6 @@ fn path_text(path: &Path) -> String {
 
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
-}
-
-fn remove_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
 }
 
 fn is_writable(dir: &Path) -> bool {
@@ -417,5 +561,239 @@ mod tests {
             portable_install_dir(Path::new("/opt/VRCStreamRecorder/vrc-stream-recorder")),
             PathBuf::from("/opt/VRCStreamRecorder")
         );
+    }
+
+    #[test]
+    fn root_install_args_keep_user_paths_out_of_the_script() {
+        let installer = Path::new("/home/user/Downloads/update $(touch pwned).deb");
+        let args = pkexec_root_install_args(installer, &"AB".repeat(32), DEB_INSTALL_COMMAND);
+
+        assert_eq!(args[0], "/bin/sh");
+        assert_eq!(args[1], "-c");
+        let script = &args[2];
+        assert!(script.contains("sha256sum"));
+        assert!(script.contains("apt-get install -y"));
+        assert!(script.contains("dpkg -i"));
+        assert!(
+            !script.contains("pwned"),
+            "the package path must not be interpolated into the script"
+        );
+        assert_eq!(args[3], "vrc-update");
+        assert_eq!(args[4], installer.to_string_lossy());
+        assert_eq!(args[5], "ab".repeat(32));
+        assert_eq!(args[6], "/var/tmp");
+
+        let arch = pkexec_root_install_args(installer, &"AB".repeat(32), ARCH_INSTALL_COMMAND);
+        assert!(arch[2].contains("pacman -U --noconfirm"));
+        assert!(!arch[2].contains("pwned"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_package_manager(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s' \"$4\" > \"$VRC_TEST_RECORD\"\ncp \"$4\" \"$VRC_TEST_COPY\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_staging_script(
+        script: &str,
+        source: &Path,
+        expected: &str,
+        base: &Path,
+        bin: &Path,
+        record: &Path,
+        copy: &Path,
+    ) -> std::process::Output {
+        let mut path = bin.as_os_str().to_owned();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("vrc-update")
+            .arg(source)
+            .arg(expected)
+            .arg(base)
+            .env("PATH", path)
+            .env("VRC_TEST_RECORD", record)
+            .env("VRC_TEST_COPY", copy)
+            .current_dir(base)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_staging_script_verifies_and_installs_the_copied_package() {
+        use crate::checksum_file;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        fake_package_manager(&bin, "apt-get");
+        // The fallback must not run when apt-get succeeds.
+        std::fs::write(bin.join("dpkg"), "#!/bin/sh\nexit 99\n").unwrap();
+
+        let source = temp.path().join("update $(touch pwned).deb");
+        std::fs::write(&source, b"verified package bytes").unwrap();
+        let expected = checksum_file(&source).unwrap();
+        let record = temp.path().join("record");
+        let copy = temp.path().join("copy");
+        let script = format!("{ROOT_STAGING_SCRIPT}{DEB_INSTALL_COMMAND}");
+
+        let output = run_staging_script(
+            &script,
+            &source,
+            &expected,
+            temp.path(),
+            &bin,
+            &record,
+            &copy,
+        );
+        assert!(
+            output.status.success(),
+            "staging failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"verified package bytes");
+        let staged = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            staged.starts_with("/var/tmp/") || staged.starts_with(temp.path().to_str().unwrap()),
+            "unexpected staging path: {staged}"
+        );
+        assert!(
+            !Path::new(&staged).exists(),
+            "the root staging directory must be cleaned up"
+        );
+        assert!(
+            !temp.path().join("pwned").exists(),
+            "the package path was evaluated as shell syntax"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_staging_script_rejects_a_swapped_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        fake_package_manager(&bin, "apt-get");
+
+        let source = temp.path().join("update.deb");
+        std::fs::write(&source, b"swapped package bytes").unwrap();
+        let record = temp.path().join("record");
+        let copy = temp.path().join("copy");
+        let script = format!("{ROOT_STAGING_SCRIPT}{DEB_INSTALL_COMMAND}");
+
+        let output = run_staging_script(
+            &script,
+            &source,
+            &"00".repeat(32),
+            temp.path(),
+            &bin,
+            &record,
+            &copy,
+        );
+        assert_eq!(output.status.code(), Some(65));
+        assert!(!record.exists(), "the package manager must not run");
+        assert!(!copy.exists());
+        assert!(
+            !temp.path().read_dir().unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("vrc-stream-recorder-update.")),
+            "a rejected package must not leave a staging directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_waits_for_the_old_process_to_exit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("marker");
+        let target = temp.path().join("launch.sh");
+        std::fs::write(&target, "#!/bin/sh\nprintf 'launched %s' \"$1\" > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut old = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 0.8")
+            .spawn()
+            .unwrap();
+        spawn_after_pid_exit(
+            &path_text(&target),
+            &["ignored".to_owned(), path_text(&marker)],
+            old.id(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !marker.exists(),
+            "the replacement must not start while the old process is alive"
+        );
+
+        old.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "launched ignored"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_timeout_is_bounded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("marker");
+        let target = temp.path().join("launch.sh");
+        std::fs::write(&target, "#!/bin/sh\n: > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut old = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        spawn_after_pid_exit(
+            &path_text(&target),
+            &[path_text(&marker)],
+            old.id(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "the helper never reached the launch step");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the helper ignored its timeout"
+        );
+
+        let _ = old.kill();
+        let _ = old.wait();
     }
 }
