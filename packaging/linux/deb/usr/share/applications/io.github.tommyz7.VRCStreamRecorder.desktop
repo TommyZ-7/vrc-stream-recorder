@@ -7,10 +7,16 @@ GenericName=Stream Camera Recorder
 GenericName[ja]=ストリームカメラレコーダー
 Comment=Record VRChat Stream Camera video and audio to fragmented MP4
 Comment[ja]=VRChat の Stream Camera 映像と音声を fragmented MP4 に録画します
-Exec=vrc-stream-recorder --show-settings
+Exec=vrc-stream-recorder
+Actions=Settings;
 Icon=io.github.tommyz7.VRCStreamRecorder
 Terminal=false
 Categories=AudioVideo;Recorder;
 Keywords=record;vrchat;stream;camera;
 StartupNotify=false
 StartupWMClass=vrc-stream-recorder
+
+[Desktop Action Settings]
+Name=Settings
+Name[ja]=設定
+Exec=vrc-stream-recorder --show-settings

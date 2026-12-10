@@ -2,7 +2,7 @@
 
 //! Linux platform construction for the application shell.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vrc_core::config::Config;
@@ -56,9 +56,27 @@ pub fn build_platform(
 }
 
 /// Autostart manager for the current executable.
+///
+/// Packaged Linux builds keep the real binary under `/opt` and expose a
+/// wrapper in `/usr/bin` that sets the bundled GStreamer environment. An
+/// autostart entry must invoke the wrapper, not the private binary directly.
 pub fn autostart(paths: LinuxPaths) -> LinuxAutostart {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder"));
-    LinuxAutostart { paths, exe }
+    let wrapper = PathBuf::from("/usr/bin/vrc-stream-recorder");
+    LinuxAutostart {
+        paths,
+        exe: packaged_launcher(exe, wrapper.exists()),
+    }
+}
+
+/// Choose the installed wrapper for a packaged private executable.
+fn packaged_launcher(exe: PathBuf, wrapper_exists: bool) -> PathBuf {
+    let private_prefix = Path::new("/opt/vrc-stream-recorder");
+    if wrapper_exists && exe.starts_with(private_prefix) {
+        PathBuf::from("/usr/bin/vrc-stream-recorder")
+    } else {
+        exe
+    }
 }
 
 /// Print the `--check` environment report.
@@ -234,5 +252,34 @@ impl AudioInput for TestAudioInput {
             name: self.label,
             handle: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_private_binary_uses_the_installed_wrapper() {
+        assert_eq!(
+            packaged_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                true
+            ),
+            PathBuf::from("/usr/bin/vrc-stream-recorder")
+        );
+    }
+
+    #[test]
+    fn uninstalled_or_source_binary_is_kept() {
+        let source = PathBuf::from("/home/user/target/release/vrc-stream-recorder");
+        assert_eq!(packaged_launcher(source.clone(), true), source);
+        assert_eq!(
+            packaged_launcher(
+                PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder"),
+                false
+            ),
+            PathBuf::from("/opt/vrc-stream-recorder/vrc-stream-recorder")
+        );
     }
 }

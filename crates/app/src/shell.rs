@@ -995,6 +995,17 @@ impl Shell {
         if self.quit {
             return;
         }
+        // A first-run window that is closed without pressing Save must still
+        // mark the installation as initialized; otherwise every launch keeps
+        // opening the settings window and looks like a tray-only app starting
+        // a GUI. Defaults are safe and can be changed later from the tray.
+        if self.first_run && !config_path(self.paths.as_ref()).exists() {
+            if let Err(err) = self.config.save_atomic(&config_path(self.paths.as_ref())) {
+                log::warn!("failed to write the initial config: {err}");
+            } else {
+                self.first_run = false;
+            }
+        }
         self.reload_config();
         if self.drain_queued_after_window() {
             // A ConfigSaved effect queued just as the window closed may have
@@ -1043,6 +1054,7 @@ impl Shell {
     /// Returns whether a [`SideEffect::ConfigSaved`] marker was seen.
     fn apply_shell_events(&mut self, events: Vec<ShellEvent>) -> bool {
         let mut config_saved = false;
+        let mut last_snapshot = None;
         for event in events {
             match event {
                 ShellEvent::Effects(effects) => {
@@ -1056,8 +1068,15 @@ impl Shell {
                         return config_saved;
                     }
                 }
-                ShellEvent::Snapshot(snapshot) => self.apply_snapshot(snapshot),
+                // Snapshots queued while eframe blocked the shell can number
+                // in the thousands. Only the newest state matters; applying
+                // each one would perform one synchronous tray update per tick
+                // after the window closes.
+                ShellEvent::Snapshot(snapshot) => last_snapshot = Some(snapshot),
             }
+        }
+        if let Some(snapshot) = last_snapshot {
+            self.apply_snapshot(snapshot);
         }
         config_saved
     }
@@ -2100,6 +2119,48 @@ mod tests {
         assert_eq!(
             osc_unavailable_message(&I18n::new(Language::Ja), detail),
             "OSC を利用できません（bind failed）"
+        );
+    }
+    #[test]
+    fn closing_first_run_writes_an_initial_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = Shell::for_test(dir.path(), false);
+        assert!(shell.first_run);
+        assert!(!config_path(shell.paths.as_ref()).exists());
+
+        shell.finish_settings_window();
+
+        assert!(!shell.first_run);
+        assert!(
+            config_path(shell.paths.as_ref()).exists(),
+            "closing the first-run window must mark initialization"
+        );
+    }
+
+    #[test]
+    fn queued_snapshots_coalesce_to_one_tray_update() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct CountingTray(Arc<AtomicUsize>);
+        impl TrayBackend for CountingTray {
+            fn set_model(&self, _model: TrayModel) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut shell =
+            Shell::for_test(dir.path(), false).with_tray(Box::new(CountingTray(count.clone())));
+        let events = (0..250)
+            .map(|_| ShellEvent::Snapshot(AppSnapshot::default()))
+            .collect();
+        shell.apply_shell_events(events);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "a burst of queued snapshots must not update the tray per snapshot"
         );
     }
 }
