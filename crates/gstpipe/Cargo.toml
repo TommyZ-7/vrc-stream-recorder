@@ -11,6 +11,7 @@ vrc-core = { path = "../core" }
 vrc-platform = { path = "../platform" }
 gstreamer.workspace = true
 chrono.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
