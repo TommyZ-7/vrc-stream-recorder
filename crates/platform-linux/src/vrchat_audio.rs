@@ -76,6 +76,15 @@ const WAIT_STEP: Duration = Duration::from_millis(20);
 /// Buffers kept between the realtime callback and the GStreamer pusher.
 const QUEUE_CAPACITY: usize = 64;
 
+/// Maximum time Drop waits for the PipeWire capture thread.
+///
+/// libpipewire can wedge inside `mainloop.run()` or during teardown; joining
+/// without a bound would freeze Stop/Quit on the UI thread.
+const CAPTURE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time Drop waits for the GStreamer pusher thread.
+const PUSHER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// One playback node reported by `pw-dump`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VrchatAudioNode {
@@ -598,7 +607,7 @@ impl Drop for PipeWireAppCapture {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_bounded(thread, CAPTURE_STOP_TIMEOUT, "VRChat audio capture");
         }
         if let Some(mut pusher) = self.pusher.take() {
             pusher.stop();
@@ -606,10 +615,32 @@ impl Drop for PipeWireAppCapture {
     }
 }
 
-/// Send the stop signal and join the capture thread after a failed start.
+/// Send the stop signal and wait a bounded time for the capture thread.
 fn stop_capture(stop: &pw::channel::Sender<()>, thread: JoinHandle<()>) {
     let _ = stop.send(());
-    let _ = thread.join();
+    join_bounded(thread, CAPTURE_STOP_TIMEOUT, "VRChat audio capture");
+}
+
+/// Wait up to `timeout` for `handle`, then detach instead of blocking.
+///
+/// Returns `true` when the thread finished and was joined. A detached thread
+/// is logged: libpipewire provides no cooperative cancellation, so a hard
+/// limitation remains, but shutdown stays responsive.
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration, description: &str) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    if handle.is_finished() {
+        let _ = handle.join();
+        true
+    } else {
+        log::warn!(
+            "{description} did not stop within {timeout:?}; detaching it to keep shutdown responsive"
+        );
+        false
+    }
 }
 
 /// GStreamer pusher that drains captured buffers off the realtime thread.
@@ -654,7 +685,7 @@ impl Pusher {
     fn stop(&mut self) {
         self.begin_shutdown();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_bounded(thread, PUSHER_STOP_TIMEOUT, "VRChat audio pusher");
         }
     }
 }
@@ -1330,6 +1361,7 @@ mod tests {
     struct FakeState {
         stdout: String,
         fail: bool,
+        timeout: bool,
         calls: Vec<String>,
     }
 
@@ -1352,6 +1384,15 @@ mod tests {
             }
         }
 
+        fn timing_out() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(FakeState {
+                    timeout: true,
+                    ..FakeState::default()
+                })),
+            }
+        }
+
         fn calls(&self) -> Vec<String> {
             self.state.lock().unwrap().calls.clone()
         }
@@ -1362,7 +1403,12 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.calls.push(program.to_owned());
 
-            if state.fail {
+            if state.timeout {
+                Err(PlatformError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out after 5s",
+                )))
+            } else if state.fail {
                 Err(PlatformError::Unsupported)
             } else {
                 Ok(state.stdout.clone())
@@ -1541,6 +1587,19 @@ mod tests {
 
         assert!(
             matches!(error, StartError::AudioUnavailable(detail) if detail.contains("pw-dump"))
+        );
+    }
+
+    #[test]
+    fn probe_maps_a_pw_dump_timeout_to_audio_unavailable() {
+        let input = LinuxVrchatInput::with_runner(FakeRunner::timing_out());
+
+        let error = input.probe(&config(AUTO_SOURCE)).unwrap_err();
+
+        assert!(
+            matches!(&error, StartError::AudioUnavailable(detail)
+                if detail.contains("pw-dump") && detail.contains("timed out")),
+            "unexpected error: {error:?}"
         );
     }
 
@@ -1763,6 +1822,28 @@ mod tests {
         assert_eq!(base, Some(500_000_000));
         assert_eq!(rebase_pts(520_833_333, &mut base), 20_833_333);
         assert_eq!(rebase_pts(541_666_666, &mut base), 41_666_666);
+    }
+
+    #[test]
+    fn bounded_join_collects_a_finished_thread() {
+        let handle = thread::spawn(|| thread::sleep(Duration::from_millis(1)));
+
+        assert!(join_bounded(handle, Duration::from_secs(1), "test thread"));
+    }
+
+    #[test]
+    fn bounded_join_detaches_a_wedged_thread_without_blocking() {
+        let handle = thread::spawn(|| thread::sleep(Duration::from_secs(5)));
+        let started = Instant::now();
+
+        let joined = join_bounded(handle, Duration::from_millis(50), "wedged test thread");
+
+        assert!(!joined);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded join blocked for {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
