@@ -4,7 +4,8 @@
 # Build the self-contained AppImage from the supplied GStreamer 1.28.8
 # prefix. The bundled runtime is trimmed to the plugins used by the
 # application; see packaging/linux/gstreamer-plugins.txt. Release builds
-# require GSTREAMER_PREFIX and never stage the host GStreamer.
+# require GSTREAMER_PREFIX and never stage the host GStreamer. The fallback
+# appimagetool download is pinned to version 1.9.1 and verified by SHA-256.
 
 set -euo pipefail
 
@@ -57,20 +58,53 @@ if [[ -z "$tool" ]]; then
     tool="$(command -v appimagetool || true)"
 fi
 if [[ -z "$tool" ]]; then
-    tool="$root/dist/.tools/appimagetool-x86_64.AppImage"
+    appimagetool_version="${APPIMAGETOOL_VERSION:-1.9.1}"
+    default_url="https://github.com/AppImage/appimagetool/releases/download/${appimagetool_version}/appimagetool-x86_64.AppImage"
+    # SHA-256 of appimagetool 1.9.1 x86_64 from the GitHub release digest.
+    default_sha256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    url="${APPIMAGETOOL_URL:-$default_url}"
+    sha256="${APPIMAGETOOL_SHA256:-}"
+    if [[ -z "$sha256" && "$appimagetool_version" == "1.9.1" && "$url" == "$default_url" ]]; then
+        sha256="$default_sha256"
+    fi
+    if [[ -z "$sha256" ]]; then
+        echo "error: APPIMAGETOOL_SHA256 is required when APPIMAGETOOL_URL is overridden" >&2
+        exit 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "error: sha256sum is required to verify appimagetool" >&2
+        exit 1
+    fi
+
+    tool="$root/dist/.tools/appimagetool-${appimagetool_version}-x86_64.AppImage"
+    if [[ -x "$tool" ]]; then
+        actual="$(sha256sum "$tool" | awk '{print $1}')"
+        if [[ "$actual" != "$sha256" ]]; then
+            echo "warning: cached appimagetool checksum mismatch; downloading again" >&2
+            rm -f "$tool"
+        fi
+    fi
     if [[ ! -x "$tool" ]]; then
-        url="${APPIMAGETOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage}"
         mkdir -p "$(dirname "$tool")"
-        echo "==> downloading appimagetool from $url"
+        partial="$tool.part"
+        rm -f "$partial"
+        echo "==> downloading appimagetool ${appimagetool_version} from $url"
         if command -v curl >/dev/null 2>&1; then
-            curl -fL --retry 3 --retry-delay 2 -o "$tool" "$url"
+            curl -fL --retry 3 --retry-delay 2 -o "$partial" "$url"
         elif command -v wget >/dev/null 2>&1; then
-            wget -O "$tool" "$url"
+            wget -O "$partial" "$url"
         else
             echo "error: neither curl nor wget is available; install appimagetool or set APPIMAGETOOL" >&2
             exit 1
         fi
-        chmod 0755 "$tool"
+        actual="$(sha256sum "$partial" | awk '{print $1}')"
+        if [[ "$actual" != "$sha256" ]]; then
+            rm -f "$partial"
+            echo "error: appimagetool checksum mismatch: expected $sha256, got $actual" >&2
+            exit 1
+        fi
+        chmod 0755 "$partial"
+        mv -f "$partial" "$tool"
     fi
 fi
 if [[ ! -x "$tool" ]]; then

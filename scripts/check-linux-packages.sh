@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Verify that Linux packages carry their own GStreamer 1.28.8 runtime and do
+# Verify that Linux packages carry their own GStreamer 1.28.x runtime and do
 # not depend on a system GStreamer package.
 #
 # This script runs `--check` through the installed private wrapper/AppRun and
@@ -26,6 +26,7 @@ deb_paths=()
 appimage_paths=()
 tar_paths=()
 arch_paths=()
+list_only=0
 
 usage() {
     cat <<'EOF'
@@ -37,7 +38,13 @@ options:
   --tar PATH        Verify a portable tar.gz (repeatable).
   --arch PATH       Verify an Arch .pkg.tar.zst (repeatable).
   --all DIR         Verify every supported artifact in DIR.
+  --list            Print the artifacts classified by --all/--deb/... and exit.
+                    Source archives under --all are listed as skipped.
   -h, --help        Show this help.
+
+--all only treats VRCStreamRecorder-*-linux-x86_64.tar.gz as the portable
+application tarball. Application source archives, third-party-source.tar.gz,
+and unrelated tarballs are skipped so they are never unpacked as an app.
 
 Exit code 0 means every supplied artifact passed the private-runtime checks.
 EOF
@@ -53,9 +60,27 @@ while (($# > 0)); do
             dir=$2
             for path in "$dir"/*.deb; do [[ -f "$path" ]] && deb_paths+=("$path"); done
             for path in "$dir"/*.AppImage; do [[ -f "$path" ]] && appimage_paths+=("$path"); done
-            for path in "$dir"/*.tar.gz; do [[ -f "$path" ]] && tar_paths+=("$path"); done
+            for path in "$dir"/*.tar.gz; do
+                [[ -f "$path" ]] || continue
+                base="${path##*/}"
+                case "$base" in
+                    *-source.tar.gz|third-party-source.tar.gz)
+                        echo "==> skipping source archive: $path" >&2
+                        ;;
+                    VRCStreamRecorder-*-linux-x86_64.tar.gz)
+                        tar_paths+=("$path")
+                        ;;
+                    *)
+                        echo "==> skipping non-application tarball: $path" >&2
+                        ;;
+                esac
+            done
             for path in "$dir"/*.pkg.tar.zst; do [[ -f "$path" ]] && arch_paths+=("$path"); done
             shift 2
+            ;;
+        --list)
+            list_only=1
+            shift
             ;;
         -h|--help)
             usage
@@ -68,6 +93,14 @@ while (($# > 0)); do
             ;;
     esac
 done
+
+if ((list_only)); then
+    for path in "${deb_paths[@]}"; do printf 'deb %s\n' "$path"; done
+    for path in "${appimage_paths[@]}"; do printf 'appimage %s\n' "$path"; done
+    for path in "${tar_paths[@]}"; do printf 'tar %s\n' "$path"; done
+    for path in "${arch_paths[@]}"; do printf 'arch %s\n' "$path"; done
+    exit 0
+fi
 
 if ((${#deb_paths[@]} + ${#appimage_paths[@]} + ${#tar_paths[@]} + ${#arch_paths[@]} == 0)); then
     usage >&2
