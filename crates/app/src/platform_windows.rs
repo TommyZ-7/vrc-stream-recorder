@@ -96,7 +96,10 @@ pub fn check_command() -> ExitCode {
     let sender_state = print_spout_sender();
     print_vrchat_processes();
 
-    if report.missing_required.is_empty() && sender_state != SenderState::Invalid {
+    if report.missing_required.is_empty()
+        && report.aac.is_some()
+        && sender_state != SenderState::Invalid
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

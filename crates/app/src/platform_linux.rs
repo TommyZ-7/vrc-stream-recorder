@@ -131,11 +131,20 @@ pub fn check_command() -> ExitCode {
     println!("PulseAudio runtime: {}", runtime_status(pulse_available()));
     println!("PulseAudio mic: {}", pulseaudio_mic_status());
 
-    if report.missing_required.is_empty() {
+    if check_report_passes(&report) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Whether `--check` may report success.
+///
+/// The recording pipeline always builds an AAC track, so a missing AAC encoder
+/// must fail the check even when every element name in the required list
+/// exists.
+fn check_report_passes(report: &vrc_gstpipe::CheckReport) -> bool {
+    report.missing_required.is_empty() && report.aac.is_some()
 }
 
 /// Human-readable runtime-socket availability.
@@ -422,6 +431,27 @@ mod tests {
     fn check_reports_runtime_availability_without_crashing() {
         assert_eq!(runtime_status(true), "available");
         assert_eq!(runtime_status(false), "unavailable (no runtime socket)");
+    }
+
+    #[test]
+    fn check_fails_when_no_aac_encoder_is_available() {
+        let mut report = vrc_gstpipe::CheckReport {
+            gstreamer_version: "1.24.0".to_owned(),
+            missing_required: Vec::new(),
+            missing_optional: Vec::new(),
+            encoders: vec!["x264enc".to_owned()],
+            aac: None,
+        };
+        assert!(
+            !check_report_passes(&report),
+            "a missing AAC encoder must not report --check success"
+        );
+
+        report.aac = Some("aacenc".to_owned());
+        assert!(check_report_passes(&report));
+
+        report.missing_required.push("mp4mux".to_owned());
+        assert!(!check_report_passes(&report));
     }
 
     #[test]
