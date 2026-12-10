@@ -1,10 +1,11 @@
 # 受け入れ基準と検証状況
 
-要件書 §15 の受け入れ基準に対する、Plan 1（Linux）、Plan 2（Windows）、
-Plan 3（配布・自動更新）の検証状況です。この文書は、実装済みであることと
-実機・実リリースで確認済みであることを区別して記録します。
+要件書 §15 の受け入れ基準と、即時録画モード、Plan 1（Linux）、Plan 2
+（Windows）、Plan 3（配布・自動更新）の検証状況です。この文書は、実装済みで
+あることと実機・実リリースで確認済みであることを区別して記録します。
 
 - Plan 1（Linux）の受け入れ状況: [3. 要件 §15 対応表](#plan1-acceptance)
+- 即時録画モードの検証状況: [3.1 即時録画モード](#immediate-acceptance)
 - Plan 2（Windows）の CI / 実機の区別: [7. Windows 11 / AMD 実機](#windows-acceptance)
 - Plan 3（配布・自動更新）の最終マトリクス: [8. 配布・自動更新](#plan3-acceptance)
 - Windows 実機での配布・更新手順: [9. Windows 実機の配布・更新受け入れ](#windows-distribution-acceptance)
@@ -69,6 +70,33 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 | 22 | 自動更新が確認・確認付き適用・検証まで動作する | ◐ 一部検証 | `crates/updater` の署名・改ざん・チェックサム不一致テストは pass。`latest.json` の実リリース署名、ダウンロード、適用、録画ガード、実 VRChat / Windows 実機は未実行。§8 | Plan 3 / 未検証 |
 | 23 | VRChat 音声の取得先をアプリ単体 / システム全体から選択できる | ◐ 一部検証 | 設定の既定値・TOML 往復、UI の取得先によるソース欄ロック、コントローラと分割録画が `system_audio` を保持することを単体テストで確認。OSC の `VRCStreamCam_SystemAudio` が次の録画から取得先を切り替え、録画中のアクティブなファイルを変更しないことを `controller_osc` で確認。Linux は `pulsesrc device="@DEFAULT_MONITOR@"` の構築と `pw-dump` 非依存も確認。実システム音声の録音は未確認 | Plan 2 / ◐ Windows はエンドポイントループバックと既定出力の probe を単体テストで確認。実音声は未確認 |
 
+<a id="immediate-acceptance"></a>
+### 3.1 即時録画モード（Immediate Spout Recording）
+
+設定画面の **システム** タブと OSC の `VRCStreamCam_ImmediateMode` で切り替える
+即時録画モードの検証状況です。`system.immediate_mode` の既定は **OFF** で、
+設定キー `osc.immediate_mode_param` で OSC パラメータ名を変更できます。
+
+| 項目 | 状態 | 根拠・備考 |
+|---|---|---|
+| 既定 OFF、TOML 往復、旧設定の読み込み | ✅ | `vrc_core::config` の `immediate_mode_defaults_are_off`、`immediate_mode_fields_are_serialized`、`missing_immediate_mode_keys_keep_defaults` |
+| OSC パラメータ名の既定値・検証・重複拒否 | ✅ | `immediate_mode_param_defaults_and_validates`、`duplicate_immediate_mode_param_is_rejected` |
+| UI の System タブと OSC タブ、状態表示、手動ボタン無効化 | ✅ | `crates/ui` の `immediate_mode_*` テスト、`app_shell::tray_model_shows_immediate_mode_status_and_disables_manual_controls`。実デスクトップ表示は未確認 |
+| 1 秒安定した信号で自動開始（開始済みなら再開始しない） | ✅ | `crates/app/src/immediate.rs` の安定性テストと `controller_start_stop::immediate_signal_starts_once` |
+| 1 秒未満の flicker で開始しない | ✅ | `immediate.rs::a_flicker_before_one_second_does_not_emit`、`two_present_samples_half_a_second_apart_do_not_emit` |
+| 起動時から信号がある場合と、モード ON 時の既存信号 | ✅ | `controller_start_stop::mode_off_on_rearms_latch`、`controller_osc::osc_immediate_mode_enable_starts_with_a_present_signal_and_saves` |
+| ON 中の手動 Start / Stop と OSC 録画 Bool の無視 | ✅ | `immediate_mode_ignores_manual_start_and_osc_record`、`manual_stop_ignored_while_on_but_auto_stop_works` |
+| 録画中のモード変更が停止・分割を起こさない | ✅ | `mode_off_while_recording_keeps_file_and_enables_manual_stop`、`mode_on_while_recording_does_not_split` |
+| 開始失敗の 1 回通知と、信号消失 / OFF→ON による再アーム | ✅ | `immediate_signal_latches_failure_until_absence`、`mode_off_on_rearms_latch`、`latched_immediate_error_has_no_provisional_start` |
+| 入力消失 5 秒で自動停止し、再出現で再開 | ✅ | `signal_loss_auto_stops_and_reappearance_restarts`（FakeClock / FakeEngine）、`end_to_end_linux::immediate_mode_auto_starts_records_and_auto_stops_after_signal_loss`（実 GStreamer） |
+| 自動開始 / 自動停止の OSC 状態書き戻し | ✅ | 実エンジンの E2E が `OscRecord(true)` → `OscRecord(false)` と確定 MP4 を確認 |
+| 実 Linux Spout2PW の `VRCSender1` 検出で自動開始 | ○ 実装済み・未検証 | `signal_present` は `pw-dump` のノード一覧だけを使う。実 VRChat / Spout2PW 環境がないため、実信号での開始・停止・再開は未確認 |
+| 実 Windows Spout2 送信元の検出で自動開始 | ○ 実装済み・未検証 | SpoutDX の送信元列挙。Windows 11 / AMD GPU 実機がないため未確認 |
+
+即時モードのロジック、OSC / UI、実 GStreamer での自動開始・5 秒停止・MP4
+確定は自動テストで確認済みです。実 Spout2PW / Spout2 の信号検出は、実機で
+VRChat カメラを開閉して確認するまで検証済みとしません。
+
 ## 4. 受け入れ済みの逸脱
 
 次の項目は、設計時に受け入れた逸脱です。未達を「検証済み」として扱いません。
@@ -109,7 +137,10 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 
 以下は自動テストでは代替できないため、利用者環境での確認が必要です。
 
-- 実 VRChat + Spout2PW の `VRCSender1` 映像入力
+- 実 VRChat + Spout2PW の `VRCSender1` 映像入力（即時モードの信号検出と
+  自動開始・再開を含む）
+- 実 Windows Spout2 の `VRCSender1` 送信元検出による即時モードの自動開始・
+  再開
 - PipeWire の VRChat アプリ音声キャプチャ（実 VRChat の再生ストリーム）
 - システム全体のデスクトップ音声キャプチャ（Linux の既定モニター /
   Windows のエンドポイントループバック）
@@ -130,7 +161,8 @@ Plan 3（配布・自動更新）の検証状況です。この文書は、実�
 
 Linux の基本録画経路（PipeWire 入力の代替としてテストソース、x264 / AAC、
 fMP4、開始・停止・確定、解像度分割、OSC のアプリ内動作）は、上記の自動テスト
-で確認済みです。
+で確認済みです。即時録画モードも、設定・OSC・UI・状態機械・実 GStreamer での
+自動開始 / 5 秒入力消失停止 / MP4 確定まで自動テストで確認済みです。
 
 一方、次の項目は未達または未検証のため、要件 §15 全体を「受け入れ完了」とは
 しません。
@@ -140,6 +172,7 @@ fMP4、開始・停止・確定、解像度分割、OSC のアプリ内動作）
 - ハードウェア encode の実録画
 - auto 選択から `x264enc` 録画へのフォールバック実経路
 - コントローラ開始経路での手動 encoder 不在
+- 実 VRChat / Spout2PW / Spout2 送信元に対する即時モードの信号検出と自動再開
 - 実 VRChat / Spout2PW / 実デスクトップでの確認
 - Windows 実機の受け入れ（Windows 実装は Plan 2、実機確認は未実施）
 - 配布パッケージの実インストール（Arch pkg / Windows installer / Ubuntu
@@ -182,6 +215,7 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
 | AAC 48 kHz ステレオ / fMP4 確定 | ○ `aac_factory` / 192 kbps property の単体テスト定義済み | — | — 未検証 | `crates/gstpipe/src/audio.rs` の tests、`scripts/acceptance-windows.ps1`。Windows は `mfaacenc` / `voaacenc` を候補に含む |
 | トレイメニュー、バルーン通知、設定画面 | — | — | — 未検証 | 手動チェックリスト |
 | OSC 開始 / 停止と状態書き戻し | — | — | — 未検証 | 手動 / `acceptance-windows.ps1`。開始で `true`、停止・自動停止で `false` を書き戻し |
+| 即時録画モード（Spout2 送信元の監視、自動開始、5 秒停止、再出現で再開） | ○ 共通ロジックと Linux E2E はテスト定義済み。Windows の送信元 probe は実機待ち | — 実行不可 | — 未検証 | `controller_start_stop`、`controller_osc`、`end_to_end_linux`、`crates/platform-windows/src/spout.rs`。実 VRChat カメラで手動確認 |
 | 自動起動（`HKCU\...\Run`）とログイン時起動 | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/platform-windows/src/autostart.rs` |
 | 名前付きパイプの単一インスタンスと設定画面フォーカス | ○ 単体テスト定義済み | — 実行不可 | — 未検証 | `crates/ipc/src/windows.rs` |
 | 配置（`gst\plugins` 同梱）と起動 | — | — | — 未検証 | `docs/setup/windows.md` |
@@ -212,6 +246,10 @@ CI の `continue-on-error` は、WARP で共有テクスチャを保証できな
    - 録画開始・停止・失敗のバルーン通知
    - 2 つ目の起動で既存インスタンスの設定画面が前面に出る
    - 設定画面で自動起動をオンにし、ログイン後にトレイ常駐する
+   - 設定画面の **システム** タブで即時録画モードを ON にし、VRChat の
+     Stream Camera を開くと 1 秒ほどで自動録画が始まる。カメラを閉じると
+     5 秒ほどで自動停止し、再度開くと自動で再開する。ON 中はトレイ / 設定
+     画面の開始・停止と OSC の録画 Bool が無効になる
    - 配置フォルダから起動し、SmartScreen の警告を「詳細情報」→「実行」で
      通過できる
 5. 結果をこの表の「AMD 実機」列に反映します。実機で確認するまでは

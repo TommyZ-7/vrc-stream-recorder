@@ -28,6 +28,7 @@ record_param = "VRCStreamCam_Record"
 mic_param = "VRCStreamCam_Mic"
 vrchat_audio_param = "VRCStreamCam_VRChatAudio"
 vrchat_audio_source_param = "VRCStreamCam_SystemAudio"
+immediate_mode_param = "VRCStreamCam_ImmediateMode"
 ```
 
 送受信ポートは同じ値にできません。変更後は設定を保存してください。アプリは
@@ -55,8 +56,9 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 | マイク音声 | `/avatar/parameters/VRCStreamCam_Mic` | `osc.mic_param` |
 | VRChat 音声 | `/avatar/parameters/VRCStreamCam_VRChatAudio` | `osc.vrchat_audio_param` |
 | VRChat 音声の取得先 | `/avatar/parameters/VRCStreamCam_SystemAudio` | `osc.vrchat_audio_source_param` |
+| 即時録画モード | `/avatar/parameters/VRCStreamCam_ImmediateMode` | `osc.immediate_mode_param` |
 
-パラメータ名は `[A-Za-z0-9_]` のみ使用できます。4 つのパラメータ名は重複
+パラメータ名は `[A-Za-z0-9_]` のみ使用できます。5 つのパラメータ名は重複
 できません。アバターの Modular Avatar パラメータなどと合わせる場合は、
 設定側の名前も同じにしてください。
 
@@ -68,6 +70,7 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 - `true` → `false`: 録画停止要求
 - 同じ値が連続して届いても動作しません（エッジトリガー）
 - グレース期間中の初期値 `true` では録画を開始しません
+- 即時録画モードが ON の間は、開始・停止要求を無視します
 - アプリは実際の録画状態を VRChat へ書き戻します
 
 ### 初期グレース
@@ -93,6 +96,42 @@ VRChat の Action Menu → Options → **OSC → Enabled** を有効にします
 
 UDP のため書き戻しはベストエフォートです。VRChat が起動していない、OSC が
 無効、ポートが違うなどの場合、アプリはエラーにせず送信を諦めます。
+
+### 即時録画モード
+
+設定画面の **システム** タブにある「即時録画モード」、または OSC の
+`VRCStreamCam_ImmediateMode` で切り替えます。既定は **OFF** です。設定は
+`config.toml` の `system.immediate_mode` に保存されます。
+
+ON の間は、Spout2 / Spout2PW の信号が **1 秒間安定して存在**すると、録画を
+自動で開始します。アプリ起動時やモードを ON にした時点ですでに信号がある
+場合も、1 秒安定した時点で開始します。信号の監視はプラットフォームの軽量な
+presence 確認だけを使い、録画パイプラインは開始するまで作りません。
+
+- **ON 中は手動操作が無効です。** トレイ / 設定画面の録画開始・停止は
+  グレーアウトし、OSC の録画 Bool（`VRCStreamCam_Record`）も無視されます。
+  停止するには、先に即時モードを OFF にしてから手動で停止してください。
+  アプリ終了、入力消失、空き容量不足、パイプラインエラーによる停止は
+  ON 中でも動作します。
+- **録画中のモード変更は録画を止めません。** ON → OFF でも現在のファイルは
+  継続し、手動停止が有効になります。OFF → ON でも現在の録画を分割したり、
+  二重に開始したりしません。
+- **信号消失は既存の 5 秒 watchdog で停止します。** 信号が消えてもすぐには
+  止めず、最後のフレームから 5 秒で自動停止して MP4 を確定します。ON のまま
+  信号が再出現すると、1 秒安定後に新しいファイルで自動再開します。
+- **開始失敗はラッチします。** 音声・空き容量・エンコーダなどの事前確認に
+  失敗した場合、通知は 1 回だけ表示し、同じ信号が存在し続ける間は再試行
+  しません。信号が 1 秒以上消えるか、モードを OFF → ON にすると再試行
+  できます。ディスク不足などを直したうえで再アームしてください。
+- **状態は従来どおり書き戻します。** 自動開始で `true`、自動停止で `false`
+  を `VRCStreamCam_Record` に送ります。
+
+信号の検出方法はプラットフォームで異なります。
+
+- **Linux**: Spout2PW が公開する `VRCSender1` 映像ノードの有無を `pw-dump`
+  で確認します。VRChat のカメラと Spout2PW が動作している必要があります。
+- **Windows**: Spout2 の送信元 `VRCSender1` を SpoutDX で列挙して確認します。
+  VRChat の Stream Camera を Spout2 出力で有効にしてください。
 
 ## 5. マイク / VRChat 音声 / 音声取得先の切り替え
 
@@ -144,6 +183,12 @@ oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_SystemAudio T
 # アプリ単体（VRChat のみ）に戻す（F = app）
 oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_SystemAudio F
 
+# 即時録画モードを ON（Spout2 信号が 1 秒安定すると自動開始）
+oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_ImmediateMode T
+
+# 即時録画モードを OFF（録画中の場合は継続し、手動停止が有効になる）
+oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_ImmediateMode F
+
 # 整数 0/1 でも可
 oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_Record i 1
 ```
@@ -162,6 +207,13 @@ oscsend 127.0.0.1 9001 /avatar/parameters/VRCStreamCam_Record i 1
   設定でポートを変更してください。
 - **初期値で録画が始まらない**: 仕様どおりです。最初のパラメータ受信から
   2 秒のグレース後、値が変化したときだけ反応します。
+- **即時モードで録画が始まらない**: モードが ON か、Spout2 / Spout2PW の信号が
+  1 秒以上安定して存在するかを確認します。Linux は
+  `pw-dump | grep -i -E 'VRCSender1|Spout2PW'`、Windows は VRChat の Stream
+  Camera が Spout2 出力になっているかを確認してください。開始失敗後は
+  ラッチしているため、信号を消すかモードを OFF → ON にしてください。
+- **即時モード中に OSC で録画を止められない**: 仕様どおりです。手動停止は
+  モードを OFF にしてから行います。
 - **設定変更が反映されない**: OSC の設定を保存するとサービスが再起動します。
   同じポートのまま変更した場合も再起動されます。失敗した場合は以前の設定で
   動作を続けます。
