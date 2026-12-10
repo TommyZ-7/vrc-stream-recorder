@@ -17,6 +17,7 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::sync::Mutex;
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -26,8 +27,9 @@ use vrc_platform::PlatformError;
 use vrc_platform::audio::{AudioInput, AudioProbe, AudioSourceConfig, AudioSourceSpec};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    AudioSessionState, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
+    IAudioSessionEnumerator, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -91,14 +93,21 @@ fn is_vrchat_process(name: &OsStr) -> bool {
         .eq_ignore_ascii_case(VRC_PROCESS_NAME)
 }
 
-/// Checks whether `pid` owns an active render session on the default output.
+/// Checks whether `pid` or one of its child processes owns a render session.
 ///
-/// A process can be running without having opened its audio session yet (or
-/// after it stops playing), so probing both the process and its session
-/// prevents starting a recording that would only capture silence. Sessions
-/// that cannot be inspected are skipped; they are not evidence of an active
-/// render stream.
+/// A process can be running without having opened its audio session yet, and
+/// VRChat's process loopback also captures child-process audio. The probe
+/// therefore checks the whole process tree and accepts both active and
+/// inactive sessions: an inactive session still exists and can become active
+/// as soon as the game plays audio. Expired sessions are ignored. Endpoints are
+/// searched in this order: the eConsole and eMultimedia defaults, then every
+/// active render endpoint, because VRChat may be routed to a non-default
+/// device.
+///
+/// No session at all still returns `Ok(false)`, so the caller can report a
+/// clean "VRChat audio session" error.
 pub fn has_active_render_stream(pid: u32) -> Result<bool, StartError> {
+    let targets = related_process_ids(pid);
     let _apartment = ComApartment::init()?;
 
     // SAFETY: COM is initialized for this thread by `ComApartment`. Every COM
@@ -109,31 +118,96 @@ pub fn has_active_render_stream(pid: u32) -> Result<bool, StartError> {
                 unavailable(format!("WASAPI device enumerator: {}", err.message()))
             })?;
 
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|err| {
-                unavailable(format!("WASAPI default render endpoint: {}", err.message()))
-            })?;
+        let mut devices = Vec::new();
+        for role in [eConsole, eMultimedia] {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
+                devices.push(device);
+            }
+        }
 
-        let manager: IAudioSessionManager2 = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|err| unavailable(format!("WASAPI session manager: {}", err.message())))?;
+        // A non-default endpoint is a legitimate VRChat output. Enumerating
+        // every active render endpoint also covers the two defaults, but the
+        // explicit roles above keep the common path independent of collection
+        // enumeration failures.
+        if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            if let Ok(count) = collection.GetCount() {
+                for index in 0..count {
+                    if let Ok(device) = collection.Item(index) {
+                        devices.push(device);
+                    }
+                }
+            }
+        }
 
-        let sessions = manager
-            .GetSessionEnumerator()
-            .map_err(|err| unavailable(format!("WASAPI session enumeration: {}", err.message())))?;
-
-        let count = sessions
-            .GetCount()
-            .map_err(|err| unavailable(format!("WASAPI session count: {}", err.message())))?;
-
-        for index in 0..count {
-            if session_is_active(&sessions, index, pid) {
+        for device in devices {
+            if device_has_target_session(&device, &targets) {
                 return Ok(true);
             }
         }
 
         Ok(false)
+    }
+}
+
+/// Whether `device` owns a session for any pid in `targets`.
+fn device_has_target_session(device: &IMMDevice, targets: &[u32]) -> bool {
+    // SAFETY: `device` is a live endpoint and every interface is released when
+    // it leaves scope. Individual session failures are expected (for example
+    // the system sounds session has no single process id) and are skipped.
+    unsafe {
+        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(sessions) = manager.GetSessionEnumerator() else {
+            return false;
+        };
+        let Ok(count) = sessions.GetCount() else {
+            return false;
+        };
+
+        for index in 0..count {
+            if session_belongs_to(&sessions, index, targets) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Collect `pid` and all descendants from the current process table.
+fn related_process_ids(pid: u32) -> Vec<u32> {
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+
+    let parents: Vec<(u32, Option<u32>)> = system
+        .processes()
+        .values()
+        .map(|process| {
+            (
+                process.pid().as_u32(),
+                process.parent().map(|parent| parent.as_u32()),
+            )
+        })
+        .collect();
+
+    process_tree_ids(pid, &parents)
+}
+
+/// Pure process-tree walk used by [`related_process_ids`].
+fn process_tree_ids(root: u32, parents: &[(u32, Option<u32>)]) -> Vec<u32> {
+    let mut ids = vec![root];
+    loop {
+        let mut added = false;
+        for (pid, parent) in parents {
+            if !ids.contains(pid) && parent.is_some_and(|parent| ids.contains(&parent)) {
+                ids.push(*pid);
+                added = true;
+            }
+        }
+        if !added {
+            return ids;
+        }
     }
 }
 
@@ -158,8 +232,9 @@ pub fn has_default_render_endpoint() -> Result<bool, StartError> {
     }
 }
 
-/// Whether the session at `index` belongs to `pid` and is currently active.
-fn session_is_active(sessions: &IAudioSessionEnumerator, index: i32, pid: u32) -> bool {
+/// Whether the session at `index` belongs to one of `targets` and is not
+/// expired.
+fn session_belongs_to(sessions: &IAudioSessionEnumerator, index: i32, targets: &[u32]) -> bool {
     // SAFETY: `sessions` is a live enumerator and `index` comes from its own
     // count. Individual session failures are expected (for example the system
     // sounds session has no single process id) and are skipped.
@@ -173,12 +248,26 @@ fn session_is_active(sessions: &IAudioSessionEnumerator, index: i32, pid: u32) -
         let Ok(session_pid) = control2.GetProcessId() else {
             return false;
         };
-        if session_pid != pid {
+        if !targets.contains(&session_pid) {
             return false;
         }
 
-        matches!(control.GetState(), Ok(state) if state == AudioSessionStateActive)
+        // A state query failure does not invalidate a session that exists for
+        // the target process. Only an explicit expired session is ignored.
+        match control.GetState() {
+            Ok(state) => session_state_is_usable(state),
+            Err(_) => true,
+        }
     }
+}
+
+/// Whether an audio session state can still produce captured audio.
+///
+/// Inactive sessions are kept: a game that is paused or between sounds still
+/// owns its process-loopback session and may resume. Expired sessions are
+/// stale objects that the audio service no longer uses.
+fn session_state_is_usable(state: AudioSessionState) -> bool {
+    state != AudioSessionStateExpired
 }
 
 /// Per-thread COM apartment guard.
@@ -221,6 +310,49 @@ impl Drop for ComApartment {
     }
 }
 
+/// Properties that keep loopback capture alive across mute and device
+/// changes. Both are optional so older GStreamer runtimes still build.
+const LOOPBACK_RESILIENCE_PROPERTIES: [&str; 2] =
+    ["loopback-silence-on-device-mute", "continue-on-error"];
+
+/// Return the resilience properties present on an element.
+///
+/// `loopback-silence-on-device-mute` (GStreamer 1.24+) injects silence while
+/// the render endpoint is muted instead of stalling the loopback.
+/// `continue-on-error` (GStreamer 1.28+) turns device open/I/O/removal errors
+/// into warnings, so a device change does not stop the whole recording without
+/// a chance to recover.
+fn loopback_resilience_properties(mut has_property: impl FnMut(&str) -> bool) -> Vec<&'static str> {
+    LOOPBACK_RESILIENCE_PROPERTIES
+        .into_iter()
+        .filter(|property| has_property(property))
+        .collect()
+}
+
+/// Enable the available loopback resilience properties and log the rest.
+fn apply_loopback_resilience(element: &gst::Element) {
+    let available = loopback_resilience_properties(|property| {
+        element.has_property_with_type(property, gst::glib::Type::BOOL)
+    });
+
+    for property in &available {
+        element.set_property(property, true);
+    }
+
+    let missing: Vec<_> = LOOPBACK_RESILIENCE_PROPERTIES
+        .into_iter()
+        .filter(|property| !available.contains(property))
+        .collect();
+    if missing.is_empty() {
+        log::debug!("wasapi2src loopback resilience enabled: {available:?}");
+    } else {
+        log::warn!(
+            "wasapi2src is missing loopback resilience properties {missing:?}; \
+             a device mute or removal may interrupt VRChat audio capture"
+        );
+    }
+}
+
 /// Builds `wasapi2src` for `pid` and its child processes.
 ///
 /// The element is created first and every required property is checked before
@@ -245,6 +377,7 @@ pub fn build_wasapi2_process_source(pid: u32) -> Result<gst::Element, StartError
     element.set_property("loopback-target-pid", pid);
     set_include_process_tree(&element)?;
     element.set_property("low-latency", false);
+    apply_loopback_resilience(&element);
 
     Ok(element)
 }
@@ -273,6 +406,7 @@ pub fn build_wasapi2_system_source() -> Result<gst::Element, StartError> {
 
     element.set_property("loopback", true);
     element.set_property("low-latency", false);
+    apply_loopback_resilience(&element);
 
     Ok(element)
 }
@@ -321,13 +455,32 @@ fn set_include_process_tree(element: &gst::Element) -> Result<(), StartError> {
 }
 
 /// WASAPI process-loopback input for VRChat.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowsVrchatAudio;
+#[derive(Debug, Default)]
+pub struct WindowsVrchatAudio {
+    /// PID selected by the last successful probe. `build_src` revalidates it so
+    /// a VRChat restart between preflight and pipeline build cannot target a
+    /// dead process. Only used for automatic selection.
+    probed_pid: Mutex<Option<u32>>,
+}
 
 impl WindowsVrchatAudio {
     /// Create the VRChat process-loopback input.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    fn remember_probed_process(&self, pid: u32) {
+        *self
+            .probed_pid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pid);
+    }
+
+    fn probed_process(&self) -> Option<u32> {
+        *self
+            .probed_pid
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -349,6 +502,7 @@ impl AudioInput for WindowsVrchatAudio {
         }
 
         let process = running_process(&cfg.source)?;
+        self.remember_probed_process(process.pid);
 
         Ok(AudioProbe {
             available: true,
@@ -367,7 +521,7 @@ impl AudioInput for WindowsVrchatAudio {
             });
         }
 
-        let process = running_process(&cfg.source)?;
+        let process = self.build_process(&cfg.source)?;
         let element = build_wasapi2_process_source(process.pid)?;
 
         Ok(AudioSourceSpec {
@@ -377,6 +531,26 @@ impl AudioInput for WindowsVrchatAudio {
             name: "vrchat",
             handle: None,
         })
+    }
+}
+
+impl WindowsVrchatAudio {
+    /// Revalidate the probed PID (when automatic) before building the element.
+    fn build_process(&self, source: &str) -> Result<VrchatProcess, StartError> {
+        let processes = find_vrchat_processes();
+        let process = select_build_process(
+            self.probed_process(),
+            &processes,
+            source,
+            has_active_render_stream,
+        )?
+        .clone();
+
+        if is_auto(source) {
+            self.remember_probed_process(process.pid);
+        }
+
+        Ok(process)
     }
 }
 
@@ -451,6 +625,31 @@ fn select_process<'a>(
             }
         }
     }
+}
+
+/// Pick the process for `build_src`, revalidating the probed PID.
+///
+/// Automatic selection prefers the PID that passed `probe()` when it is still
+/// running and still has a usable session. If it exited (a VRChat restart
+/// between preflight and pipeline build), the normal auto scan picks a live
+/// replacement instead of passing the dead PID to the process loopback.
+fn select_build_process<'a>(
+    probed_pid: Option<u32>,
+    processes: &'a [VrchatProcess],
+    source: &str,
+    mut has_active_session: impl FnMut(u32) -> Result<bool, StartError>,
+) -> Result<&'a VrchatProcess, StartError> {
+    if requested_pid(source)?.is_none() {
+        if let Some(pid) = probed_pid {
+            if let Some(process) = processes.iter().find(|process| process.pid == pid) {
+                if matches!(has_active_session(pid), Ok(true)) {
+                    return Ok(process);
+                }
+            }
+        }
+    }
+
+    select_process(processes, source, has_active_session)
 }
 
 /// Human-readable process label for diagnostic output.
@@ -702,6 +901,87 @@ mod tests {
     }
 
     #[test]
+    fn inactive_sessions_are_usable_but_expired_sessions_are_not() {
+        use windows::Win32::Media::Audio::{AudioSessionStateActive, AudioSessionStateInactive};
+
+        assert!(session_state_is_usable(AudioSessionStateActive));
+        assert!(session_state_is_usable(AudioSessionStateInactive));
+        assert!(!session_state_is_usable(AudioSessionStateExpired));
+        assert!(
+            session_state_is_usable(AudioSessionState(99)),
+            "unknown states are treated as usable to avoid false negatives"
+        );
+    }
+
+    #[test]
+    fn process_tree_includes_all_descendants() {
+        let parents = [
+            (10, None),
+            (11, Some(10)),
+            (12, Some(11)),
+            (20, None),
+            (21, Some(20)),
+            (99, Some(1234)),
+        ];
+
+        let mut ids = process_tree_ids(10, &parents);
+        ids.sort_unstable();
+        assert_eq!(ids, [10, 11, 12]);
+    }
+
+    #[test]
+    fn build_reuses_the_probed_process_when_it_is_still_valid() {
+        let processes = vec![process(10), process(20)];
+        let mut checked = Vec::new();
+
+        let selected = select_build_process(Some(20), &processes, "auto", |pid| {
+            checked.push(pid);
+            Ok(pid == 20)
+        })
+        .unwrap();
+
+        assert_eq!(selected.pid, 20);
+        assert_eq!(checked, [20]);
+    }
+
+    #[test]
+    fn build_replaces_a_stale_probed_process() {
+        let processes = vec![process(20)];
+
+        // PID 10 was probed but VRChat restarted before build_src.
+        let selected =
+            select_build_process(Some(10), &processes, "auto", |pid| Ok(pid == 20)).unwrap();
+
+        assert_eq!(selected.pid, 20);
+    }
+
+    #[test]
+    fn numeric_selector_ignores_the_probed_pid() {
+        let processes = vec![process(10), process(20)];
+
+        let selected =
+            select_build_process(Some(20), &processes, "10", |pid| Ok(pid == 10)).unwrap();
+
+        assert_eq!(selected.pid, 10);
+    }
+
+    #[test]
+    fn loopback_resilience_enables_only_supported_properties() {
+        let all = loopback_resilience_properties(|_| true);
+        assert_eq!(
+            all,
+            ["loopback-silence-on-device-mute", "continue-on-error"]
+        );
+
+        let old_runtime = loopback_resilience_properties(|property| {
+            property == "loopback-silence-on-device-mute"
+        });
+        assert_eq!(old_runtime, ["loopback-silence-on-device-mute"]);
+
+        assert!(loopback_resilience_properties(|_| false).is_empty());
+    }
+
+    #[test]
     fn find_vrchat_processes_only_returns_vrchat() {
         let processes = find_vrchat_processes();
 
@@ -829,6 +1109,14 @@ mod tests {
         assert_eq!(el.property::<u32>("loopback-target-pid"), 1234);
         assert!(el.property::<bool>("loopback"));
         assert!(!el.property::<bool>("low-latency"));
+        for property in LOOPBACK_RESILIENCE_PROPERTIES {
+            if el.has_property_with_type(property, gst::glib::Type::BOOL) {
+                assert!(
+                    el.property::<bool>(property),
+                    "{property} must be enabled when available"
+                );
+            }
+        }
     }
 
     #[test]
@@ -840,7 +1128,7 @@ mod tests {
             system_audio: false,
         };
 
-        let error = WindowsVrchatAudio.probe(&cfg).unwrap_err();
+        let error = WindowsVrchatAudio::new().probe(&cfg).unwrap_err();
 
         assert!(
             matches!(&error, StartError::AudioUnavailable(detail) if detail.contains("neither `auto` nor a PID")),
@@ -860,6 +1148,14 @@ mod tests {
         assert_eq!(el.factory().unwrap().name(), "wasapi2src");
         assert!(el.property::<bool>("loopback"));
         assert!(!el.property::<bool>("low-latency"));
+        for property in LOOPBACK_RESILIENCE_PROPERTIES {
+            if el.has_property_with_type(property, gst::glib::Type::BOOL) {
+                assert!(
+                    el.property::<bool>(property),
+                    "{property} must be enabled when available"
+                );
+            }
+        }
         if el.has_property("loopback-target-pid") {
             assert_eq!(
                 el.property::<u32>("loopback-target-pid"),
@@ -882,7 +1178,7 @@ mod tests {
             volume_db: -3.0,
             system_audio: true,
         };
-        match WindowsVrchatAudio.probe(&cfg) {
+        match WindowsVrchatAudio::new().probe(&cfg) {
             Ok(probe) => {
                 assert!(probe.available);
                 assert_eq!(probe.description, "system output");
@@ -894,7 +1190,7 @@ mod tests {
             Err(other) => panic!("unexpected probe error: {other:?}"),
         }
 
-        let spec = WindowsVrchatAudio.build_src(&cfg).unwrap();
+        let spec = WindowsVrchatAudio::new().build_src(&cfg).unwrap();
         assert_eq!(spec.name, "system");
         assert_eq!(spec.volume_db, -3.0);
         assert!(spec.enabled);
@@ -919,7 +1215,7 @@ mod tests {
             volume_db: 0.0,
             system_audio: true,
         };
-        let probe = WindowsVrchatAudio.probe(&cfg);
+        let probe = WindowsVrchatAudio::new().probe(&cfg);
 
         match has_default_render_endpoint() {
             Ok(true) => assert!(probe.unwrap().available),
