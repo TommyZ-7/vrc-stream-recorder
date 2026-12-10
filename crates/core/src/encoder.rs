@@ -79,6 +79,10 @@ pub const ENCODERS: &[EncoderSpec] = &[
         rate_control_property: Some("rc-mode"),
         rate_control_value: Some("vbr"),
         // NVENC's `default` rc-mode maps to VBR, so a missing property is safe.
+        // Older GStreamer/nvcodec runtimes do not expose `rc-mode` on
+        // nvd3d11h264enc; the encoder still probes and records with its
+        // default VBR mode. Keeping this optional avoids rejecting a working
+        // encoder on those runtimes.
         rate_control_required: false,
         bframes_property: Some("bframes"),
         hardware: true,
@@ -97,7 +101,7 @@ pub const ENCODERS: &[EncoderSpec] = &[
         // AMF's default rate-control method depends on `usage`; require the
         // property so the VBR bitrate target is never silently ignored.
         rate_control_required: true,
-        bframes_property: Some("b-frames"),
+        bframes_property: Some("max-b-frames"),
         hardware: true,
         zero_copy: true,
         platform: Platform::Windows,
@@ -314,7 +318,7 @@ mod tests {
                     Some("rate-control"),
                     Some("vbr"),
                     true,
-                    Some("b-frames"),
+                    Some("max-b-frames"),
                     Platform::Windows,
                     true,
                     true
@@ -404,6 +408,19 @@ mod tests {
                     false
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn nvd3d11_rc_mode_stays_optional_for_older_runtimes() {
+        let spec = ENCODERS
+            .iter()
+            .find(|spec| spec.id == EncoderId::NvD3d11)
+            .expect("nvd3d11h264enc row");
+        assert_eq!(spec.rate_control_property, Some("rc-mode"));
+        assert!(
+            !spec.rate_control_required,
+            "a runtime without nvd3d11h264enc.rc-mode must still be a candidate"
         );
     }
 
