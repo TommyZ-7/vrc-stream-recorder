@@ -31,10 +31,11 @@ VRChat の Stream Camera (Spout2) と音声を、H.264 / AAC の fragmented MP4 
 
 ### 1. 依存関係（ソースからビルドする場合）
 
-配布パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.8 と
+配布パッケージ（deb / AppImage / tar.gz / Arch）は GStreamer 1.28.x と
 必要なプラグインを同梱しているため、利用者が GStreamer を別途導入する必要は
-ありません。以下の開発パッケージは、リポジトリからソースをビルドする場合に
-必要です。
+ありません。Windows と Ubuntu portable は 1.28.8、Arch は Arch ネイティブの
+1.28.x を使います。以下の開発パッケージは、リポジトリからソースをビルドする
+場合に必要です。
 
 Ubuntu 24.04 LTS:
 
@@ -76,7 +77,8 @@ sudo pacman -S --needed \
 VAAPI を使う場合は `gst-plugin-va` も追加してください（任意）。
 
 Plan 3 の Linux パッケージ（deb / AppImage / tar.gz / Arch）は、すべて
-GStreamer 1.28.8 の private runtime を同梱します。GStreamer のシステム
+GStreamer 1.28.x の private runtime を同梱します。Windows と Ubuntu portable
+は 1.28.8、Arch は Arch ネイティブの 1.28.x です。GStreamer のシステム
 パッケージへの依存はありません。PipeWire デーモン、GPU ドライバー、
 X11 / Wayland / GL はホスト提供です。詳細は
 [Linux セットアップ](docs/setup/linux.md) を参照してください。
@@ -175,17 +177,21 @@ cargo run -p vrc-app --features test-source -- --test-source
 | Ubuntu 24.04 deb | `VRCStreamRecorder-<version>-linux-x86_64.deb` | `sudo apt install ./VRCStreamRecorder-*.deb`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は `/usr/bin/vrc-stream-recorder` wrapper |
 | AppImage | `VRCStreamRecorder-<version>-linux-x86_64.AppImage` | `chmod +x` して実行。GStreamer 1.28.8 を同梱 |
 | tar.gz | `VRCStreamRecorder-<version>-linux-x86_64.tar.gz` | 展開して `VRCStreamRecorder/vrc-stream-recorder`。GStreamer 1.28.8 を同梱 |
-| Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst`。アプリと GStreamer 1.28.8 は `/opt/vrc-stream-recorder/`、起動は wrapper |
+| Arch Linux | `vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vrc-stream-recorder-*.pkg.tar.zst`。アプリと Arch ネイティブ GStreamer 1.28.x は `/opt/vrc-stream-recorder/`、起動は wrapper |
 | Windows 11 | `VRCStreamRecorder-<version>-windows-x86_64-setup.exe` | 実行（ユーザー単位、管理者不要） |
 
 Linux パッケージの目安サイズは deb / AppImage / tar.gz / Arch で 約 35〜38 MB
-程度です（GStreamer 1.28.8 とプラグインを含む）。実際のサイズはリリース
+程度です（GStreamer 1.28.x とプラグインを含む）。実際のサイズはリリース
 資産で確認してください。どの Linux パッケージも GStreamer のシステム
 パッケージを要求しません。PipeWire デーモン、GPU ドライバー、
 X11 / Wayland / GL はホストに必要です。
 
-各リリースには `SHA256SUMS`、`latest.json`、`latest.json.sig`、
-`update-public-key.txt`、アプリと第三者の対応ソースが含まれます。ダウンロード
+リリースには次の 11 資産が含まれます: 5 つのバイナリ、GStreamer portable
+prefix (`gstreamer-1.28.8-linux-x86_64.tar.xz`)、アプリと第三者の対応ソース、
+`latest.json`、`latest.json.sig`、`SHA256SUMS`。ライセンス全文と
+`SOURCE-OFFER.txt` は各パッケージと `third-party-source.tar.gz` の中にあり、
+個別のテキスト資産としては添付しません。`update-public-key.txt` もありません。
+信頼する更新公開鍵はリリースノートに base64 で記載されています。ダウンロード
 後は `sha256sum -c SHA256SUMS`（Windows は `Get-FileHash`）で確認してください。
 
 自動更新は既定で有効です。起動 10 秒後と 24 時間ごとに GitHub Releases の
@@ -197,10 +203,12 @@ X11 / Wayland / GL はホストに必要です。
 
 - **SDR のみ対応**です。HDR 入力は録画開始に失敗し、トーンマッピングは行い
   ません（要件 §15 からの逸脱）。
-- すべての Linux パッケージが GStreamer 1.28.8 を同梱します。Ubuntu 24.04
-  portable prefix には Vulkan Video (`vulkanh264enc`) を含めません。Arch の
-  ネイティブ GStreamer 1.28.8 が Vulkan を提供する場合だけ候補になります。
-  VAAPI (`vah264enc`) または CPU (`x264enc`) を使ってください。
+- すべての Linux パッケージが GStreamer 1.28.x を同梱します。Windows と
+  Ubuntu portable は 1.28.8、Arch は Arch ネイティブの 1.28.x です。
+  Ubuntu 24.04 portable prefix には Vulkan Video (`vulkanh264enc`) を
+  含めません。Arch のネイティブ GStreamer が Vulkan を提供する場合だけ
+  候補になります。VAAPI (`vah264enc`) または CPU (`x264enc`) を
+  使ってください。
 - ハードウェア encoder の実録画は GPU / ドライバ依存です。自動モードで
   失敗する場合は `x264` を明示してください。
 - ログファイルは作成しません。診断情報はメモリ上に保持し、設定画面から

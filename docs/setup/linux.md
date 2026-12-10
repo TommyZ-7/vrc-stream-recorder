@@ -60,7 +60,7 @@ chmod +x VRCStreamRecorder-<version>-linux-x86_64.AppImage
 tar -xzf VRCStreamRecorder-<version>-linux-x86_64.tar.gz
 ./VRCStreamRecorder/vrc-stream-recorder
 
-# Arch pkg（アプリと GStreamer 1.28.8 を /opt/vrc-stream-recorder/ に導入）
+# Arch pkg（アプリと Arch ネイティブ GStreamer 1.28.x を /opt/vrc-stream-recorder/ に導入）
 sudo pacman -U vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst
 ```
 
@@ -70,9 +70,10 @@ sudo pacman -U vrc-stream-recorder-<version>-1-x86_64.pkg.tar.zst
 sha256sum -c SHA256SUMS
 ```
 
-どの Linux パッケージも GStreamer 1.28.8 と必要なプラグインを同梱し、
+どの Linux パッケージも GStreamer 1.28.x と必要なプラグインを同梱し、
 `gstreamer*` / `gst-plugins-*` / `gst-plugin-*` のシステムパッケージを
-要求しません。deb / Arch は `/opt/vrc-stream-recorder/` の private runtime を
+要求しません。Windows と Ubuntu portable は 1.28.8、Arch は Arch ネイティブの
+1.28.x です。deb / Arch は `/opt/vrc-stream-recorder/` の private runtime を
 `/usr/bin/vrc-stream-recorder` wrapper から起動します。PipeWire デーモン、
 GPU ドライバー、X11 / Wayland / GL はホスト提供です。パッケージサイズの目安は
 約 35〜38 MB です。
@@ -81,7 +82,7 @@ GPU ドライバー、X11 / Wayland / GL はホスト提供です。パッケー
 
 配布パッケージは GStreamer を同梱しますが、リポジトリからビルドする場合は
 開発パッケージが必要です。アプリは GStreamer 1.24 API でビルドし、同梱の
-1.28.8 ランタイムでも動作します。
+GStreamer 1.28.x ランタイムでも動作します。
 
 ビルドとテストに必要な開発パッケージを入れます。
 
@@ -138,8 +139,9 @@ sudo apt install gnome-shell-extension-appindicator
 
 ## 3. Arch Linux
 
-配布パッケージは GStreamer 1.28.8 を `/opt/vrc-stream-recorder/` に同梱し、
-GStreamer のシステムパッケージを要求しません（実リリースは未実行）。
+配布パッケージは Arch ネイティブの GStreamer 1.28.x を
+`/opt/vrc-stream-recorder/` に同梱し、GStreamer のシステムパッケージを
+要求しません（実リリースは未実行）。
 
 ```bash
 # 配布パッケージを使う場合
@@ -343,7 +345,7 @@ cargo run -p vrc-app -- --check
 出力例:
 
 ```text
-GStreamer: 1.28.8
+GStreamer: 1.28.x
 Missing: []
 Optional: ["nvh264enc"]
 Encoders: ["vah264enc", "x264enc"]
@@ -353,7 +355,7 @@ PulseAudio mic: Ryzen HD Audio Controller Digital Microphone
 ```
 
 - `Missing` が空なら必須要素は揃っています。パッケージ版は private
-  GStreamer 1.28.8 runtime を使うため、システムの GStreamer パッケージを
+  GStreamer 1.28.x runtime を使うため、システムの GStreamer パッケージを
   追加する必要はありません。ソースから実行している場合だけ、不足要素に
   応じて開発パッケージを確認してください。
 - `Optional` はハードウェア encoder など任意の要素です。空でなくても

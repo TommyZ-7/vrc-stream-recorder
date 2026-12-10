@@ -13,7 +13,7 @@
 ## 1. リリース資産
 
 `v<version>` タグ、または `workflow_dispatch` の `publish=true` で、次の
-資産を 1 つの GitHub Release にまとめます。
+11 資産を 1 つの GitHub Release にまとめます。
 
 | 資産 | ファイル名 |
 |---|---|
@@ -22,18 +22,32 @@
 | Ubuntu deb | `VRCStreamRecorder-<version>-linux-x86_64.deb` |
 | Linux tar.gz | `VRCStreamRecorder-<version>-linux-x86_64.tar.gz` |
 | Arch Linux パッケージ | `vrc-stream-recorder-<arch-version>-1-x86_64.pkg.tar.zst` |
+| GStreamer portable prefix | `gstreamer-1.28.8-linux-x86_64.tar.xz` |
 | アプリの対応ソース | `VRCStreamRecorder-<version>-source.tar.gz` |
 | 第三者の対応ソース | `third-party-source.tar.gz` |
-| ソース提供の案内 | `SOURCE-OFFER.txt` |
 | 更新マニフェスト | `latest.json` |
 | マニフェスト署名 | `latest.json.sig` |
 | 全資産の SHA-256 | `SHA256SUMS` |
-| 更新署名の公開鍵 | `update-public-key.txt` |
-| ライセンス | `LICENSE`, `THIRD_PARTY_LICENSES-linux.txt`, `BUNDLED_LIBRARIES-linux.txt`, `THIRD_PARTY_LICENSES-windows.txt`, `LICENSE-GStreamer-LGPL-2.1.txt`, `LICENSE-glib-LGPL-2.1.txt`, `LICENSE-libpulse-LGPL-2.1.txt`, `LICENSE-x264-GPL-2.0.txt`, `LICENSE-libx264-GPL-2.0.txt`, `LICENSE-PipeWire-MIT.txt`, `LICENSE-FDK-AAC.txt`, `LICENSE-Apache-2.0.txt`, `LICENSE-Spout2-BSD-2-Clause.txt`, `LICENSE-NotoSansJP-OFL-1.1.txt`, `OFL.txt` |
+
+リリース資産はこの 11 ファイルだけです。ライセンス全文、第三者通知、
+`BUNDLED_LIBRARIES.txt`、`SOURCE-OFFER.txt`、Arch の GStreamer provenance は
+各パッケージ内と `third-party-source.tar.gz` の中に置き、個別のテキスト資産
+としてはアップロードしません。`update-public-key.txt` もアップロードしません。
+信頼する更新公開鍵はリリースノートに base64 で記載し、バイナリにも埋め込み
+ます。
+
+GStreamer prefix は Linux パッケージのビルドに使った portable prefix で、
+`latest.json` の更新対象ではありません。Windows インストーラーと Arch
+パッケージはこの prefix を使いません（Windows は GStreamer の MSVC 版、
+Arch はネイティブ GStreamer を使います）。
 
 Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` のような
 プレリリース版はパッケージ名だけ `0.1.1_test` になります。`latest.json` の
 `version` は元の SemVer のままです。
+
+`version` にハイフンを含むプレリリースは `--prerelease --latest=false` で
+公開し、`latest` にしません。安定版だけ `--latest` を付けます。ワークフロー
+はこの分岐を明示的に実行します。
 
 `latest.json` が更新対象として持つのは次の 5 つのバイナリだけです。ソース、
 ライセンス、`SHA256SUMS` は更新マニフェストには含めません。
@@ -50,12 +64,14 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
 
 | 名前 | 種類 | 内容 |
 |---|---|---|
-| `UPDATE_PUBLIC_KEY` | Repository variable | base64 の Ed25519 公開鍵。リリースバイナリに埋め込む |
+| `UPDATE_PUBLIC_KEY` | Repository variable | base64 の Ed25519 公開鍵。リリースバイナリに埋め込む。ローテーション中はカンマ区切りの `旧鍵,新鍵` を指定できる |
 
 公開鍵は秘密情報ではありません。リリースビルドでは必ず設定します。未設定の
 場合、`release.yml` はビルドを開始せずに失敗します。開発用公開鍵
 (`crates/updater/dev-public-key.txt`) を信頼するバイナリをリリースしないため
-です。
+です。カンマ区切りの場合、`latest.json` の署名はそのうち 1 つの鍵で検証
+できなければなりません。ワークフローが検証しない鍵で署名すると公開前に
+失敗します。
 
 ### 2.2 リポジトリ Secret
 
@@ -105,27 +121,40 @@ Arch の `pkgver` はハイフンを含められないため、`0.1.1-test` の�
    タグの version は `Cargo.toml` の version と一致している必要があります。
    一致しない場合、`version` ジョブが失敗し、ビルドは始まりません。
 
+   既存タグを再利用する場合、そのタグが**ビルドしたコミット**を指している
+   ことをワークフローが確認します。`version` と `publish` は GitHub API の
+   `repos/<repo>/commits/<tag>` でタグの解決先コミットを取得し、
+   `GITHUB_SHA` と一致しなければ失敗します。一致するタグがない場合だけ
+   `publish` が `GITHUB_SHA` にタグを作成します。古いコミットのバイナリを
+   新しいタグ名で公開することはありません。
+
 3. GitHub Actions の `release` ワークフローが次を実行します。
 
    - `version`: タグ / 手動入力の検証、`UPDATE_PUBLIC_KEY` の存在確認
    - `gstreamer-linux`: Ubuntu 24.04 で GStreamer 1.28.8 の portable prefix
      (`gstreamer-1.28.8-linux-x86_64.tar.xz`) をビルドし、成果物にアップロード
-   - `windows`: GStreamer 1.28.8 の導入、リリースビルド、ステージング、
-     `--check`、Inno Setup、任意のコード署名、サイレントインストール試験
+   - `windows`: チェックサム検証済み GStreamer 1.28.8 の導入、リリース
+     ビルド、VC++ ランタイムの app-local ステージング、`--check`、
+     バージョン固定した Inno Setup、任意のコード署名、サイレント
+     インストール試験
    - `linux`: prefix を展開して `GSTREAMER_PREFIX` を設定し、deb / AppImage /
      tar.gz をビルド。private wrapper の `--check`、`ldd`、パッケージ
      メタデータを検証
-   - `arch`: Arch コンテナでネイティブ GStreamer 1.28.8 を検証し
+   - `arch`: Arch コンテナでネイティブ GStreamer 1.28.x を検証し
      (`GSTREAMER_PREFIX=/usr`)、チェックアウトしたコミットから `makepkg`。
+     検出した GStreamer の upstream/package version を `publish` に渡す。
      private wrapper の `--check` とメタデータを検証
    - `publish`: 資産の検証、アプリ / 第三者ソースの収集、`latest.json` の
-     生成、Ed25519 署名、SHA-256、下書きリリースへのアップロード、
-     アップロード結果の照合、公開
+     生成、Ed25519 署名、SHA-256、**11 資産だけ**の下書きリリースへの
+     アップロード、アップロード結果の照合、公開
 
 4. `publish` は最初に **下書き** リリースを作り、全資産をアップロードして
    から公開します。署名検証、`latest.json` のハッシュ / サイズ検証、
    `sha256sum -c SHA256SUMS` のいずれかが失敗した場合、そのリリースは
-   公開されません。
+   公開されません。アップロード前に `dist` が 11 資産の allowlist と完全に
+   一致すること、および `LICENSE*` / `THIRD_PARTY*` /
+   `BUNDLED_LIBRARIES*` / `SOURCE-OFFER*` / `update-public-key*` が存在しない
+   ことを検証します。
 
 `gstreamer-linux` ジョブは Ubuntu 24.04 で
 `scripts/build-gstreamer-linux.sh` を実行し、GStreamer 1.28.8 prefix を
@@ -137,7 +166,9 @@ prefix をビルドする場合も `meson --version` が 1.4 以上であるこ�
 を展開して `GSTREAMER_PREFIX` に設定します。Arch ジョブは artifact を使わず、
 Arch コンテナのネイティブ GStreamer 1.28.x（リリース時点は 1.28.9）を検証して
 `GSTREAMER_PREFIX=/usr VRC_NATIVE_GSTREAMER_PREFIX=1` でパッケージします
-（Ubuntu の libx264/libfdk-aac とは ABI が異なるため）。Arch では
+（Ubuntu の libx264/libfdk-aac とは ABI が異なるため）。`publish` は
+`gst-inspect-1.0 --version` と `pacman -Q` で検出した upstream/package
+version を source offer に記録します。Arch では
 `gst-plugin-va` が `libgstva.so`、`gst-plugin-pipewire` が
 `libgstpipewire.so`、`gst-plugins-good` が `libgstpulseaudio.so`、
 `gst-plugins-bad` が `libgstfdkaac.so` を提供します。ローカル開発でホストの
@@ -145,19 +176,29 @@ Arch コンテナのネイティブ GStreamer 1.28.x（リリース時点は 1.2
 それは dev build であり Ubuntu 24.04 の受け入れではありません。Ubuntu
 portable prefix は Vulkan Video を無効化しています。
 
+`makepkg` は `sha256sums=('SKIP')` を使いません。`packaging/arch/PKGBUILD`
+のタグ source には v0.2.1 の実 SHA-256 を記載し、リリース / PR の Arch
+ジョブはチェックアウトしたコミットからローカル source archive を作って
+その SHA-256 を `PKGBUILD` に挿入します。タグ URL は固定で、ブランチには
+依存しません。`pkgver` を上げる場合は PKGBUILD の source checksum も
+更新してください。
+
 5. 公開後、リリースページで次を確認します。
 
    ```bash
-   gh release download v0.2.1 --pattern SHA256SUMS
+   gh release download v0.2.1 \
+     --pattern SHA256SUMS --pattern latest.json --pattern latest.json.sig
    sha256sum -c SHA256SUMS
    cargo run -p vrc-xtask -- verify-manifest \
      --manifest latest.json --sig latest.json.sig \
-     --public-key "$(cat production-public-key.txt)"
+     --public-key "<リリースノートに記載された base64 公開鍵>"
    ```
 
    `latest.json` と `latest.json.sig` は
    `https://github.com/<repo>/releases/latest/download/` から取得できます。
-   アプリはこの URL を更新確認に使います。
+   アプリはこの URL を更新確認に使います。`update-public-key.txt` という
+   個別資産はありません。信頼する公開鍵はリリースノートと、バイナリに
+   埋め込まれた値（`UPDATE_PUBLIC_KEY`）で確認します。
 
 ## 4. 手動実行（ドライラン / 再実行）
 
@@ -267,7 +308,9 @@ VRC_SKIP_BUILD=1 ./scripts/build-tarball.sh
 git archive --format=tar.gz \
   --prefix="VRCStreamRecorder-0.2.1/" \
   -o "dist/VRCStreamRecorder-0.2.1-source.tar.gz" HEAD
-./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1
+# Arch は検出したネイティブ GStreamer を渡す。例: 1.28.9 / 1.28.9-3
+./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1 \
+  --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3
 
 # 3. マニフェスト、署名、チェックサム
 ./scripts/make-latest-json.sh ... --out dist/latest.json
@@ -278,38 +321,80 @@ cargo run -p vrc-xtask -- sign-manifest \
 (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
   | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 
-# 4. 下書きでアップロードし、確認後に公開
-gh release create v0.2.1 --draft --title "VRC Stream Recorder 0.2.1" \
-  --notes-file release-notes.md
-gh release upload v0.2.1 dist/*
+# 4. 11 資産だけを下書きでアップロードし、確認後に公開
+assets=(
+  "dist/gstreamer-1.28.8-linux-x86_64.tar.xz"
+  "dist/VRCStreamRecorder-0.2.1-windows-x86_64-setup.exe"
+  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.AppImage"
+  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.deb"
+  "dist/VRCStreamRecorder-0.2.1-linux-x86_64.tar.gz"
+  "dist/vrc-stream-recorder-0.2.1-1-x86_64.pkg.tar.zst"
+  "dist/VRCStreamRecorder-0.2.1-source.tar.gz"
+  "dist/third-party-source.tar.gz"
+  "dist/latest.json"
+  "dist/latest.json.sig"
+  "dist/SHA256SUMS"
+)
+gh release create v0.2.1 --draft --verify-tag \
+  --title "VRC Stream Recorder 0.2.1" --notes-file release-notes.md
+gh release upload v0.2.1 "${assets[@]}"
+# 安定版:
 gh release edit v0.2.1 --draft=false --latest
+# プレリリース:
+# gh release edit v0.2.1 --draft=false --prerelease --latest=false
 ```
+
+`dist/*` をアップロードしないでください。古いライセンステキスト、
+`SOURCE-OFFER.txt`、`update-public-key.txt` などが残っていると、意図しない
+資産がリリースに追加されます。アップロード前に `dist` が 11 資産だけである
+ことを確認してください。
 
 ## 6. GPL 対応ソースとライセンス
 
-アプリ本体は GPL-3.0-or-later です。Windows インストーラーとすべての Linux
-deb / AppImage / tar.gz は GStreamer 1.28.8、Arch はネイティブ 1.28.x を同梱します。
-x264 は `x264enc` として使います。Linux パッケージは GStreamer のシステム
-ランタイムに依存しません。
+アプリ本体は GPL-3.0-or-later です。Windows インストーラーと Ubuntu portable
+deb / AppImage / tar.gz は GStreamer 1.28.8 を、Arch は Arch ネイティブの
+GStreamer 1.28.x を同梱します。x264 は `x264enc` として使います。Linux
+パッケージは GStreamer のシステムランタイムに依存しません。
 
-`scripts/collect-third-party-source.sh` は次の 1 組を
-`third-party-source.tar.gz` にまとめ、`SOURCE-OFFER.txt` を出力します。
+`scripts/collect-third-party-source.sh` は `third-party-source.tar.gz` を作り、
+`SOURCE-OFFER.txt` を**アーカイブの内側**に置きます。個別の `SOURCE-OFFER.txt`
+資産は作りません。内容は次のとおりです。
 
-- GStreamer 1.28.8 の `gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
-  `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav`
+- Windows と Ubuntu portable 向け GStreamer 1.28.8 の `gstreamer`,
+  `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`,
+  `gst-plugins-ugly`, `gst-libav`
+- Arch パッケージ向け: 検出した Arch ネイティブ GStreamer の upstream
+  monorepo tarball（例 `gstreamer-1.28.9.tar.xz`）と、同じ `pkgver-pkgrel` に
+  固定した Arch packaging archive（PKGBUILD とパッチ）。1.28.8 を Arch の
+  ソースとして主張しません
 - x264 の stable ソース
 - ライセンス全文（GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、
   FDK AAC、libva など）
 - `DISTRO-SOURCE-PROVENANCE.txt`（glib / libpulse / libpipewire / libfdk-aac
   など distro 提供バイナリの source provenance）
+- `ARCH-GSTREAMER-PROVENANCE.txt`（Arch の GStreamer upstream/package
+  version と `pacman -Q` の対象パッケージ、固定 URL）
 
 ```bash
 # ダウンロードせずに対象 URL を確認する
 ./scripts/collect-third-party-source.sh --list
 
+# Arch の実際のバージョンを含めて確認する
+./scripts/collect-third-party-source.sh --list \
+  --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3
+
 # 実際に収集する（リリース publish ジョブと同じ）
-./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1
+./scripts/collect-third-party-source.sh --output dist --app-version 0.2.1 \
+  --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3 \
+  --arch-gstreamer-packages "gstreamer=1.28.9-3;gst-plugins-base=1.28.9-3;..."
 ```
+
+`--arch-gstreamer` と `--arch-gstreamer-package-version` を省略した場合、
+アーカイブは Arch に 1.28.8 を対応させず、`ARCH-GSTREAMER-PROVENANCE.txt` に
+「正確なバージョンはこの収集に渡されていない」と明記します。リリース
+ワークフローは Arch ジョブの `gst-inspect-1.0 --version` と `pacman -Q` の
+結果を必ず渡します。Arch packaging の該当タグや upstream tarball が取得
+できない場合は、推測で別バージョンを使わずリリースを中止します。
 
 上流ソースの取得に失敗した場合、リリースは中止します。GPL / LGPL の対応
 ソースを欠いたバイナリを公開しないためです。アプリの対応ソースは
@@ -343,31 +428,54 @@ UPDATE_PUBLIC_KEY="$(cat production-public-key.txt)" \
 ```
 
 リリースワークフローは `UPDATE_PUBLIC_KEY` が未設定なら失敗します。設定を
-忘れると開発用鍵を信頼するバイナリになるためです。
+忘れると開発用鍵を信頼するバイナリになるためです。ローテーション中は
+`production-public-key.txt` に `旧鍵,新鍵` をカンマ区切りで書いても同じ
+コマンドでビルドできます。
 
 ### 7.3 ローテーション
 
-1. 新しい鍵を `keygen` で生成し、公開鍵を安全な場所に控えます。
-2. 移行リリースでは、**新しい公開鍵を埋め込んでビルド**します
-   (`UPDATE_PUBLIC_KEY=<新公開鍵>`)。ただし、そのリリースの `latest.json` は
-   **旧鍵で署名**します。旧バージョンのクライアントは旧鍵を信頼しているため、
-   この移行リリースへ自動更新できます。
-3. 移行リリースの公開後、次のリリースから `latest.json` を新鍵で署名します。
-   移行リリース以降のクライアントは新鍵を信頼しています。
-4. 旧鍵は移行リリースが公開され、更新が行き渡るまで保持します。その後は
-   失効させ、`UPDATE_SIGNING_KEY` Secret とローカルの鍵ファイルを削除します。
+### 7.3 ローテーション
 
-旧鍵のまま新鍵で署名したマニフェストを公開すると、既存クライアントは更新を
-検証できず拒否します。移行リリースの署名鍵と埋め込み公開鍵を混同しないで
-ください。
+`UPDATE_PUBLIC_KEY` はカンマ区切りの信頼鍵セットを受け付けます。
+`UPDATE_SIGNING_KEY` は 1 本だけなので、移行中は「信頼鍵セット」と
+「署名鍵」を分けて扱います。
+
+1. 新しい鍵を `keygen` で生成し、公開鍵を安全な場所に控えます。
+2. 移行リリースでは `UPDATE_PUBLIC_KEY` を **`旧公開鍵,新公開鍵`** にします。
+   `UPDATE_SIGNING_KEY` は**旧鍵のまま**にします。ビルドは両方の公開鍵を
+   埋め込み、`latest.json` は旧鍵で署名します。ワークフローは
+   `旧鍵,新鍵` のセットで署名を検証するため、旧鍵で署名したマニフェストが
+   通ります。旧クライアントは旧鍵を信頼しているので更新できます。
+3. 移行リリースを公開した後も、しばらくは `UPDATE_PUBLIC_KEY=旧鍵,新鍵`、
+   `UPDATE_SIGNING_KEY=旧鍵` のままにします。旧クライアントが移行リリース
+   以降へ更新できるようにするためです。
+4. 旧クライアントの更新が十分に行き渡ったら、`UPDATE_SIGNING_KEY` を
+   新鍵に切り替えます。`UPDATE_PUBLIC_KEY` は `旧鍵,新鍵` のままにし、
+   新鍵で署名したマニフェストを両方の鍵で検証できることを確認します。
+5. 旧鍵を信頼するクライアントを切る決断をしたら、`UPDATE_PUBLIC_KEY` を
+   新鍵だけにし、旧鍵の Secret とローカルファイルを削除します。
+
+守るべき条件:
+
+- `UPDATE_SIGNING_KEY` は必ず `UPDATE_PUBLIC_KEY` に含まれる鍵にします。
+  含まれない鍵で署名すると `xtask verify-manifest` が失敗し、公開されません。
+- 旧鍵を `UPDATE_PUBLIC_KEY` から外す前に、旧鍵で署名するリリースを
+  止めてください。旧鍵で署名したまま旧鍵を信頼セットから外すと、その
+  リリースは誰にも検証できません。
+- 新鍵で署名する最初のリリースは、旧鍵と新鍵の両方を信頼する
+  バージョンから更新できる必要があります。旧鍵だけを信頼する
+  クライアントは、そのリリースへ直接更新できません。
+- `update-public-key.txt` はリリース資産にしません。信頼鍵はリリース
+  ノート、リポジトリ変数、バイナリの埋め込み値で確認します。
 
 ## 8. 検証と失敗時の扱い
 
 - `latest.json` は生成したファイルをそのまま署名し、署名後に再整形しない。
 - `latest.json.sig` はリリース前に `xtask verify-manifest` で検証する。
 - `make-latest-json.sh --check` で 5 資産の SHA-256 とサイズを照合する。
-- `SHA256SUMS` は全リリース資産を含み、`sha256sum -c` で検証する。
+- `SHA256SUMS` は 11 リリース資産を含み、`sha256sum -c` で検証する。
 - GitHub Release は下書きで作り、資産名の一致を確認してから公開する。
+- 既存タグはビルドコミットを指していることを確認する。
 - 署名、ハッシュ、資産名、ソース収集のいずれかが失敗した場合、公開しない。
 - ログに秘密鍵、PFX、パスワード、トークンを出さない。
 
@@ -379,5 +487,12 @@ UPDATE_PUBLIC_KEY="$(cat production-public-key.txt)" \
   実適用は未検証です。
 - コード署名は既定では行いません。証明書 Secret を設定した場合だけ
   `signtool` を実行します。
+- appimagetool は 1.9.1 に固定し、SHA-256 を検証します。GStreamer Windows
+  インストーラーは 1.28.8 に固定し、SHA-256 を検証します。Inno Setup は
+  Chocolatey の 6.7.1 に固定しますが、Chocolatey パッケージの検証に依存し、
+  vendor 配布物のハッシュを独立に固定してはいません。
+- Windows の VC++ ランタイム (`vcruntime140.dll`, `vcruntime140_1.dll`,
+  `msvcp140.dll`) はビルドホストの GStreamer bin または System32 から
+  app-local にステージします。ビルドホストに無い場合はリリースを中止します。
 - リリース資産の配布と自動更新の受け入れ状況は
   [受け入れ基準](acceptance.md) を参照してください。
