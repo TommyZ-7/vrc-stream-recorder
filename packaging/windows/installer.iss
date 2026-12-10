@@ -84,7 +84,14 @@ Name: "{userdesktop}\VRC Stream Recorder"; Filename: "{app}\vrc-stream-recorder.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VRCStreamRecorder"; ValueData: """{app}\vrc-stream-recorder.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\vrc-stream-recorder.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+; Interactive install shows the launch checkbox; silent installs and silent
+; updates always relaunch without opening the settings window. Removing
+; skipifsilent from this section is what keeps an updated app running, so do not
+; add it back. The updater passes /CLOSEAPPLICATIONS so setup can replace the
+; executable; that closes the old instance, and these entries start the new one
+; after setup finishes.
+Filename: "{app}\vrc-stream-recorder.exe"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall; Check: not WizardSilent
+Filename: "{app}\vrc-stream-recorder.exe"; Parameters: "--autostart"; WorkingDir: "{app}"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 ; Belt and braces for an autostart value left by an older install or by the
