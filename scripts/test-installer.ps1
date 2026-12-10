@@ -161,7 +161,13 @@ function Invoke-Installer {
     param([string]$Path, [string[]]$Arguments)
 
     Write-Host ("Running {0} {1}" -f $Path, ($Arguments -join ' '))
-    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru
+    # Do not use Start-Process -Wait here: PowerShell waits for the whole
+    # descendant tree, and a silent install intentionally leaves the tray
+    # application running. Wait only for the installer process itself.
+    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru
+    if (-not $process.WaitForExit(180000)) {
+        throw "installer did not exit within 180 seconds: $Path"
+    }
     if ($process.ExitCode -ne 0) {
         throw "installer exited with $($process.ExitCode): $Path"
     }
@@ -250,11 +256,25 @@ try {
         [Environment]::SetEnvironmentVariable($variable, $null, 'Process')
     }
     $registry = Join-Path $env:TEMP ("vrc-installed-check-{0}.bin" -f $PID)
+    $stdoutPath = Join-Path $env:TEMP ("vrc-installed-check-{0}.out" -f $PID)
+    $stderrPath = Join-Path $env:TEMP ("vrc-installed-check-{0}.err" -f $PID)
     try {
         [Environment]::SetEnvironmentVariable('GST_REGISTRY', $registry, 'Process')
         [Environment]::SetEnvironmentVariable('GST_REGISTRY_1_0', $registry, 'Process')
-        $output = & $exe --check 2>&1
-        $checkCode = $LASTEXITCODE
+        # The release executable uses the Windows GUI subsystem. Use
+        # Start-Process so PowerShell waits for it and supplies an exit code;
+        # the call operator does not wait for GUI-subsystem programs.
+        $checkProcess = Start-Process -FilePath $exe -ArgumentList '--check' `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        $checkCode = $checkProcess.ExitCode
+        $output = @()
+        if (Test-Path -LiteralPath $stdoutPath) {
+            $output += Get-Content -LiteralPath $stdoutPath
+        }
+        if (Test-Path -LiteralPath $stderrPath) {
+            $output += Get-Content -LiteralPath $stderrPath
+        }
         $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
         Write-Host $text
         if ($checkCode -ne 0) {
@@ -270,8 +290,10 @@ try {
         foreach ($variable in $saved.Keys) {
             [Environment]::SetEnvironmentVariable($variable, $saved[$variable], 'Process')
         }
-        if (Test-Path -LiteralPath $registry) {
-            Remove-Item -LiteralPath $registry -Force -ErrorAction SilentlyContinue
+        foreach ($path in @($registry, $stdoutPath, $stderrPath)) {
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
