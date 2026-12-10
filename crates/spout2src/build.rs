@@ -47,6 +47,7 @@ fn main() {
     println!("cargo:rerun-if-changed=plugin.cpp");
     println!("cargo:rerun-if-changed=spout2src.cpp");
     println!("cargo:rerun-if-changed=spout2src.h");
+    println!("cargo:rerun-if-changed=receive_policy.h");
     println!("cargo:rerun-if-changed=../../third_party/spout2");
     println!("cargo:rerun-if-env-changed=GSTREAMER_1_0_ROOT_MSVC_X86_64");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");

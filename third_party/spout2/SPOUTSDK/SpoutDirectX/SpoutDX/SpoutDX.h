@@ -116,6 +116,10 @@ class SPOUT_DLLEXP spoutDX {
 	bool IsConnected();
 	// Received frame is new
 	bool IsFrameNew();
+	// Whether the last ReceiveTexture call actually copied a sender texture.
+	// In uncounted mode IsFrameNew() is always true and does not prove that a
+	// keyed-mutex acquire or CopyResource succeeded.
+	bool IsFrameCopied();
 	// Received texture
 	ID3D11Texture2D* GetSenderTexture();
 	// Received sender share handle
@@ -262,6 +266,9 @@ protected :
 	unsigned int m_Height;
 	bool m_bUpdated;
 	bool m_bConnected;
+	// Set by ReceiveTexture()/ReceiveImage() only when a sender texture was
+	// successfully copied into the receiver texture. Query with IsFrameCopied().
+	bool m_bFrameCopied;
 	bool m_bSpoutInitialized;
 	bool m_bSpoutPanelOpened;
 	bool m_bSpoutPanelActive;

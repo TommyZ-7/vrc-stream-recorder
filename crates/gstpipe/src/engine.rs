@@ -30,6 +30,12 @@ use crate::audio::AudioTrackSet;
 use crate::encoder::ResolvedEncoder;
 use crate::video::{VideoProbe, build_video_chain};
 
+/// Element message posted by `spout2src` when the sender size/format changes.
+///
+/// This is a non-fatal signal: the element keeps repeating its previous valid
+/// texture until the controller splits the recording and rebuilds the pipeline.
+const SPOUT_FORMAT_CHANGE_MESSAGE: &str = "spout2src-format-change";
+
 /// Time budget for a candidate pipeline to preroll.
 const PREROLL_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(10);
 
@@ -364,6 +370,7 @@ impl RecordingEngine for GstEngine {
             gst::MessageType::Warning,
             gst::MessageType::Eos,
             gst::MessageType::StateChanged,
+            gst::MessageType::Element,
         ]) {
             match message.view() {
                 gst::MessageView::Error(error) => {
@@ -385,6 +392,13 @@ impl RecordingEngine for GstEngine {
                 }
                 gst::MessageView::StateChanged(state) => {
                     events.push(EngineEvent::StateChanged(state.current()));
+                }
+                gst::MessageView::Element(_) => {
+                    if let Some((width, height)) = spout_format_change(&message) {
+                        // The element does not renegotiate in place; leave the
+                        // old pipeline running until the controller splits it.
+                        events.push(EngineEvent::ResolutionChanged { width, height });
+                    }
                 }
                 _ => {}
             }
@@ -827,6 +841,21 @@ fn source_name(message: &gst::Message) -> String {
         .map_or_else(|| "pipeline".to_string(), |src| src.name().to_string())
 }
 
+/// Parse a `spout2src-format-change` element message.
+///
+/// Only messages with the documented structure and positive dimensions are
+/// accepted, so unrelated element messages cannot stop a recording.
+fn spout_format_change(message: &gst::Message) -> Option<(u32, u32)> {
+    let structure = message.structure()?;
+    if structure.name().as_str() != SPOUT_FORMAT_CHANGE_MESSAGE {
+        return None;
+    }
+
+    let width = structure.get::<u32>("width").ok()?;
+    let height = structure.get::<u32>("height").ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn pipeline_error(detail: impl std::fmt::Display) -> StartError {
     StartError::PipelineError(detail.to_string())
 }
@@ -985,6 +1014,47 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "a terminal event must not wait for another EOS"
         );
+    }
+
+    #[test]
+    fn spout_format_change_message_reports_the_new_resolution() {
+        crate::init().unwrap();
+        let structure = gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+            .field("width", 1280u32)
+            .field("height", 720u32)
+            .field("dxgi-format", 87u32)
+            .build();
+        let message = gst::message::Element::new(structure);
+
+        assert_eq!(spout_format_change(&message), Some((1280, 720)));
+    }
+
+    #[test]
+    fn unrelated_or_malformed_element_messages_do_not_change_resolution() {
+        crate::init().unwrap();
+
+        let unrelated = gst::message::Element::new(
+            gst::Structure::builder("unrelated")
+                .field("width", 1280u32)
+                .field("height", 720u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&unrelated), None);
+
+        let missing_height = gst::message::Element::new(
+            gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+                .field("width", 1280u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&missing_height), None);
+
+        let zero_width = gst::message::Element::new(
+            gst::Structure::builder(SPOUT_FORMAT_CHANGE_MESSAGE)
+                .field("width", 0u32)
+                .field("height", 720u32)
+                .build(),
+        );
+        assert_eq!(spout_format_change(&zero_width), None);
     }
 
     #[test]

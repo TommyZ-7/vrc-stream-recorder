@@ -169,6 +169,7 @@ spoutDX::spoutDX()
 	m_Height = 0;
 	m_bUpdated = false;
 	m_bConnected = false;
+	m_bFrameCopied = false;
 	m_bSpoutInitialized = false;
 	m_bSpoutPanelOpened = false;
 	m_bSpoutPanelActive = false;
@@ -701,6 +702,9 @@ void spoutDX::ReleaseReceiver()
 //
 bool spoutDX::ReceiveTexture()
 {
+	// A copy is only reported when this specific call reaches CopyResource.
+	m_bFrameCopied = false;
+
 	// Return if flagged for update
 	// The update flag is reset when the receiving application calls IsUpdated()
 	if (m_bUpdated)
@@ -738,6 +742,7 @@ bool spoutDX::ReceiveTexture()
 				// May be removed if the texture is not immediately copied.
 				// Test for the individual application.
 				m_pImmediateContext->Flush();
+				m_bFrameCopied = true;
 			}
 			// Allow access to the shared texture
 			frame.AllowTextureAccess(m_pSharedTexture);
@@ -766,6 +771,9 @@ bool spoutDX::ReceiveTexture()
 //
 bool spoutDX::ReceiveTexture(ID3D11Texture2D** ppTexture)
 {
+	// A copy is only reported when this specific call reaches CopyResource.
+	m_bFrameCopied = false;
+
 	// No texture
 	if (!ppTexture)
 		return false;
@@ -812,6 +820,7 @@ bool spoutDX::ReceiveTexture(ID3D11Texture2D** ppTexture)
 				// May be removed if the texture is not immediately copied.
 				// Test for the individual application.
 				m_pImmediateContext->Flush();
+				m_bFrameCopied = true;
 			 }
 			// Allow access to the shared texture
 			frame.AllowTextureAccess(m_pSharedTexture);
@@ -838,6 +847,9 @@ bool spoutDX::ReceiveTexture(ID3D11Texture2D** ppTexture)
 bool spoutDX::ReceiveImage(unsigned char * pixels,
 	unsigned int width, unsigned int height, bool bRGB, bool bInvert)
 {
+	// A copy is only reported when this specific call reaches the staging copy.
+	m_bFrameCopied = false;
+
 	// Return if flagged for update
 	// The update flag is reset when the receiving application calls IsUpdated()
 	if (m_bUpdated)
@@ -881,6 +893,7 @@ bool spoutDX::ReceiveImage(unsigned char * pixels,
 				m_pImmediateContext->CopyResource(m_pStaging[m_Index], m_pSharedTexture);
 				// Map and read from the second while the first is occupied
 				ReadPixelData(m_pStaging[m_NextIndex], pixels, width, height, bRGB, bInvert, false);
+				m_bFrameCopied = true;
 			}
 			// Allow access to the shared texture
 			frame.AllowTextureAccess(m_pSharedTexture);
@@ -942,6 +955,19 @@ bool spoutDX::IsConnected()
 bool spoutDX::IsFrameNew()
 {
 	return frame.IsFrameNew();
+}
+
+//---------------------------------------------------------
+// Function: IsFrameCopied
+// Query whether the last ReceiveTexture call actually copied
+// a sender texture into the receiver texture.
+//
+// This is stronger than IsFrameNew(): with frame counting disabled
+// IsFrameNew() is always true, and a keyed-mutex timeout leaves it
+// unchanged even though no copy happened.
+bool spoutDX::IsFrameCopied()
+{
+	return m_bFrameCopied;
 }
 
 //---------------------------------------------------------

@@ -46,8 +46,8 @@ also not needed.
 
 ## Local patches
 
-Two resource-lifetime patches are applied to the pinned upstream source. They
-do not change the public SpoutDX API or the sender/receiver protocol.
+Three resource-lifetime and receive-state patches are applied to the pinned
+upstream source. They do not change the sender/receiver protocol.
 
 1. `SPOUTSDK/SpoutDirectX/SpoutDX/SpoutDX.cpp`
    (`spoutDX::GetSenderAdapter`):
@@ -65,6 +65,15 @@ do not change the public SpoutDX API or the sender/receiver protocol.
      context is released before it is replaced.
    - `CloseDirectX11()` releases a cached context even when no class device is
      retained, which is the state left after a temporary probe device.
+
+3. `SPOUTSDK/SpoutDirectX/SpoutDX/SpoutDX.h` and `SpoutDX.cpp`:
+   - Add `IsFrameCopied()`, backed by `m_bFrameCopied`.
+   - `ReceiveTexture()` (both overloads) and `ReceiveImage()` reset the flag on
+     entry and set it only when the shared texture was actually copied.
+     `IsFrameNew()` is not usable as a liveness signal with frame counting
+     disabled (it is always true) or after a keyed-mutex timeout. The
+     `spout2src` element uses this flag so a hung sender cannot keep its
+     `last-frame-time` heartbeat alive.
 
 When bumping the pin, re-apply these patches and update this section.
 
