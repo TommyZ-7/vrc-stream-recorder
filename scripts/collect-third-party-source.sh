@@ -275,7 +275,9 @@ if [[ -n "$arch_gstreamer_version" ]]; then
     done
     arch_packaging_file="gstreamer-$arch_gstreamer_package_version.tar.gz"
     download "$arch_packaging_file" "$(arch_packaging_source_url "$arch_gstreamer_package_version")"
-    if ! tar -tf "$work/downloads/$arch_packaging_file" | grep -q '/PKGBUILD$'; then
+    # Do not use `grep -q` here: with `set -o pipefail`, grep exits early,
+    # tar receives SIGPIPE, and a perfectly valid archive is rejected.
+    if ! tar -tf "$work/downloads/$arch_packaging_file" | grep -F '/PKGBUILD' >/dev/null; then
         echo "error: Arch packaging archive does not contain PKGBUILD: $arch_packaging_file" >&2
         exit 1
     fi
