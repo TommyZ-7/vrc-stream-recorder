@@ -309,6 +309,11 @@ impl OscSink for NoopOsc {
     fn chatbox(&self, _message: &str) {}
 }
 
+/// Attach a Windows GUI build to the launching terminal for CLI output.
+pub fn attach_parent_console() {
+    vrc_platform_windows::attach_parent_console();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,9 +346,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Attach a Windows GUI build to the launching terminal for CLI output.
-pub fn attach_parent_console() {
-    vrc_platform_windows::attach_parent_console();
 }
