@@ -1403,10 +1403,16 @@ fn node_ports(globals: &Globals, node_id: u32, direction: &str) -> Vec<PortRef> 
     ports
 }
 
-/// Pair output ports with input ports, preferring matching `audio.channel`.
+/// Pair output ports with input ports without stealing a channel match.
+///
+/// A first pass reserves every exact `audio.channel` match. Only then are the
+/// remaining ports paired by index. A naive one-pass fallback would let an
+/// unlabelled output grab FL before the labelled FL output is considered,
+/// swapping or misrouting stereo channels.
 fn match_ports(outputs: &[PortRef], inputs: &[PortRef]) -> Vec<(u32, u32)> {
     let mut used = vec![false; inputs.len()];
     let mut pairs = Vec::new();
+    let mut unmatched = Vec::new();
 
     for output in outputs {
         let by_channel = output.channel.as_ref().and_then(|channel| {
@@ -1415,13 +1421,20 @@ fn match_ports(outputs: &[PortRef], inputs: &[PortRef]) -> Vec<(u32, u32)> {
                 .enumerate()
                 .position(|(index, input)| !used[index] && input.channel.as_ref() == Some(channel))
         });
-        let index = by_channel.or_else(|| {
-            inputs
-                .iter()
-                .enumerate()
-                .position(|(index, _input)| !used[index])
-        });
 
+        if let Some(index) = by_channel {
+            used[index] = true;
+            pairs.push((output.global_id, inputs[index].global_id));
+        } else {
+            unmatched.push(output);
+        }
+    }
+
+    for output in unmatched {
+        let index = inputs
+            .iter()
+            .enumerate()
+            .position(|(index, _input)| !used[index]);
         if let Some(index) = index {
             used[index] = true;
             pairs.push((output.global_id, inputs[index].global_id));
@@ -2177,5 +2190,43 @@ mod tests {
             port_id: 0,
         }];
         assert_eq!(match_ports(&outputs, &unlabelled), vec![(10, 22)]);
+    }
+
+    #[test]
+    fn port_matching_does_not_steal_a_labelled_stereo_channel() {
+        let outputs = vec![
+            PortRef {
+                global_id: 10,
+                channel: None,
+                port_id: 0,
+            },
+            PortRef {
+                global_id: 11,
+                channel: Some("FL".to_owned()),
+                port_id: 1,
+            },
+            PortRef {
+                global_id: 12,
+                channel: Some("FR".to_owned()),
+                port_id: 2,
+            },
+        ];
+        let inputs = vec![
+            PortRef {
+                global_id: 20,
+                channel: Some("FL".to_owned()),
+                port_id: 0,
+            },
+            PortRef {
+                global_id: 21,
+                channel: Some("FR".to_owned()),
+                port_id: 1,
+            },
+        ];
+
+        let mut pairs = match_ports(&outputs, &inputs);
+        pairs.sort_unstable();
+
+        assert_eq!(pairs, vec![(11, 20), (12, 21)]);
     }
 }
