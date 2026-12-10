@@ -4,15 +4,17 @@
 //!
 //! SpoutDX is only reachable through the `spout2src` GStreamer element, so
 //! probing reuses that element instead of duplicating the Spout2 handshake.
-//! A short-lived probe pipeline brings a `spout2src` to `PAUSED`, which makes
-//! it resolve the sender, publish the adapter LUID, and negotiate its
-//! `memory:D3D11Memory` caps. The recording pipeline later builds a fresh
-//! `spout2src` element through [`WindowsVideoInput::build_src`].
+//! A short-lived probe pipeline brings a `spout2src` to `PLAYING` and waits for
+//! the first copied frame. That proves the sender's shared texture is reachable
+//! and a real receive tick succeeded, not merely that the element reached
+//! `PAUSED`. The recording pipeline later builds a fresh `spout2src` element
+//! through [`WindowsVideoInput::build_src`].
 //!
 //! Frame timing uses the element's `last-frame-time` property. It is a
-//! liveness heartbeat rather than a new-content signal: depending on the Spout
-//! frame-counting setting it advances on distinct sender frames or on every
-//! successful receive tick, and it stops advancing when the sender disappears.
+//! liveness heartbeat rather than a new-content signal: it advances only after
+//! a successful SpoutDX copy, on distinct sender frames when Spout frame
+//! counting is enabled, and stops advancing when the sender disappears or its
+//! keyed mutex times out.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -29,6 +31,9 @@ pub const VRC_SENDER_NAME: &str = "VRCSender1";
 /// Bounded time allowed for `spout2src` to resolve the sender and negotiate.
 const PROBE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
+/// Bounded time allowed for the probe to receive its first copied frame.
+const PROBE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Smallest width or height accepted from the camera sender.
 const MIN_FRAME_DIMENSION: u32 = 720;
 
@@ -37,6 +42,50 @@ const MAX_FRAME_WIDTH: u32 = 3840;
 
 /// Largest height accepted by `spout2src` (2160p).
 const MAX_FRAME_HEIGHT: u32 = 2160;
+
+// Exact DXGI format values used to classify sender formats. They are spelled
+// out instead of using numeric ranges: the DXGI enum interleaves 8-bit, depth,
+// and >8-bit formats, so a range would misclassify one of them.
+const DXGI_R32G32B32A32_TYPELESS: u32 = 1;
+const DXGI_R32G32B32A32_FLOAT: u32 = 2;
+const DXGI_R32G32B32A32_UINT: u32 = 3;
+const DXGI_R32G32B32A32_SINT: u32 = 4;
+const DXGI_R32G32B32_TYPELESS: u32 = 5;
+const DXGI_R32G32B32_FLOAT: u32 = 6;
+const DXGI_R32G32B32_UINT: u32 = 7;
+const DXGI_R32G32B32_SINT: u32 = 8;
+const DXGI_R16G16B16A16_TYPELESS: u32 = 9;
+const DXGI_R16G16B16A16_FLOAT: u32 = 10;
+const DXGI_R16G16B16A16_UNORM: u32 = 11;
+const DXGI_R16G16B16A16_UINT: u32 = 12;
+const DXGI_R16G16B16A16_SNORM: u32 = 13;
+const DXGI_R16G16B16A16_SINT: u32 = 14;
+const DXGI_R32G32_TYPELESS: u32 = 15;
+const DXGI_R32G32_FLOAT: u32 = 16;
+const DXGI_R32G32_UINT: u32 = 17;
+const DXGI_R32G32_SINT: u32 = 18;
+const DXGI_R10G10B10A2_TYPELESS: u32 = 23;
+const DXGI_R10G10B10A2_UNORM: u32 = 24;
+const DXGI_R10G10B10A2_UINT: u32 = 25;
+const DXGI_R11G11B10_FLOAT: u32 = 26;
+const DXGI_R16G16_TYPELESS: u32 = 33;
+const DXGI_R16G16_FLOAT: u32 = 34;
+const DXGI_R16G16_UNORM: u32 = 35;
+const DXGI_R16G16_UINT: u32 = 36;
+const DXGI_R16G16_SNORM: u32 = 37;
+const DXGI_R16G16_SINT: u32 = 38;
+const DXGI_R32_TYPELESS: u32 = 39;
+const DXGI_R32_FLOAT: u32 = 41;
+const DXGI_R32_UINT: u32 = 42;
+const DXGI_R32_SINT: u32 = 43;
+const DXGI_R16_TYPELESS: u32 = 53;
+const DXGI_R16_FLOAT: u32 = 54;
+const DXGI_R16_UNORM: u32 = 56;
+const DXGI_R16_UINT: u32 = 57;
+const DXGI_R16_SNORM: u32 = 58;
+const DXGI_R16_SINT: u32 = 59;
+const DXGI_R9G9B9E5_SHAREDEXP: u32 = 67;
+const DXGI_R10G10B10_XR_BIAS_A2_UNORM: u32 = 89;
 
 /// Pixel format reported by a Spout2 sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,8 +220,10 @@ impl VideoInput for WindowsVideoInput {
 
 /// Resolve a Spout2 sender through a short-lived `spout2src` probe pipeline.
 ///
-/// The probe runs the same element that the recording pipeline uses, so the
-/// reported format, size, and adapter come from the real SpoutDX handshake.
+/// The probe runs the same element that the recording pipeline uses, brings it
+/// to `PLAYING`, and waits until the element reports a successful copied frame
+/// through `last-frame-time`. The reported format, size, and adapter therefore
+/// come from a real SpoutDX receive, not only from a `PAUSED` caps handshake.
 ///
 /// The returned sender is **not validated**. Call [`validate_sender`] before
 /// starting a recording; [`WindowsVideoInput::probe`] does this for the normal
@@ -205,14 +256,15 @@ pub fn probe_spout_sender(name: &str) -> Result<SpoutSenderInfo, StartError> {
     result
 }
 
-/// Start the probe pipeline and read the sender once it reaches `PAUSED`.
+/// Start the probe pipeline, wait for a copied frame, then read the sender.
 fn run_probe(
     pipeline: &gst::Pipeline,
     src: &gst::Element,
     name: &str,
 ) -> Result<SpoutSenderInfo, StartError> {
-    // Ignore the immediate return value: a live source returns NO_PREROLL.
-    let _ = pipeline.set_state(gst::State::Paused);
+    // A live source returns NO_PREROLL. PLAYING is what drives create() and
+    // therefore the real SpoutDX receive path.
+    let _ = pipeline.set_state(gst::State::Playing);
     let bus = pipeline
         .bus()
         .ok_or_else(|| unavailable_detail(name, "probe pipeline has no bus"))?;
@@ -225,6 +277,7 @@ fn run_probe(
             if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
                 Err(message_error(name, &message))
             } else {
+                wait_for_first_frame(src, &bus, name)?;
                 read_sender_info(name, src)
             }
         }
@@ -236,6 +289,32 @@ fn run_probe(
                 Err(unavailable_detail(name, "spout2src failed to start"))
             }
         }
+    }
+}
+
+/// Wait until `spout2src` copies its first sender frame.
+///
+/// `last-frame-time` only advances after SpoutDX acquired the shared texture
+/// and copied it, so this proves the receive path works. A sender that exists
+/// but never delivers a frame (for example a stuck sender holding its keyed
+/// mutex) is reported as a timeout instead of passing the probe.
+fn wait_for_first_frame(src: &gst::Element, bus: &gst::Bus, name: &str) -> Result<(), StartError> {
+    let deadline = Instant::now() + PROBE_FRAME_TIMEOUT;
+
+    loop {
+        if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            return Err(message_error(name, &message));
+        }
+
+        if src.property::<u64>("last-frame-time") > 0 {
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(StartError::Timeout("Spout sender first frame"));
+        }
+
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -347,6 +426,13 @@ fn map_probe_error(name: &str, error: &gst::glib::Error) -> StartError {
         return StartError::VideoUnavailable(name.to_owned());
     }
 
+    // The element refuses a sender whose share handle cannot be opened on any
+    // graphics adapter. Falling back to adapter 0 would start a pipeline that
+    // can never receive a frame.
+    if message.contains("sender adapter") {
+        return StartError::VideoUnavailable("adapter".to_owned());
+    }
+
     if message.contains("unsupported Direct3D format") {
         let format = message
             .split_whitespace()
@@ -379,17 +465,55 @@ fn map_probe_error(name: &str, error: &gst::glib::Error) -> StartError {
     unavailable_detail(name, message)
 }
 
-/// Whether a Direct3D format carries more than 8 bits per channel.
+/// Whether a Direct3D format is a genuine 10-bit, 16-bit, or floating-point
+/// RGB format that this SDR BGRA/RGBA pipeline cannot represent.
+///
+/// Only exact DXGI enum values are matched. The enum interleaves 8-bit,
+/// depth/stencil, and high-precision values, so numeric ranges are unsafe: for
+/// example 90-93 are 8-bit BGRA/BGRx variants and 40/55 are depth formats.
 fn is_hdr_dxgi_format(format: u32) -> bool {
     matches!(
         format,
-        // 128-bit, 96-bit, 64-bit float/uint/sint formats.
-        2..=4 | 6..=8 | 10..=13 | 15..=18
-        // 10-bit and 11-bit HDR formats. 23 is the typeless 10-bit format;
-        // 90 is B8G8R8A8_TYPELESS (8-bit) and must not be classified as HDR.
-            | 23..=26 | 89
-        // 16-bit float/unorm/uint/snorm formats.
-            | 34..=38 | 54..=58
+        DXGI_R32G32B32A32_TYPELESS
+            | DXGI_R32G32B32A32_FLOAT
+            | DXGI_R32G32B32A32_UINT
+            | DXGI_R32G32B32A32_SINT
+            | DXGI_R32G32B32_TYPELESS
+            | DXGI_R32G32B32_FLOAT
+            | DXGI_R32G32B32_UINT
+            | DXGI_R32G32B32_SINT
+            | DXGI_R16G16B16A16_TYPELESS
+            | DXGI_R16G16B16A16_FLOAT
+            | DXGI_R16G16B16A16_UNORM
+            | DXGI_R16G16B16A16_UINT
+            | DXGI_R16G16B16A16_SNORM
+            | DXGI_R16G16B16A16_SINT
+            | DXGI_R32G32_TYPELESS
+            | DXGI_R32G32_FLOAT
+            | DXGI_R32G32_UINT
+            | DXGI_R32G32_SINT
+            | DXGI_R10G10B10A2_TYPELESS
+            | DXGI_R10G10B10A2_UNORM
+            | DXGI_R10G10B10A2_UINT
+            | DXGI_R11G11B10_FLOAT
+            | DXGI_R16G16_TYPELESS
+            | DXGI_R16G16_FLOAT
+            | DXGI_R16G16_UNORM
+            | DXGI_R16G16_UINT
+            | DXGI_R16G16_SNORM
+            | DXGI_R16G16_SINT
+            | DXGI_R32_TYPELESS
+            | DXGI_R32_FLOAT
+            | DXGI_R32_UINT
+            | DXGI_R32_SINT
+            | DXGI_R16_TYPELESS
+            | DXGI_R16_FLOAT
+            | DXGI_R16_UNORM
+            | DXGI_R16_UINT
+            | DXGI_R16_SNORM
+            | DXGI_R16_SINT
+            | DXGI_R9G9B9E5_SHAREDEXP
+            | DXGI_R10G10B10_XR_BIAS_A2_UNORM
     )
 }
 
@@ -546,6 +670,22 @@ mod tests {
     }
 
     #[test]
+    fn sender_adapter_failure_is_a_clear_adapter_error() {
+        for message in [
+            "Could not determine the sender adapter for Spout sender 'VRCSender1'",
+            "The Direct3D 11 device is not on the Spout sender adapter",
+        ] {
+            let error = probe_error(message);
+
+            assert_eq!(
+                map_probe_error(VRC_SENDER_NAME, &error),
+                StartError::VideoUnavailable("adapter".to_owned()),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn hdr_format_error_is_hdr_unsupported() {
         let error = probe_error("Spout sender 'VRCSender1' uses unsupported Direct3D format 24");
 
@@ -585,6 +725,34 @@ mod tests {
                 "{VRC_SENDER_NAME}: unsupported sender format (DXGI 90)"
             ))
         );
+    }
+
+    #[test]
+    fn only_exact_high_precision_dxgi_formats_are_hdr() {
+        for format in [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 23, 24, 25, 26, 33, 34,
+            35, 36, 37, 38, 39, 41, 42, 43, 53, 54, 56, 57, 58, 59, 67, 89,
+        ] {
+            assert!(
+                is_hdr_dxgi_format(format),
+                "DXGI {format} is high precision"
+            );
+        }
+    }
+
+    #[test]
+    fn eight_bit_and_depth_dxgi_formats_are_not_hdr() {
+        // 27..=32 are 8-bit RGBA variants, 40/55 are depth formats, 87/88 are
+        // BGRA/BGRx, and 90..=93 are the typeless/SRGB 8-bit BGRA/BGRx family.
+        for format in [
+            0, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 55,
+            60, 61, 62, 63, 64, 65, 66, 68, 69, 87, 88, 90, 91, 92, 93,
+        ] {
+            assert!(
+                !is_hdr_dxgi_format(format),
+                "DXGI {format} must not be classified as HDR"
+            );
+        }
     }
 
     #[test]
