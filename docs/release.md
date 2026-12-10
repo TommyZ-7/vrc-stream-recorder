@@ -4,10 +4,9 @@
 リリース手順をまとめます。GitHub Actions の定義は
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) です。
 
-> **検証状況:** ワークフローとスクリプトは定義済みですが、このリポジトリの
-> 開発環境では GitHub Actions のリリース実行、Windows 実機、AMD GPU、
-> インストーラー、自動更新の実適用を確認していません。CI の成功やパッケージ
-> の生成は、実機受け入れの証明ではありません。状況は
+> **検証状況:** v0.2.1 までは GitHub Actions で pre-release を生成済みです。
+> ただし Windows 実機、AMD GPU、インストーラー、自動更新の実適用は未確認です。
+> CI の成功やパッケージの生成は、実機受け入れの証明ではありません。状況は
 > [受け入れ基準](acceptance.md) に記録します。
 
 ## 1. リリース資産
@@ -367,9 +366,10 @@ GStreamer 1.28.x を同梱します。x264 は `x264enc` として使います�
   `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`,
   `gst-plugins-ugly`, `gst-libav`
 - Arch パッケージ向け: 検出した Arch ネイティブ GStreamer の upstream
-  monorepo tarball（例 `gstreamer-1.28.9.tar.xz`）と、同じ `pkgver-pkgrel` に
-  固定した Arch packaging archive（PKGBUILD とパッチ）。1.28.8 を Arch の
-  ソースとして主張しません
+  モジュール tarball 一式（`gstreamer`, `gst-plugins-base`, `gst-plugins-good`,
+  `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav` の各 1.28.9）と、同じ
+  `pkgver-pkgrel` に固定した Arch packaging archive（PKGBUILD とパッチ）。
+  1.28.8 を Arch のソースとして主張しません
 - x264 の stable ソース
 - ライセンス全文（GStreamer LGPL、glib/libpulse LGPL、x264 GPL、PipeWire MIT、
   FDK AAC、libva など）
@@ -434,8 +434,6 @@ UPDATE_PUBLIC_KEY="$(cat production-public-key.txt)" \
 忘れると開発用鍵を信頼するバイナリになるためです。ローテーション中は
 `production-public-key.txt` に `旧鍵,新鍵` をカンマ区切りで書いても同じ
 コマンドでビルドできます。
-
-### 7.3 ローテーション
 
 ### 7.3 ローテーション
 

@@ -69,8 +69,8 @@ libzstd.so.1                          zstd                         libzstd      
 GStreamer support libraries (libgst*.so) are LGPL-2.1-or-later. The portable
 Ubuntu 24.04 packages use the GStreamer 1.28.8 source tarballs included in
 third-party-source.tar.gz. The Arch package uses Arch's native GStreamer
-package; its exact upstream and Arch packaging source are included under
-arch-gstreamer-<version>/ or recorded in ARCH-GSTREAMER-PROVENANCE.txt:
+package; its exact upstream module sources and Arch packaging source are included under
+arch-gstreamer-<pkgver-pkgrel>/ or recorded in ARCH-GSTREAMER-PROVENANCE.txt:
 libgstreamer-1.0, libgstbase-1.0, libgstapp-1.0, libgstaudio-1.0,
 libgstvideo-1.0, libgstpbutils-1.0, libgstallocators-1.0, libgstfft-1.0,
 libgstriff-1.0, libgstrtp-1.0, libgsttag-1.0, libgstcodecparsers-1.0,

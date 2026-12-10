@@ -169,11 +169,13 @@ source_url_for() {
 }
 
 arch_upstream_source_url() {
-    printf 'https://gstreamer.freedesktop.org/src/gstreamer/gstreamer-%s.tar.xz\n' "$1"
+    local module=$1
+    local version=$2
+    printf 'https://gstreamer.freedesktop.org/src/%s/%s-%s.tar.xz\n' "$module" "$module" "$version"
 }
 
 arch_packaging_source_url() {
-    printf 'https://gitlab.archlinux.org/archlinux/packaging/packages/gstreamer/-/archive/%s/gstreamer-%s.tar.gz\n' "$1" "$1"
+    printf 'https://gitlab.archlinux.org/archlinux/packaging/packages/gstreamer/-/archive/%s.tar.gz\n' "$1"
 }
 
 print_inventory() {
@@ -186,7 +188,10 @@ print_inventory() {
     done
     if [[ -n "$arch_gstreamer_version" ]]; then
         echo "  Arch native GStreamer ${arch_gstreamer_version} (package ${arch_gstreamer_package_version}):"
-        echo "    $(arch_upstream_source_url "$arch_gstreamer_version")"
+        local arch_module
+        for arch_module in "${gstreamer_modules[@]}"; do
+            echo "    $(arch_upstream_source_url "$arch_module" "$arch_gstreamer_version")"
+        done
         echo "    $(arch_packaging_source_url "$arch_gstreamer_package_version")"
     else
         echo "  Arch native GStreamer: exact version is recorded from the Arch build"
@@ -263,9 +268,11 @@ done
 if [[ -n "$arch_gstreamer_version" ]]; then
     arch_dir="$stage/arch-gstreamer-$arch_gstreamer_package_version"
     mkdir -p "$arch_dir"
-    arch_upstream_file="gstreamer-$arch_gstreamer_version.tar.xz"
-    download "$arch_upstream_file" "$(arch_upstream_source_url "$arch_gstreamer_version")"
-    cp "$work/downloads/$arch_upstream_file" "$arch_dir/$arch_upstream_file"
+    for arch_module in "${gstreamer_modules[@]}"; do
+        arch_upstream_file="$arch_module-$arch_gstreamer_version.tar.xz"
+        download "$arch_upstream_file" "$(arch_upstream_source_url "$arch_module" "$arch_gstreamer_version")"
+        cp "$work/downloads/$arch_upstream_file" "$arch_dir/$arch_upstream_file"
+    done
     arch_packaging_file="gstreamer-$arch_gstreamer_package_version.tar.gz"
     download "$arch_packaging_file" "$(arch_packaging_source_url "$arch_gstreamer_package_version")"
     if ! tar -tf "$work/downloads/$arch_packaging_file" | grep -q '/PKGBUILD$'; then
@@ -303,13 +310,18 @@ cp "$root/crates/ui/assets/fonts/OFL.txt" "$stage/licenses/OFL.txt"
 
 if [[ -n "$arch_gstreamer_version" ]]; then
     arch_gstreamer_label="GStreamer ${arch_gstreamer_version} (Arch package ${arch_gstreamer_package_version})"
+    arch_gstreamer_upstreams=""
+    for arch_module in "${gstreamer_modules[@]}"; do
+        arch_gstreamer_upstreams+="      $(arch_upstream_source_url "$arch_module" "$arch_gstreamer_version")"$'\n'
+    done
     arch_gstreamer_section="  ${arch_gstreamer_label}
-      upstream: $(arch_upstream_source_url "$arch_gstreamer_version")
-      Arch packaging (PKGBUILD and patches):
+      upstream:
+${arch_gstreamer_upstreams}      Arch packaging (PKGBUILD and patches):
         $(arch_packaging_source_url "$arch_gstreamer_package_version")"
     arch_gstreamer_note="The Arch package uses Arch's native GStreamer ${arch_gstreamer_version}
-(package ${arch_gstreamer_package_version}). Its upstream source and Arch
-packaging archive are included under arch-gstreamer-${arch_gstreamer_package_version}/."
+(package ${arch_gstreamer_package_version}). The upstream GStreamer module
+sources and Arch packaging archive are included under
+arch-gstreamer-${arch_gstreamer_package_version}/."
 else
     arch_gstreamer_label="native Arch GStreamer (exact version not supplied to this collector)"
     arch_gstreamer_section="  ${arch_gstreamer_label}
@@ -338,8 +350,14 @@ else
     echo "  (not supplied; see the Arch package database for the exact build versions)"
 fi)
 
-Pinned upstream source:
-  $(if [[ -n "$arch_gstreamer_version" ]]; then arch_upstream_source_url "$arch_gstreamer_version"; else echo "(not recorded)"; fi)
+Pinned upstream sources:
+$(if [[ -n "$arch_gstreamer_version" ]]; then
+    for arch_module in "${gstreamer_modules[@]}"; do
+        echo "  $(arch_upstream_source_url "$arch_module" "$arch_gstreamer_version")"
+    done
+else
+    echo "  (not recorded)"
+fi)
 Pinned Arch packaging source (PKGBUILD, patches, checksums):
   $(if [[ -n "$arch_gstreamer_package_version" ]]; then arch_packaging_source_url "$arch_gstreamer_package_version"; else echo "(not recorded)"; fi)
 

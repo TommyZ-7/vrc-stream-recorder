@@ -80,8 +80,8 @@ is built natively against the Arch Linux GStreamer 1.28.x package (for example
 
 Source provenance: the release's third-party-source.tar.gz contains the
 GStreamer source matching each package (1.28.8 for the Windows and Ubuntu
-portable packages; the Arch Linux native version plus its Arch packaging
-archive for the Arch package) and the x264 source, plus the license texts
+portable packages; the Arch Linux native version (all GStreamer module sources) plus its Arch
+packaging archive for the Arch package) and the x264 source, plus the license texts
 above. The complete inventory of bundled distro ELF libraries, with Arch
 package names, Ubuntu 24.04 source package names, licenses, and upstream
 source URLs, is in BUNDLED_LIBRARIES.txt (installed beside this file and
