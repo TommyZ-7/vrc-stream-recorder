@@ -329,6 +329,7 @@ fn tar_applier_keeps_the_archive_when_the_helper_cannot_start() {
     std::fs::write(&executable, b"app").unwrap();
     let install_dir = temp.path().join("VRCStreamRecorder");
     let installer = temp_file(temp.path(), "update.tar.gz", b"archive");
+    let preserved = installer.with_file_name("update.tar.gz.manual");
     let mut runner = FakeRunner {
         fail_spawn: true,
         ..FakeRunner::default()
@@ -338,9 +339,15 @@ fn tar_applier_keeps_the_archive_when_the_helper_cannot_start() {
         .apply(&info(), &installer, &mut runner)
         .unwrap_err();
 
-    assert!(matches!(error, UpdateError::Io(_)));
+    let UpdateError::CommandFailed(detail) = error else {
+        panic!("expected CommandFailed, got {error:?}");
+    };
     assert!(
-        installer.exists(),
+        detail.contains(&preserved.display().to_string()),
+        "{detail}"
+    );
+    assert!(
+        preserved.exists(),
         "the downloaded archive must survive a failed helper launch"
     );
 }
@@ -349,6 +356,7 @@ fn tar_applier_keeps_the_archive_when_the_helper_cannot_start() {
 fn tar_applier_reports_an_unwritable_install_directory() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "update.tar.gz", b"archive");
+    let preserved = installer.with_file_name("update.tar.gz.manual");
     let missing = temp.path().join("missing-install");
     let executable = missing.join("vrc-stream-recorder");
     let mut runner = FakeRunner::default();
@@ -361,9 +369,13 @@ fn tar_applier_reports_an_unwritable_install_directory() {
         panic!("expected NotWritable, got {error:?}");
     };
     assert!(detail.contains("tar -xzf"), "{detail}");
+    assert!(
+        detail.contains(&preserved.display().to_string()),
+        "{detail}"
+    );
     assert!(runner.spawns.is_empty());
     assert!(
-        installer.exists(),
-        "the archive is needed for the manual command"
+        preserved.exists(),
+        "the archive named in the manual command must still exist"
     );
 }

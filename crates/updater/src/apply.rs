@@ -357,10 +357,11 @@ impl UpdateApplier for TarApplier {
         runner: &mut dyn CommandRunner,
     ) -> Result<(), UpdateError> {
         if !is_writable(&self.install_dir) {
+            let archive = preserve_failed_archive(installer);
             return Err(UpdateError::NotWritable(format!(
                 "{} is not writable. Apply manually with: {}",
                 self.install_dir.display(),
-                self.manual_command(installer)
+                self.manual_command(&archive)
             )));
         }
 
@@ -373,9 +374,16 @@ impl UpdateApplier for TarApplier {
             &std::process::id().to_string(),
         ]);
         let program = path_text(&self.executable);
-        // The helper never consumed the archive on a failed launch, so keep it
-        // for a manual retry or the command in the NotWritable message.
-        runner.spawn(&program, &args)?;
+        if let Err(err) = runner.spawn(&program, &args) {
+            // The helper never consumed the archive. Move it beside the cache
+            // entry so the app's generic failed-job cleanup cannot delete the
+            // only copy the user can retry manually.
+            let archive = preserve_failed_archive(installer);
+            return Err(UpdateError::CommandFailed(format!(
+                "could not start the update helper: {err}; downloaded update kept at {}",
+                archive.display()
+            )));
+        }
         Ok(())
     }
 }
@@ -508,6 +516,26 @@ fn current_exe() -> Result<PathBuf, UpdateError> {
 
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Move a failed download to a sibling path that generic cleanup will not
+/// remove, and return the path named in the error.
+///
+/// The app's failed-job cleanup deletes the original download path. Renaming
+/// preserves the same bytes under `<name>.manual`, so a manual-recovery
+/// command in the returned error remains usable. If the rename fails, the
+/// original path is returned and the applier keeps its previous behavior.
+fn preserve_failed_archive(installer: &Path) -> PathBuf {
+    let Some(file_name) = installer.file_name() else {
+        return installer.to_path_buf();
+    };
+    let mut name = file_name.to_os_string();
+    name.push(".manual");
+    let preserved = installer.with_file_name(name);
+    match std::fs::rename(installer, &preserved) {
+        Ok(()) => preserved,
+        Err(_) => installer.to_path_buf(),
+    }
 }
 
 fn strings(values: &[&str]) -> Vec<String> {
@@ -713,6 +741,19 @@ mod tests {
                 .starts_with("vrc-stream-recorder-update.")),
             "a rejected package must not leave a staging directory"
         );
+    }
+
+    #[test]
+    fn failed_archive_is_moved_out_of_the_cleanup_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = temp.path().join("update.tar.gz");
+        std::fs::write(&installer, b"archive").unwrap();
+
+        let preserved = preserve_failed_archive(&installer);
+
+        assert_eq!(preserved, temp.path().join("update.tar.gz.manual"));
+        assert!(!installer.exists());
+        assert_eq!(std::fs::read(&preserved).unwrap(), b"archive");
     }
 
     #[cfg(unix)]
