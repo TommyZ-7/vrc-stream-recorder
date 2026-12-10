@@ -25,9 +25,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Public key embedded into the release binaries. Set this as a repository
-  # variable; it is not a secret. Release builds must not trust the dev key.
+  # Public key(s) embedded into the release binaries. Set this as a repository
+  # variable; it is not a secret. During rotation it may be a comma-separated
+  # old,new trusted set. The signed manifest must verify against this set, so
+  # never sign with a key that is not listed here.
   UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+  # Portable/Linux GStreamer version. The Windows MSVC installer version and
+  # SHA-256 are pinned together in scripts/install-gstreamer-windows.ps1.
   GSTREAMER_VERSION: "1.28.8"
 
 jobs:
@@ -104,6 +108,24 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "Resolved version=$version tag=$tag publish=$publish (Cargo.toml $cargo_version)"
 
+      - name: Verify an existing release tag points at this commit
+        if: steps.resolve.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null)"; then
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG points at $tag_sha, but this run builds $GITHUB_SHA."
+              exit 1
+            fi
+            echo "Existing tag $TAG points at the build commit $GITHUB_SHA"
+          else
+            echo "Tag $TAG does not exist yet; publish will create it at $GITHUB_SHA"
+          fi
+
   gstreamer-linux:
     name: GStreamer 1.28.8 Linux prefix
     runs-on: ubuntu-24.04
@@ -161,18 +183,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install GStreamer 1.28
+      - name: Install GStreamer 1.28 (pinned and checksum-verified)
         shell: pwsh
-        run: |
-          $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GSTREAMER_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GSTREAMER_VERSION.exe"
-          Invoke-WebRequest -Uri $url -OutFile gstreamer.exe
-          $installer = Start-Process .\gstreamer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TYPE=devel','/DIR=C:\gstreamer\1.0\msvc_x86_64' -Wait -PassThru
-          if ($installer.ExitCode -ne 0) {
-            throw "GStreamer installer failed with exit code $($installer.ExitCode)"
-          }
-          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" >> $env:GITHUB_ENV
-          echo "PKG_CONFIG_PATH=C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
-          echo "C:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
+        run: ./scripts/install-gstreamer-windows.ps1
 
       - name: Build release application and Spout2 plugin
         shell: pwsh
@@ -195,9 +208,12 @@ jobs:
         shell: pwsh
         run: ./scripts/check-windows-stage.ps1
 
-      - name: Install Inno Setup 6
+      - name: Install Inno Setup 6.7.1
         shell: pwsh
-        run: choco install innosetup --yes --no-progress
+        run: |
+          # Pin the compiler version. Chocolatey verifies its package checksum;
+          # the vendor installer digest is not independently pinned here.
+          choco install innosetup --version=6.7.1 --yes --no-progress
 
       - name: Build installer (optional code signing)
         shell: pwsh
@@ -314,6 +330,10 @@ jobs:
     needs: [version]
     runs-on: ubuntu-24.04
     container: archlinux:latest
+    outputs:
+      gstreamer_version: ${{ steps.gst.outputs.version }}
+      gstreamer_package_version: ${{ steps.gst.outputs.package_version }}
+      gstreamer_packages: ${{ steps.gst.outputs.packages }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       ARCH_VERSION: ${{ needs.version.outputs.arch_version }}
@@ -337,6 +357,22 @@ jobs:
           echo "GSTREAMER_PREFIX=/usr" >> "$GITHUB_ENV"
           echo "VRC_NATIVE_GSTREAMER_PREFIX=1" >> "$GITHUB_ENV"
 
+      - name: Record native GStreamer provenance
+        id: gst
+        shell: bash
+        run: |
+          installed="$(gst-inspect-1.0 --version | sed -n 's/^GStreamer //p' | head -n 1)"
+          package_version="$(pacman -Q gstreamer | awk '{print $2}')"
+          packages="$(pacman -Q \
+            gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+            gst-plugins-ugly gst-plugin-va gst-plugin-pipewire pipewire \
+            | awk '{print $1 "=" $2}' | paste -sd ';' -)"
+          echo "version=$installed" >> "$GITHUB_OUTPUT"
+          echo "package_version=$package_version" >> "$GITHUB_OUTPUT"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "Arch GStreamer: $installed (package $package_version)"
+          echo "Arch packages: $packages"
+
       - name: Build package from the release commit
         shell: bash
         run: |
@@ -356,7 +392,10 @@ jobs:
           cp packaging/arch/PKGBUILD packaging/arch/vrc-stream-recorder.install "$work/"
           sed -i "s/^pkgver=.*/pkgver=$arch_version/" "$work/PKGBUILD"
           sed -i "s|^source=.*|source=(\"vrc-stream-recorder-$arch_version.tar.gz\")|" "$work/PKGBUILD"
-          sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" "$work/PKGBUILD"
+          # The source archive is created locally from this commit. Checksum it
+          # for makepkg instead of disabling verification with SKIP.
+          source_sha256="$(sha256sum "$work/vrc-stream-recorder-$arch_version.tar.gz" | awk '{print $1}')"
+          sed -i "s/^sha256sums=.*/sha256sums=('$source_sha256')/" "$work/PKGBUILD"
 
           chown -R builder:builder "$work"
           log="$work/makepkg.log"
@@ -404,6 +443,12 @@ jobs:
       ARCH_VERSION: ${{ needs.version.outputs.arch_version }}
       TAG: ${{ needs.version.outputs.tag }}
       PUBLISH: ${{ needs.version.outputs.publish }}
+      # Native GStreamer used by the Arch package. The source collector records
+      # this exact Arch packaging version instead of claiming the portable
+      # 1.28.8 source for Arch.
+      ARCH_GSTREAMER_VERSION: ${{ needs.arch.outputs.gstreamer_version }}
+      ARCH_GSTREAMER_PACKAGE_VERSION: ${{ needs.arch.outputs.gstreamer_package_version }}
+      ARCH_GSTREAMER_PACKAGES: ${{ needs.arch.outputs.gstreamer_packages }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -417,11 +462,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify expected assets
+      - name: Verify expected build artifacts
         shell: bash
         run: |
           set -euo pipefail
           expected=(
+            "gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz"
             "VRCStreamRecorder-${VERSION}-windows-x86_64-setup.exe"
             "VRCStreamRecorder-${VERSION}-linux-x86_64.AppImage"
             "VRCStreamRecorder-${VERSION}-linux-x86_64.deb"
@@ -431,6 +477,15 @@ jobs:
           for name in "${expected[@]}"; do
             if [[ ! -s "dist/$name" ]]; then
               echo "::error::Missing release asset: dist/$name"
+              exit 1
+            fi
+          done
+          # Keep license/provenance documents inside the source archive and
+          # packages. Older releases uploaded individual text assets; never do
+          # that again.
+          for pattern in 'LICENSE*' 'THIRD_PARTY*' 'BUNDLED_LIBRARIES*' 'SOURCE-OFFER*' 'update-public-key*'; do
+            if compgen -G "dist/$pattern" >/dev/null; then
+              echo "::error::Unexpected standalone release text asset: dist/$pattern"
               exit 1
             fi
           done
@@ -448,13 +503,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          arch_args=()
+          if [[ -n "${ARCH_GSTREAMER_VERSION:-}" && -n "${ARCH_GSTREAMER_PACKAGE_VERSION:-}" ]]; then
+            arch_args+=(
+              --arch-gstreamer "$ARCH_GSTREAMER_VERSION"
+              --arch-gstreamer-package-version "$ARCH_GSTREAMER_PACKAGE_VERSION"
+            )
+            if [[ -n "${ARCH_GSTREAMER_PACKAGES:-}" ]]; then
+              arch_args+=(--arch-gstreamer-packages "$ARCH_GSTREAMER_PACKAGES")
+            fi
+          else
+            echo "::warning::Arch GStreamer provenance was not available; the source offer will not claim exact Arch source."
+          fi
           ./scripts/collect-third-party-source.sh \
             --output dist \
             --app-version "$VERSION" \
-            --gstreamer "$GSTREAMER_VERSION"
-          # Keep licenses/provenance inside the source archive and packages,
-          # not as individual release text assets.
-          rm -f dist/SOURCE-OFFER.txt
+            --gstreamer "$GSTREAMER_VERSION" \
+            "${arch_args[@]}"
+          # SOURCE-OFFER.txt, license texts, and provenance stay inside
+          # third-party-source.tar.gz; they are not individual release assets.
+          if [[ -e dist/SOURCE-OFFER.txt ]]; then
+            echo "::error::SOURCE-OFFER.txt must not be a separate release asset"
+            exit 1
+          fi
 
       - name: Generate latest.json
         shell: bash
@@ -510,6 +581,50 @@ jobs:
             --assets-dir dist \
             --version "$VERSION"
 
+      - name: Write SHA256SUMS and verify every asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs -r sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Verify final release asset allowlist
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            "gstreamer-${GSTREAMER_VERSION}-linux-x86_64.tar.xz"
+            "VRCStreamRecorder-${VERSION}-windows-x86_64-setup.exe"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.AppImage"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.deb"
+            "VRCStreamRecorder-${VERSION}-linux-x86_64.tar.gz"
+            "vrc-stream-recorder-${ARCH_VERSION}-1-x86_64.pkg.tar.zst"
+            "VRCStreamRecorder-${VERSION}-source.tar.gz"
+            "third-party-source.tar.gz"
+            "latest.json"
+            "latest.json.sig"
+            "SHA256SUMS"
+          )
+          mapfile -t actual < <(find dist -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          if ! diff -u <(printf '%s\n' "${wanted[@]}") <(printf '%s\n' "${actual[@]}"); then
+            echo "::error::Release assets must be exactly the 11 intended files."
+            echo "::error::Put license/provenance text inside third-party-source.tar.gz."
+            exit 1
+          fi
+          for pattern in 'LICENSE*' 'THIRD_PARTY*' 'BUNDLED_LIBRARIES*' 'SOURCE-OFFER*' 'update-public-key*'; do
+            if compgen -G "dist/$pattern" >/dev/null; then
+              echo "::error::Unexpected standalone release text asset: dist/$pattern"
+              exit 1
+            fi
+          done
+          printf 'Verified release assets:\n'
+          printf '  %s\n' "${wanted[@]}"
+          printf '%s\n' "${wanted[@]}" > "$RUNNER_TEMP/release-assets.txt"
+
       - name: Mark dry-run artifacts
         if: needs.version.outputs.publish != 'true'
         shell: bash
@@ -520,16 +635,6 @@ jobs:
           No GitHub release was created and the latest.json URLs do not exist.
           Set publish=true (and use the Cargo.toml version) to publish.
           EOF
-
-      - name: Write SHA256SUMS and verify every asset
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd dist
-          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
-            | LC_ALL=C sort \
-            | xargs -r sha256sum > SHA256SUMS
-          sha256sum -c SHA256SUMS
 
       - name: Upload dry-run artifacts
         if: needs.version.outputs.publish != 'true'
@@ -551,13 +656,25 @@ jobs:
             exit 1
           fi
 
-          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+          # A tag that already exists must point at the commit that produced
+          # these artifacts. Never silently publish an older tag's binaries
+          # under a reused tag name.
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)"
+          if [[ -n "$tag_sha" ]]; then
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG points at $tag_sha, but the release was built from $GITHUB_SHA."
+              exit 1
+            fi
+            echo "Verified existing tag $TAG at $tag_sha"
+          else
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+            echo "Created tag $TAG at $GITHUB_SHA"
           fi
 
           python3 - "$VERSION" > release-notes.md <<'PY'
           import json
+          import os
           import sys
           from pathlib import Path
 
@@ -583,23 +700,36 @@ jobs:
           print()
           print("Download `SHA256SUMS` and run `sha256sum -c SHA256SUMS`.")
           print("`latest.json.sig` is an Ed25519 signature over the exact `latest.json` bytes.")
+          print("Trusted Ed25519 update public key(s) embedded in this release (base64, comma-separated):")
+          print()
+          print(f"`{os.environ.get('UPDATE_PUBLIC_KEY', '')}`")
+          print()
           print(f"GPL/LGPL corresponding source and license texts are included in `third-party-source.tar.gz`; the application source is in `VRCStreamRecorder-{version}-source.tar.gz`.")
           PY
 
           gh release create "$TAG" \
             --draft \
+            --verify-tag \
             --title "VRC Stream Recorder $VERSION" \
             --notes-file release-notes.md
-          gh release upload "$TAG" dist/*
+
+          # Upload only the verified allowlist. `dist/*` previously re-added
+          # stale license/SOURCE-OFFER text or other files by accident.
+          mapfile -t assets < "$RUNNER_TEMP/release-assets.txt"
+          upload_paths=()
+          for name in "${assets[@]}"; do
+            upload_paths+=("dist/$name")
+          done
+          gh release upload "$TAG" "${upload_paths[@]}"
 
           gh release view "$TAG" --json assets --jq '.assets[].name' \
             | LC_ALL=C sort > "$RUNNER_TEMP/remote-assets.txt"
-          find dist -maxdepth 1 -type f -printf '%f\n' \
-            | LC_ALL=C sort > "$RUNNER_TEMP/local-assets.txt"
+          cp "$RUNNER_TEMP/release-assets.txt" "$RUNNER_TEMP/local-assets.txt"
           diff -u "$RUNNER_TEMP/local-assets.txt" "$RUNNER_TEMP/remote-assets.txt"
 
           if [[ "$VERSION" == *-* ]]; then
-            gh release edit "$TAG" --draft=false --prerelease
+            # Prereleases must never become the "latest" release.
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
           else
             gh release edit "$TAG" --draft=false --latest
           fi
