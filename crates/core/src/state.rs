@@ -129,6 +129,10 @@ pub struct AppSnapshot {
     pub audio_vrchat_enabled: bool,
     /// Whether the microphone is enabled for the next recording.
     pub audio_mic_enabled: bool,
+    /// Whether immediate Spout recording is enabled.
+    pub immediate_mode: bool,
+    /// Whether a stable Spout signal is currently present.
+    pub immediate_signal: bool,
 }
 
 impl Default for AppSnapshot {
@@ -142,6 +146,8 @@ impl Default for AppSnapshot {
             audio_vrchat_system_audio: false,
             audio_vrchat_enabled: true,
             audio_mic_enabled: true,
+            immediate_mode: false,
+            immediate_signal: false,
         }
     }
 }
@@ -213,6 +219,8 @@ mod tests {
         assert!(!snapshot.audio_vrchat_system_audio);
         assert!(snapshot.audio_vrchat_enabled);
         assert!(snapshot.audio_mic_enabled);
+        assert!(!snapshot.immediate_mode);
+        assert!(!snapshot.immediate_signal);
     }
 
     #[test]

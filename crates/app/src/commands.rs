@@ -15,6 +15,8 @@ pub enum StartOrigin {
     Osc,
     /// The settings window.
     Ui,
+    /// The immediate Spout signal watcher.
+    Immediate,
 }
 
 /// Where a stop request came from.
@@ -55,6 +57,11 @@ pub enum Command {
     Quit,
     /// Apply a change received over OSC.
     Osc(OscEvent),
+    /// The immediate Spout watcher reports that signal presence changed.
+    ImmediateSignal {
+        /// Whether a stable Spout signal is present.
+        present: bool,
+    },
     /// Validate and apply new settings.
     SaveConfig(Config),
     /// Open or focus the settings window.

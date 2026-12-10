@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -250,17 +251,17 @@ pub fn spawn_signal_bridge(
 }
 
 #[cfg(feature = "test-source")]
-fn select_video(test_source: bool) -> Box<dyn VideoInput> {
+fn select_video(test_source: bool) -> Arc<dyn VideoInput> {
     if test_source {
-        Box::new(vrc_platform_windows::WindowsTestVideoInput::new())
+        Arc::new(vrc_platform_windows::WindowsTestVideoInput::new())
     } else {
-        Box::new(WindowsVideoInput::new())
+        Arc::new(WindowsVideoInput::new())
     }
 }
 
 #[cfg(not(feature = "test-source"))]
-fn select_video(_test_source: bool) -> Box<dyn VideoInput> {
-    Box::new(WindowsVideoInput::new())
+fn select_video(_test_source: bool) -> Arc<dyn VideoInput> {
+    Arc::new(WindowsVideoInput::new())
 }
 
 #[cfg(feature = "test-source")]
@@ -305,8 +306,6 @@ pub struct NoopOsc;
 
 impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
-
-    fn chatbox(&self, _message: &str) {}
 }
 
 /// Attach a Windows GUI build to the launching terminal for CLI output.

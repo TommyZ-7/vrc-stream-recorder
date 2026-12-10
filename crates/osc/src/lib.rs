@@ -5,7 +5,7 @@
 //! The service receives parameter updates on the configured listen port,
 //! applies an initial grace period and edge detection, and forwards changes to
 //! the application as [`OscEvent`]s. The same service writes the recording
-//! toggle and chatbox messages back to VRChat's OSC input port.
+//! toggle back to VRChat's OSC input port.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,8 @@ pub enum OscEvent {
     VrchatAudio(bool),
     /// The VRChat audio capture source changed: `true` means system-wide.
     VrchatAudioSource(bool),
+    /// Immediate Spout recording changed.
+    ImmediateMode(bool),
 }
 
 /// Initial VRChat parameter state used by the edge tracker.
@@ -46,6 +48,8 @@ pub struct OscInitialState {
     pub vrchat_audio: bool,
     /// VRChat audio is captured system-wide.
     pub vrchat_system_audio: bool,
+    /// Immediate Spout recording is enabled.
+    pub immediate_mode: bool,
 }
 
 impl OscInitialState {
@@ -57,6 +61,7 @@ impl OscInitialState {
             mic: true,
             vrchat_audio: true,
             vrchat_system_audio: false,
+            immediate_mode: false,
         }
     }
 
@@ -67,12 +72,14 @@ impl OscInitialState {
         mic: bool,
         vrchat_audio: bool,
         vrchat_system_audio: bool,
+        immediate_mode: bool,
     ) -> Self {
         Self {
             record,
             mic,
             vrchat_audio,
             vrchat_system_audio,
+            immediate_mode,
         }
     }
 }
@@ -99,8 +106,6 @@ pub enum OscError {
 
 /// Prefix used by VRChat avatar parameters.
 const PARAMETER_PREFIX: &str = "/avatar/parameters/";
-/// VRChat's chatbox input address.
-const CHATBOX_ADDRESS: &str = "/chatbox/input";
 /// Time to wait for a packet before checking the stop flag.
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Backoff after an unexpected receive error so a persistent failure does not
@@ -109,13 +114,14 @@ const ERROR_BACKOFF: Duration = Duration::from_millis(200);
 /// Default initial grace period before parameter changes are acted on.
 const DEFAULT_GRACE: Duration = Duration::from_secs(2);
 
-/// The four VRChat parameters the controller consumes.
+/// The five VRChat parameters the controller consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrackedParameter {
     Record,
     Mic,
     VrchatAudio,
     VrchatAudioSource,
+    ImmediateMode,
 }
 
 impl TrackedParameter {
@@ -126,6 +132,7 @@ impl TrackedParameter {
             "mic" => Some(Self::Mic),
             "vrchat_audio" => Some(Self::VrchatAudio),
             "vrchat_audio_source" => Some(Self::VrchatAudioSource),
+            "immediate_mode" => Some(Self::ImmediateMode),
             _ => None,
         }
     }
@@ -141,6 +148,8 @@ impl TrackedParameter {
             Some(Self::VrchatAudio)
         } else if name == config.vrchat_audio_source_param {
             Some(Self::VrchatAudioSource)
+        } else if name == config.immediate_mode_param {
+            Some(Self::ImmediateMode)
         } else {
             None
         }
@@ -153,6 +162,7 @@ impl TrackedParameter {
             Self::Mic => "mic",
             Self::VrchatAudio => "vrchat_audio",
             Self::VrchatAudioSource => "vrchat_audio_source",
+            Self::ImmediateMode => "immediate_mode",
         }
     }
 
@@ -163,6 +173,7 @@ impl TrackedParameter {
             Self::Mic => 1,
             Self::VrchatAudio => 2,
             Self::VrchatAudioSource => 3,
+            Self::ImmediateMode => 4,
         }
     }
 
@@ -173,6 +184,7 @@ impl TrackedParameter {
             Self::Mic => OscEvent::Mic(value),
             Self::VrchatAudio => OscEvent::VrchatAudio(value),
             Self::VrchatAudioSource => OscEvent::VrchatAudioSource(value),
+            Self::ImmediateMode => OscEvent::ImmediateMode(value),
         }
     }
 }
@@ -187,12 +199,12 @@ impl TrackedParameter {
 pub struct EdgeTracker {
     grace: Duration,
     started_at: Option<Instant>,
-    last: [bool; 4],
+    last: [bool; 5],
 }
 
 impl EdgeTracker {
-    /// Create a tracker with defaults record=false, mic/VRChat audio=true, and
-    /// app-only VRChat audio.
+    /// Create a tracker with defaults record/immediate mode=false, mic/VRChat
+    /// audio=true, and app-only VRChat audio.
     pub fn new(grace: Duration) -> EdgeTracker {
         Self::with_state(grace, OscInitialState::app_default())
     }
@@ -207,11 +219,12 @@ impl EdgeTracker {
 
     /// Create a tracker from the actual application state.
     pub fn with_state(grace: Duration, state: OscInitialState) -> EdgeTracker {
-        let mut last = [false; 4];
+        let mut last = [false; 5];
         last[TrackedParameter::Record.index()] = state.record;
         last[TrackedParameter::Mic.index()] = state.mic;
         last[TrackedParameter::VrchatAudio.index()] = state.vrchat_audio;
         last[TrackedParameter::VrchatAudioSource.index()] = state.vrchat_system_audio;
+        last[TrackedParameter::ImmediateMode.index()] = state.immediate_mode;
         EdgeTracker {
             grace,
             started_at: None,
@@ -252,20 +265,21 @@ pub struct OscService {
 impl OscService {
     /// Bind the listener and sender, then start the listener thread.
     ///
-    /// This is the app-only compatibility path. Production uses
-    /// [`OscService::start_with_source`] so the initial VRChat audio mode
-    /// matches the configuration; this keeps working for callers that want the
-    /// historical default and for tests.
+    /// This is the compatibility path with VRChat's documented defaults and
+    /// immediate mode off. Production uses [`OscService::start_with_state`] so
+    /// the tracker starts from the loaded configuration.
     ///
     /// A bind failure, including a port conflict, is returned as
     /// [`OscError::Bind`]. The listener socket is bound before the thread is
     /// spawned, so a successful return means the port is owned.
     pub fn start(config: OscConfig, tx: Sender<OscEvent>) -> Result<OscService, OscError> {
-        Self::start_with_source(config, tx, false)
+        Self::start_with_state(config, tx, OscInitialState::app_default())
     }
 
     /// Start and initialize the VRChat audio source edge tracker from the
     /// current configuration (`true` = system-wide).
+    ///
+    /// Immediate mode starts off for this compatibility wrapper.
     pub fn start_with_source(
         config: OscConfig,
         tx: Sender<OscEvent>,
@@ -273,6 +287,15 @@ impl OscService {
     ) -> Result<OscService, OscError> {
         let mut state = OscInitialState::app_default();
         state.vrchat_system_audio = vrchat_system_audio;
+        Self::start_with_state(config, tx, state)
+    }
+
+    /// Start with the normal two-second grace and the supplied initial state.
+    pub fn start_with_state(
+        config: OscConfig,
+        tx: Sender<OscEvent>,
+        state: OscInitialState,
+    ) -> Result<OscService, OscError> {
         Self::start_with_grace_and_state(config, tx, DEFAULT_GRACE, state)
     }
 
@@ -365,23 +388,6 @@ impl OscService {
         let packet = OscPacket::Message(OscMessage {
             addr: format!("{PARAMETER_PREFIX}{}", self.config.record_param),
             args: vec![OscType::Bool(on)],
-        });
-        let _ = self.send_packet(&packet);
-    }
-
-    /// Send a chatbox message when the chatbox is enabled.
-    pub fn chatbox(&self, message: &str) {
-        if !self.config.enabled || !self.config.chatbox {
-            return;
-        }
-
-        let packet = OscPacket::Message(OscMessage {
-            addr: CHATBOX_ADDRESS.to_string(),
-            args: vec![
-                OscType::String(message.to_string()),
-                OscType::Bool(true),
-                OscType::Bool(false),
-            ],
         });
         let _ = self.send_packet(&packet);
     }
@@ -529,7 +535,6 @@ mod tests {
         OscConfig {
             enabled: true,
             listen_port: 0,
-            chatbox: true,
             ..OscConfig::default()
         }
     }
@@ -616,8 +621,122 @@ mod tests {
         assert_eq!(tracker.observe("vrchat_audio", true, now), None);
         assert_eq!(tracker.observe("record", false, now), None);
         assert_eq!(tracker.observe("vrchat_audio_source", false, now), None);
+        assert_eq!(tracker.observe("immediate_mode", false, now), None);
         assert_eq!(tracker.observe("unknown", true, now), None);
         assert_eq!(tracker.observe("record", true, now), Some(true));
+        assert_eq!(tracker.observe("immediate_mode", true, now), Some(true));
+    }
+
+    #[test]
+    fn tracked_parameter_indices_and_keys_cover_all_five_parameters() {
+        let expected = [
+            (TrackedParameter::Record, "record", 0),
+            (TrackedParameter::Mic, "mic", 1),
+            (TrackedParameter::VrchatAudio, "vrchat_audio", 2),
+            (
+                TrackedParameter::VrchatAudioSource,
+                "vrchat_audio_source",
+                3,
+            ),
+            (TrackedParameter::ImmediateMode, "immediate_mode", 4),
+        ];
+        for (parameter, key, index) in expected {
+            assert_eq!(parameter.key(), key);
+            assert_eq!(parameter.index(), index);
+            assert_eq!(TrackedParameter::from_key(key), Some(parameter));
+        }
+        assert_eq!(
+            EdgeTracker::new(Duration::ZERO).last.len(),
+            5,
+            "all five tracked parameters need a slot"
+        );
+    }
+
+    #[test]
+    fn immediate_mode_address_uses_the_configured_parameter() {
+        let mut config = test_config();
+        config.immediate_mode_param = "CustomImmediate".into();
+
+        assert_eq!(
+            TrackedParameter::from_address(&config, "/avatar/parameters/CustomImmediate"),
+            Some(TrackedParameter::ImmediateMode)
+        );
+        assert_eq!(
+            TrackedParameter::from_address(
+                &config,
+                "/avatar/parameters/VRCStreamCam_ImmediateMode"
+            ),
+            None,
+            "the default name must not match a customized parameter"
+        );
+    }
+
+    #[test]
+    fn immediate_mode_tracker_defaults_off_and_emits_one_edge() {
+        let mut tracker = EdgeTracker::new(Duration::from_secs(2));
+        let start = Instant::now();
+
+        assert_eq!(tracker.observe("immediate_mode", false, start), None);
+        assert_eq!(
+            tracker.observe("immediate_mode", true, start + Duration::from_secs(3)),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.observe("immediate_mode", true, start + Duration::from_secs(4)),
+            None,
+            "a repeated value must not produce another event"
+        );
+        assert_eq!(
+            tracker.observe("immediate_mode", false, start + Duration::from_secs(5)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn initial_immediate_mode_true_is_not_an_edge() {
+        let state = OscInitialState::current(false, true, true, false, true);
+        let mut tracker = EdgeTracker::with_state(Duration::ZERO, state);
+        let now = Instant::now();
+
+        assert_eq!(tracker.observe("immediate_mode", true, now), None);
+        assert_eq!(tracker.observe("immediate_mode", false, now), Some(false));
+    }
+
+    #[test]
+    fn start_with_state_keeps_an_initial_immediate_mode_value_from_triggering() {
+        let (tx, rx) = unbounded();
+        let config = test_config();
+        let state = OscInitialState::current(false, true, true, false, true);
+        let service = OscService::start_with_state(config, tx, state).unwrap();
+        let port = service.local_addr().port();
+
+        // The first packet starts the grace window and updates the tracked
+        // value without producing an event.
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_ImmediateMode", OscType::Bool(true)),
+        );
+        thread::sleep(DEFAULT_GRACE + Duration::from_millis(150));
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_ImmediateMode", OscType::Bool(true)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_millis(150)),
+            None,
+            "the initial immediate mode must not look like a false to true edge"
+        );
+
+        send_packet(
+            port,
+            &parameter_message("VRCStreamCam_ImmediateMode", OscType::Bool(false)),
+        );
+        assert_eq!(
+            receive_event(&rx, Duration::from_secs(1)),
+            Some(OscEvent::ImmediateMode(false))
+        );
+
+        service.shutdown();
     }
 
     #[test]
@@ -647,7 +766,7 @@ mod tests {
     #[test]
     fn restart_tracker_uses_the_actual_state_without_grace() {
         let now = Instant::now();
-        let state = OscInitialState::current(true, false, true, true);
+        let state = OscInitialState::current(true, false, true, true, false);
         let mut tracker = EdgeTracker::with_state(Duration::ZERO, state);
 
         // VRChat's current values match the running recording: not edges.
@@ -673,7 +792,7 @@ mod tests {
         let service = OscService::start_for_restart(
             config,
             tx,
-            OscInitialState::current(true, true, true, false),
+            OscInitialState::current(true, true, true, false, false),
         )
         .unwrap();
         let port = service.local_addr().port();
@@ -913,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn write_back_sends_record_parameter_and_chatbox() {
+    fn write_back_sends_record_parameter() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (tx, _rx) = unbounded();
         let mut config = test_config();
@@ -930,46 +1049,6 @@ mod tests {
         let (addr, args) = message_addr_and_args(receive_packet(&receiver));
         assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
         assert_eq!(args, vec![OscType::Bool(false)]);
-
-        service.chatbox("hello VRChat");
-        let (addr, args) = message_addr_and_args(receive_packet(&receiver));
-        assert_eq!(addr, "/chatbox/input");
-        assert_eq!(
-            args,
-            vec![
-                OscType::String("hello VRChat".into()),
-                OscType::Bool(true),
-                OscType::Bool(false),
-            ]
-        );
-
-        service.shutdown();
-    }
-
-    #[test]
-    fn chatbox_is_silent_when_disabled() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_millis(150)))
-            .unwrap();
-        let (tx, _rx) = unbounded();
-        let mut config = test_config();
-        config.chatbox = false;
-        config.vrchat_input_port = receiver.local_addr().unwrap().port();
-        let service =
-            OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
-
-        service.chatbox("must not be sent");
-        let mut buffer = [0_u8; 512];
-        assert!(
-            receiver.recv_from(&mut buffer).is_err(),
-            "chatbox must stay silent when disabled"
-        );
-
-        // Other write-back still works.
-        service.set_record(true);
-        let (addr, _) = message_addr_and_args(receive_packet(&receiver));
-        assert_eq!(addr, "/avatar/parameters/VRCStreamCam_Record");
 
         service.shutdown();
     }
@@ -988,7 +1067,6 @@ mod tests {
             OscService::start_with_grace_and_source(config, tx, Duration::ZERO, false).unwrap();
 
         service.set_record(true);
-        service.chatbox("must not be sent");
         let mut buffer = [0_u8; 512];
         assert!(receiver.recv_from(&mut buffer).is_err());
 

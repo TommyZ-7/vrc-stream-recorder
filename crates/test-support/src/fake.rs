@@ -140,6 +140,10 @@ impl VideoInput for FakeVideoInput {
         Ok(bin.upcast())
     }
 
+    fn signal_present(&self) -> Result<bool, StartError> {
+        Ok(!self.missing.load(Ordering::SeqCst))
+    }
+
     fn last_new_frame(&self) -> Option<Instant> {
         *self.last_frame.lock().unwrap()
     }
@@ -292,11 +296,10 @@ impl Notifier for FakeNotifier {
     }
 }
 
-/// [`OscSink`] that records record-toggle and chatbox calls.
+/// [`OscSink`] that records record-toggle calls.
 #[derive(Debug, Clone, Default)]
 pub struct FakeOsc {
     record_calls: Arc<Mutex<Vec<bool>>>,
-    chatbox_calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeOsc {
@@ -304,20 +307,11 @@ impl FakeOsc {
     pub fn record_calls(&self) -> Vec<bool> {
         self.record_calls.lock().unwrap().clone()
     }
-
-    /// Chatbox messages passed to [`OscSink::chatbox`], in order.
-    pub fn chatbox_calls(&self) -> Vec<String> {
-        self.chatbox_calls.lock().unwrap().clone()
-    }
 }
 
 impl OscSink for FakeOsc {
     fn set_record(&self, on: bool) {
         self.record_calls.lock().unwrap().push(on);
-    }
-
-    fn chatbox(&self, message: &str) {
-        self.chatbox_calls.lock().unwrap().push(message.to_string());
     }
 }
 
@@ -401,4 +395,20 @@ impl DiskSpace for FakeDisk {
 
 fn gb_to_bytes(gb: f64) -> u64 {
     (gb * GIB) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_present_reflects_the_missing_flag() {
+        let input = FakeVideoInput::new();
+
+        assert_eq!(input.signal_present(), Ok(true));
+
+        input.set_missing(true);
+
+        assert_eq!(input.signal_present(), Ok(false));
+    }
 }

@@ -274,7 +274,7 @@ fn build_controller(
     let deps = ControllerDeps {
         config,
         paths: Box::new(paths),
-        video: Box::new(FakeVideoInput::new()),
+        video: Arc::new(FakeVideoInput::new()),
         vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
         mic_audio: Box::new(FakeAudioInput::new("mic")),
         engine: Box::new(engine.clone()),

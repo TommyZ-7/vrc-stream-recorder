@@ -265,7 +265,7 @@ pub fn partition_effects(effects: Vec<SideEffect>) -> (Vec<SideEffect>, Vec<Side
 
     for effect in effects {
         match effect {
-            SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {
+            SideEffect::Notify(_) | SideEffect::OscRecord(_) => {
                 remote.push(effect);
             }
             _ => local.push(effect),
@@ -394,7 +394,7 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 /// Apply remote effects on a dedicated thread.
 ///
 /// The dispatcher owns shared notifier/OSC handles, so notifications and OSC
-/// record/chatbox writes still happen while eframe blocks the main thread.
+/// record writes still happen while eframe blocks the main thread.
 pub fn spawn_remote_dispatcher(
     effects: Receiver<Vec<SideEffect>>,
     notifier: Option<Arc<dyn Notifier>>,
@@ -456,11 +456,6 @@ pub fn apply_remote_effects(
             SideEffect::OscRecord(on) => {
                 if let Some(service) = &service {
                     service.set_record(on);
-                }
-            }
-            SideEffect::Chatbox(message) => {
-                if let Some(service) = &service {
-                    service.chatbox(&message);
                 }
             }
             other => log::debug!("remote dispatcher ignored a local effect: {other:?}"),
@@ -602,23 +597,48 @@ fn join_bounded(handle: &mut Option<JoinHandle<()>>, timeout: Duration, name: &s
 /// Build the tray model from the controller snapshot and the active locale.
 pub fn tray_model(snapshot: &AppSnapshot, i18n: &I18n) -> TrayModel {
     let labels = localized_tray_labels(i18n);
+    let immediate = snapshot.immediate_mode;
     let mut model = match &snapshot.state {
         State::Recording(session) => {
             let elapsed = Local::now()
                 .signed_duration_since(session.started_at)
                 .num_seconds()
                 .max(0);
-            TrayModel::recording(i18n.t("tray.recording"), format_elapsed(elapsed))
+            let label = if immediate {
+                i18n.t("tray.immediate_recording")
+            } else {
+                i18n.t("tray.recording")
+            };
+            TrayModel::recording(label, format_elapsed(elapsed))
         }
-        State::Error(_) => TrayModel::error(i18n.t("tray.error")),
+        State::Error(_) => {
+            let label = if immediate {
+                i18n.t("tray.immediate_failed")
+            } else {
+                i18n.t("tray.error")
+            };
+            TrayModel::error(label)
+        }
         State::Idle | State::Starting(_) | State::Stopping(_) => {
-            TrayModel::idle(i18n.t("tray.idle"))
+            let label = if immediate {
+                i18n.t("tray.immediate_waiting")
+            } else {
+                i18n.t("tray.idle")
+            };
+            TrayModel::idle(label)
         }
     }
     .with_labels(labels);
 
-    model.can_start = matches!(&snapshot.state, State::Idle | State::Error(_));
-    model.can_stop = snapshot.state.is_recording();
+    if immediate {
+        // Immediate mode owns the recorder; manual Start/Stop are ignored by
+        // the controller regardless of the current signal.
+        model.can_start = false;
+        model.can_stop = false;
+    } else {
+        model.can_start = matches!(&snapshot.state, State::Idle | State::Error(_));
+        model.can_stop = snapshot.state.is_recording();
+    }
 
     if snapshot.pending_update.is_some() {
         model.update_label = Some(i18n.t("tray.update_available").to_owned());
@@ -1037,7 +1057,7 @@ impl Shell {
             match effect {
                 // Remote effects are applied by the dispatcher thread and must
                 // never be replayed on the main thread.
-                SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_) => {
+                SideEffect::Notify(_) | SideEffect::OscRecord(_) => {
                     log::debug!("shell main thread ignored a remote effect: {effect:?}");
                 }
                 SideEffect::ConfigSaved => self.reload_config(),
@@ -1363,6 +1383,7 @@ impl Shell {
             snapshot.audio_mic_enabled,
             snapshot.audio_vrchat_enabled,
             snapshot.audio_vrchat_system_audio,
+            snapshot.immediate_mode,
         )
     }
 
@@ -2075,7 +2096,6 @@ mod tests {
         let effects = vec![
             SideEffect::Notify(Notification::InputLost),
             SideEffect::OscRecord(false),
-            SideEffect::Chatbox("stop".into()),
             SideEffect::ConfigSaved,
             SideEffect::SnapshotChanged,
             SideEffect::Quit,
@@ -2087,7 +2107,6 @@ mod tests {
             vec![
                 SideEffect::Notify(Notification::InputLost),
                 SideEffect::OscRecord(false),
-                SideEffect::Chatbox("stop".into()),
             ]
         );
         assert_eq!(
@@ -2176,7 +2195,6 @@ mod tests {
             enabled: true,
             listen_port: 0,
             vrchat_input_port: receiver.local_addr().unwrap().port(),
-            chatbox: true,
             ..OscConfig::default()
         };
         let service = OscService::start(config, osc_events).unwrap();
@@ -2190,7 +2208,6 @@ mod tests {
             .send(vec![
                 SideEffect::Notify(Notification::InputLost),
                 SideEffect::OscRecord(false),
-                SideEffect::Chatbox("recording stopped".into()),
             ])
             .unwrap();
         drop(remote_tx);
@@ -2198,10 +2215,20 @@ mod tests {
 
         assert_eq!(notifier.notifications(), vec![Notification::InputLost]);
         let mut buffer = [0_u8; 2048];
-        for _ in 0..2 {
-            let (len, _) = receiver.recv_from(&mut buffer).unwrap();
-            assert!(len > 0, "each OSC write must reach the VRChat port");
-        }
+        let (len, _) = receiver
+            .recv_from(&mut buffer)
+            .expect("the OSC write must reach the VRChat port");
+        let packet = &buffer[..len];
+        assert!(
+            packet
+                .windows(b"/avatar/parameters/VRCStreamCam_Record".len())
+                .any(|window| window == b"/avatar/parameters/VRCStreamCam_Record"),
+            "unexpected OSC packet: {packet:?}"
+        );
+        assert!(
+            packet.ends_with(b",F\0\0"),
+            "record=false expected: {packet:?}"
+        );
         if let Some(service) = osc.read().unwrap().clone() {
             service.shutdown();
         }
@@ -2316,7 +2343,6 @@ mod tests {
             enabled: false,
             listen_port,
             vrchat_input_port: receiver.local_addr().unwrap().port(),
-            chatbox: false,
             ..OscConfig::default()
         };
         shell.osc_config = disabled.clone();
@@ -2336,7 +2362,7 @@ mod tests {
 
         // A non-port change must restart the listener on the same concrete
         // port, proving the old listener released it first.
-        enabled.chatbox = true;
+        enabled.record_param = "RestartedRecord".into();
         shell.config.osc = enabled.clone();
         shell.restart_osc_if_changed();
         assert!(shell.current_osc().is_some());
@@ -2345,10 +2371,20 @@ mod tests {
             listen_port,
             "the restarted listener must reuse the configured port"
         );
-        shell.current_osc().unwrap().chatbox("restarted");
+        shell.current_osc().unwrap().set_record(true);
         let mut buffer = [0_u8; 1024];
         let (len, _) = receiver.recv_from(&mut buffer).unwrap();
-        assert!(len > 0, "the restarted service must still send write-back");
+        let packet = &buffer[..len];
+        assert!(
+            packet
+                .windows(b"/avatar/parameters/RestartedRecord".len())
+                .any(|window| window == b"/avatar/parameters/RestartedRecord"),
+            "the restarted service must write the changed record parameter: {packet:?}"
+        );
+        assert!(
+            packet.ends_with(b",T\0\0"),
+            "record=true expected: {packet:?}"
+        );
 
         // A conflicting listen port must leave the previous service running.
         let old_port = shell.current_osc().unwrap().local_addr().port();
@@ -2401,6 +2437,27 @@ mod tests {
     }
 
     #[test]
+    fn osc_initial_state_follows_the_snapshot_including_immediate_mode() {
+        let (osc_tx, _osc_rx) = unbounded();
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Shell::for_test(dir.path(), false).with_osc(None, osc_tx);
+
+        let mut snapshot = recording_snapshot();
+        snapshot.audio_mic_enabled = false;
+        snapshot.audio_vrchat_enabled = false;
+        snapshot.audio_vrchat_system_audio = true;
+        snapshot.immediate_mode = true;
+        *shell.snapshot.write().unwrap() = snapshot;
+
+        let state = shell.osc_initial_state();
+        assert!(state.record);
+        assert!(!state.mic);
+        assert!(!state.vrchat_audio);
+        assert!(state.vrchat_system_audio);
+        assert!(state.immediate_mode);
+    }
+
+    #[test]
     fn disabling_osc_while_recording_clears_the_record_toggle_first() {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
@@ -2411,7 +2468,6 @@ mod tests {
             enabled: true,
             listen_port: 0,
             vrchat_input_port: receiver.local_addr().unwrap().port(),
-            chatbox: false,
             ..OscConfig::default()
         };
         let service =
@@ -2458,7 +2514,6 @@ mod tests {
             enabled: true,
             listen_port,
             vrchat_input_port: 9001,
-            chatbox: false,
             ..OscConfig::default()
         };
         shell.osc_config = shell.config.osc.clone();

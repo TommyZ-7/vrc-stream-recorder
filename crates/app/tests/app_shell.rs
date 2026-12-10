@@ -262,6 +262,55 @@ fn tray_model_localizes_idle_recording_and_error_states() {
 }
 
 #[test]
+fn tray_model_shows_immediate_mode_status_and_disables_manual_controls() {
+    let i18n = I18n::new(Language::En);
+
+    let waiting = tray_model(
+        &AppSnapshot {
+            immediate_mode: true,
+            ..AppSnapshot::default()
+        },
+        &i18n,
+    );
+    assert_eq!(waiting.state, TrayState::Idle);
+    assert_eq!(waiting.state_label, "Waiting for Spout Signal");
+    assert!(
+        !waiting.can_start,
+        "manual start must be disabled in immediate mode"
+    );
+    assert!(
+        !waiting.can_stop,
+        "manual stop must be disabled in immediate mode"
+    );
+
+    let mut immediate_recording = recording_snapshot();
+    immediate_recording.immediate_mode = true;
+    let recording = tray_model(&immediate_recording, &i18n);
+    assert_eq!(recording.state, TrayState::Recording);
+    assert_eq!(recording.state_label, "Immediate Recording");
+    assert!(recording.recording_time.is_some());
+    assert!(!recording.can_start);
+    assert!(!recording.can_stop);
+
+    let failed = tray_model(
+        &AppSnapshot {
+            immediate_mode: true,
+            state: State::Error(ErrorState {
+                kind: ErrorKind::Start,
+                message_key: "error.other",
+                detail: "boom".to_owned(),
+            }),
+            ..AppSnapshot::default()
+        },
+        &i18n,
+    );
+    assert_eq!(failed.state, TrayState::Error);
+    assert_eq!(failed.state_label, "Immediate Start Failed");
+    assert!(!failed.can_start);
+    assert!(!failed.can_stop);
+}
+
+#[test]
 fn tray_model_uses_the_pending_update_label() {
     let i18n = I18n::new(Language::En);
     let snapshot = AppSnapshot {
@@ -333,7 +382,7 @@ fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
     let dir = tempfile::tempdir().unwrap();
     let video = FakeVideoInput::new();
     video.set_missing(true);
-    let controller = startable_controller(Box::new(TinyEngine), Box::new(video), dir.path());
+    let controller = startable_controller(Box::new(TinyEngine), Arc::new(video), dir.path());
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     let (remote_tx, remote_rx) = crossbeam_channel::unbounded();
@@ -369,7 +418,7 @@ fn remote_partition_keeps_osc_and_notifications_off_the_shell_channel() {
                 assert!(
                     !effects.iter().any(|effect| matches!(
                         effect,
-                        SideEffect::Notify(_) | SideEffect::OscRecord(_) | SideEffect::Chatbox(_)
+                        SideEffect::Notify(_) | SideEffect::OscRecord(_)
                     )),
                     "remote effects must not reach the shell channel: {effects:?}"
                 );
@@ -402,7 +451,7 @@ fn blocking_start_publishes_starting_before_completion() {
     };
     let controller = startable_controller(
         Box::new(engine),
-        Box::new(FakeVideoInput::new()),
+        Arc::new(FakeVideoInput::new()),
         dir.path(),
     );
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
@@ -542,7 +591,7 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
     let dir = tempfile::tempdir().unwrap();
     let controller = startable_controller(
         Box::new(PanicEngine),
-        Box::new(FakeVideoInput::new()),
+        Arc::new(FakeVideoInput::new()),
         dir.path(),
     );
     let (command_tx, command_rx) = crossbeam_channel::unbounded();
@@ -603,14 +652,13 @@ fn controller_panic_notifies_osc_and_quits_without_hanging() {
 
 fn startable_controller(
     engine: Box<dyn RecordingEngine>,
-    video: Box<dyn vrc_platform::VideoInput>,
+    video: Arc<dyn vrc_platform::VideoInput>,
     root: &Path,
 ) -> Controller {
     let mut config = Config::default();
     config.output.dir = root.join("out").display().to_string();
     config.output.encoder = EncoderId::X264;
     config.system.disk_threshold_gb = 1;
-    config.osc.chatbox = false;
 
     Controller::new(ControllerDeps {
         config,
@@ -633,7 +681,7 @@ fn test_controller() -> Controller {
         paths: Box::new(FakePaths::new(std::path::PathBuf::from(
             "/tmp/vrc-app-shell-test",
         ))),
-        video: Box::new(FakeVideoInput::new()),
+        video: Arc::new(FakeVideoInput::new()),
         vrchat_audio: Box::new(FakeAudioInput::new("vrchat")),
         mic_audio: Box::new(FakeAudioInput::new("mic")),
         engine: Box::new(TinyEngine),

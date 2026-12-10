@@ -120,7 +120,8 @@ pub struct OscConfig {
     pub vrchat_audio_param: String,
     /// Selects app-only (`false`) or system-wide (`true`) VRChat audio.
     pub vrchat_audio_source_param: String,
-    pub chatbox: bool,
+    /// Toggles immediate Spout recording from a VRChat avatar parameter.
+    pub immediate_mode_param: String,
 }
 
 impl Default for OscConfig {
@@ -133,7 +134,7 @@ impl Default for OscConfig {
             mic_param: "VRCStreamCam_Mic".to_string(),
             vrchat_audio_param: "VRCStreamCam_VRChatAudio".to_string(),
             vrchat_audio_source_param: "VRCStreamCam_SystemAudio".to_string(),
-            chatbox: true,
+            immediate_mode_param: "VRCStreamCam_ImmediateMode".to_string(),
         }
     }
 }
@@ -146,6 +147,9 @@ pub struct SystemConfig {
     pub autostart: bool,
     pub auto_update: bool,
     pub language: Language,
+    /// Automatically starts after a stable Spout2 signal and disables manual
+    /// start/stop while enabled.
+    pub immediate_mode: bool,
 }
 
 impl Default for SystemConfig {
@@ -155,6 +159,7 @@ impl Default for SystemConfig {
             autostart: false,
             auto_update: true,
             language: Language::default(),
+            immediate_mode: false,
         }
     }
 }
@@ -505,6 +510,7 @@ impl Config {
                 "osc.vrchat_audio_source_param",
                 &self.osc.vrchat_audio_source_param,
             ),
+            ("osc.immediate_mode_param", &self.osc.immediate_mode_param),
         ];
 
         for (index, (field, value)) in parameters.iter().enumerate() {
@@ -591,6 +597,8 @@ mod tests {
         c.audio.track_layout = TrackLayout::Three;
         c.osc.record_param = "MyRecord".into();
         c.osc.vrchat_audio_source_param = "MyAudioSource".into();
+        c.osc.immediate_mode_param = "MyImmediateMode".into();
+        c.system.immediate_mode = true;
         let text = c.to_toml().unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded, c);
@@ -682,6 +690,112 @@ mod tests {
                 .any(|e| e.field == "osc.vrchat_audio_source_param"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn immediate_mode_defaults_are_off() {
+        let c = Config::default();
+        assert!(!c.system.immediate_mode);
+        assert_eq!(c.osc.immediate_mode_param, "VRCStreamCam_ImmediateMode");
+    }
+
+    #[test]
+    fn immediate_mode_fields_are_serialized() {
+        let text = Config::default().to_toml().unwrap();
+        assert!(text.contains("immediate_mode = false"), "{text}");
+        assert!(
+            text.contains("immediate_mode_param = \"VRCStreamCam_ImmediateMode\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn legacy_chatbox_key_is_ignored() {
+        for value in ["true", "false"] {
+            let text = Config::default()
+                .to_toml()
+                .unwrap()
+                .replace("[osc]\n", &format!("[osc]\nchatbox = {value}\n"));
+            let loaded: Config = toml::from_str(&text).unwrap();
+
+            assert_eq!(loaded, Config::default(), "chatbox = {value}");
+            assert!(loaded.validate().is_ok(), "chatbox = {value}");
+        }
+    }
+
+    #[test]
+    fn missing_immediate_mode_keys_keep_defaults() {
+        let text = Config::default()
+            .to_toml()
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                !line.starts_with("immediate_mode ") && !line.starts_with("immediate_mode_param")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loaded: Config = toml::from_str(&text).unwrap();
+
+        assert!(!loaded.system.immediate_mode);
+        assert_eq!(
+            loaded.osc.immediate_mode_param,
+            "VRCStreamCam_ImmediateMode"
+        );
+        assert!(loaded.validate().is_ok());
+    }
+
+    #[test]
+    fn duplicate_immediate_mode_param_is_rejected() {
+        let base = Config::default();
+        let existing = [
+            base.osc.record_param,
+            base.osc.mic_param,
+            base.osc.vrchat_audio_param,
+            base.osc.vrchat_audio_source_param,
+        ];
+        for value in existing {
+            let mut c = Config::default();
+            c.osc.immediate_mode_param = value.clone();
+            let errors = c.validate().unwrap_err();
+            assert!(
+                errors.iter().any(|e| {
+                    e.field == "osc.immediate_mode_param" && e.message.contains("must be unique")
+                }),
+                "duplicate `{value}`: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_mode_param_defaults_and_validates() {
+        let default = Config::default();
+        assert_eq!(
+            default.osc.immediate_mode_param,
+            "VRCStreamCam_ImmediateMode"
+        );
+        assert!(default.validate().is_ok());
+
+        let mut c = Config::default();
+        c.osc.immediate_mode_param = "not valid!".into();
+        let errors = c.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.field == "osc.immediate_mode_param"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn existing_parameter_defaults_remain_valid() {
+        let c = Config::default();
+        for param in [
+            &c.osc.record_param,
+            &c.osc.mic_param,
+            &c.osc.vrchat_audio_param,
+            &c.osc.vrchat_audio_source_param,
+        ] {
+            assert!(is_valid_param_name(param), "{param}");
+        }
+        assert!(c.validate().is_ok());
     }
 
     #[test]

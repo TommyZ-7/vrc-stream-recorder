@@ -61,6 +61,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use crossbeam_channel::unbounded;
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
+    use vrc_app::immediate::spawn_signal_watcher;
     use vrc_app::platform_linux;
     use vrc_app::shell::{
         Shell, ShellEvent, spawn_controller_with_remote, spawn_osc_bridge, spawn_signal_bridge,
@@ -70,7 +71,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
     use vrc_ipc::IpcListener;
-    use vrc_osc::OscService;
+    use vrc_osc::{OscInitialState, OscService};
     use vrc_platform::AppPaths;
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_linux::{LinuxNotifier, LinuxPaths, LinuxTray};
@@ -133,12 +134,15 @@ fn run_app(args: AppArgs) -> ExitCode {
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
+    let osc_state = OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start_with_source(
-            config.osc.clone(),
-            osc_tx.clone(),
-            config.audio.vrchat_system_audio,
-        ) {
+        match OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");
@@ -163,6 +167,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     let remote_tx = shell
         .remote_effects_sender()
         .expect("a freshly built shell always owns the remote effects sender");
+    let video = deps.video.clone();
     let controller = Controller::new(deps);
     let ui_context = shell.ui_context_handle();
     let controller_thread = spawn_controller_with_remote(
@@ -181,6 +186,9 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_launched_by_autostart(args.autostart)
         .with_show_settings(args.show_settings);
 
+    // Watch from startup regardless of immediate mode so enabling it can act
+    // on an already-present Spout sender. The handle lives until `run` returns.
+    let _immediate_watcher = spawn_signal_watcher(video, commands_tx.clone());
     let _signal_thread = spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 
     if let Some(err) = osc_startup_error {
@@ -217,6 +225,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use crossbeam_channel::unbounded;
     use vrc_app::commands::Command;
     use vrc_app::controller::Controller;
+    use vrc_app::immediate::spawn_signal_watcher;
     use vrc_app::platform_windows;
     use vrc_app::shell::{
         Shell, ShellEvent, spawn_controller_with_remote, spawn_osc_bridge, tray_model,
@@ -225,7 +234,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     use vrc_core::state::AppSnapshot;
     use vrc_diagnostics::{Diagnostics, init_logging};
     use vrc_ipc::IpcListener;
-    use vrc_osc::OscService;
+    use vrc_osc::{OscInitialState, OscService};
     use vrc_platform::tray::TrayCommand;
     use vrc_platform_windows::{
         WindowsNotifier, WindowsPaths, WindowsTray, ensure_windows_11, show_error_dialog,
@@ -322,12 +331,15 @@ fn run_app(args: AppArgs) -> ExitCode {
 
     let (osc_tx, osc_rx) = unbounded();
     let _osc_bridge = spawn_osc_bridge(osc_rx, commands_tx.clone());
+    let osc_state = OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
     let (osc_service, osc_startup_error) = if config.osc.enabled {
-        match OscService::start_with_source(
-            config.osc.clone(),
-            osc_tx.clone(),
-            config.audio.vrchat_system_audio,
-        ) {
+        match OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
             Ok(service) => (Some(service), None),
             Err(err) => {
                 log::warn!("OSC is unavailable: {err}");
@@ -352,6 +364,7 @@ fn run_app(args: AppArgs) -> ExitCode {
     let remote_tx = shell
         .remote_effects_sender()
         .expect("a freshly built shell always owns the remote effects sender");
+    let video = deps.video.clone();
     let controller = Controller::new(deps);
     let ui_context = shell.ui_context_handle();
     let controller_thread = spawn_controller_with_remote(
@@ -370,6 +383,9 @@ fn run_app(args: AppArgs) -> ExitCode {
         .with_launched_by_autostart(args.autostart)
         .with_show_settings(args.show_settings);
 
+    // Watch from startup regardless of immediate mode so enabling it can act
+    // on an already-present Spout sender. The handle lives until `run` returns.
+    let _immediate_watcher = spawn_signal_watcher(video, commands_tx.clone());
     let _signal_thread =
         platform_windows::spawn_signal_bridge(commands_tx, shell.ui_context_handle());
 

@@ -9,6 +9,9 @@ license.workspace = true
 default = []
 test-source = []
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 vrc-core = { path = "../core" }
 vrc-gstpipe = { path = "../gstpipe" }

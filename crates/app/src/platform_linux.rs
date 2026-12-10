@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use vrc_core::config::Config;
 use vrc_core::encoder::Platform;
@@ -221,17 +222,17 @@ fn describe_mic(devices: &[AudioDevice]) -> Option<String> {
 }
 
 #[cfg(feature = "test-source")]
-fn select_video(test_source: bool) -> Box<dyn VideoInput> {
+fn select_video(test_source: bool) -> Arc<dyn VideoInput> {
     if test_source {
-        Box::new(vrc_platform_linux::TestVideoInput::new())
+        Arc::new(vrc_platform_linux::TestVideoInput::new())
     } else {
-        Box::new(PipeWireVideoInput::new(SystemCommandRunner))
+        Arc::new(PipeWireVideoInput::new(SystemCommandRunner))
     }
 }
 
 #[cfg(not(feature = "test-source"))]
-fn select_video(_test_source: bool) -> Box<dyn VideoInput> {
-    Box::new(PipeWireVideoInput::new(SystemCommandRunner))
+fn select_video(_test_source: bool) -> Arc<dyn VideoInput> {
+    Arc::new(PipeWireVideoInput::new(SystemCommandRunner))
 }
 
 #[cfg(feature = "test-source")]
@@ -276,8 +277,6 @@ pub struct NoopOsc;
 
 impl OscSink for NoopOsc {
     fn set_record(&self, _on: bool) {}
-
-    fn chatbox(&self, _message: &str) {}
 }
 
 /// Live synthetic audio source used by `--test-source`.
