@@ -850,6 +850,10 @@ fn push_loop(
     let mut pipeline_ready = false;
 
     loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+
         let now_ready = appsrc.current_state() >= gst::State::Paused;
         if now_ready != pipeline_ready {
             pipeline_ready = now_ready;
