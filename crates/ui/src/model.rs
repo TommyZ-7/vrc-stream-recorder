@@ -326,6 +326,8 @@ mod tests {
             audio_vrchat_system_audio: false,
             audio_vrchat_enabled: true,
             audio_mic_enabled: true,
+            immediate_mode: false,
+            immediate_signal: false,
         }
     }
 

@@ -236,6 +236,34 @@ impl TestHarness {
             })
             .unwrap_or(false)
     }
+
+    fn with_immediate_mode() -> Self {
+        let mut config = Config::default();
+        config.system.immediate_mode = true;
+        Self::with_config(config)
+    }
+}
+
+fn count_osc_record(effects: &[SideEffect], expected: bool) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, SideEffect::OscRecord(value) if *value == expected))
+        .count()
+}
+
+fn notification_count(effects: &[SideEffect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, SideEffect::Notify(_)))
+        .count()
+}
+
+fn config_with_immediate_mode(enabled: bool) -> Config {
+    let mut config = Config::default();
+    config.output.encoder = EncoderId::X264;
+    config.system.disk_threshold_gb = 1;
+    config.system.immediate_mode = enabled;
+    config
 }
 
 #[test]
@@ -755,4 +783,244 @@ fn invalid_config_is_rejected_and_the_old_config_remains() {
         vec![SideEffect::ConfigSaved, SideEffect::SnapshotChanged]
     );
     assert_eq!(h.controller.snapshot().language, Language::Ja);
+}
+
+#[test]
+fn immediate_mode_ignores_manual_start_and_osc_record() {
+    let mut h = TestHarness::with_immediate_mode();
+
+    assert!(
+        h.controller
+            .handle(Command::Start {
+                origin: StartOrigin::Tray,
+            })
+            .is_empty()
+    );
+    assert!(
+        h.controller
+            .handle(Command::Osc(OscEvent::Record(true)))
+            .is_empty()
+    );
+
+    let snapshot = h.controller.snapshot();
+    assert!(snapshot.immediate_mode);
+    assert!(!snapshot.immediate_signal);
+    assert_eq!(snapshot.state, State::Idle);
+    assert_eq!(h.engine.start_calls(), 0);
+}
+
+#[test]
+fn immediate_signal_starts_once() {
+    let mut h = TestHarness::with_immediate_mode();
+
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert!(h.controller.snapshot().immediate_signal);
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 1);
+
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 0);
+}
+
+#[test]
+fn immediate_signal_latches_failure_until_absence() {
+    let mut h = TestHarness::with_immediate_mode();
+    h.video.set_missing(true);
+
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Error(_)));
+    assert_eq!(notification_count(&effects), 1);
+    assert_eq!(h.engine.start_calls(), 0);
+
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert_eq!(notification_count(&effects), 0);
+    assert_eq!(h.engine.start_calls(), 0);
+
+    h.video.set_missing(false);
+    assert_eq!(
+        h.controller
+            .handle(Command::ImmediateSignal { present: false }),
+        vec![SideEffect::SnapshotChanged]
+    );
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 1);
+}
+
+#[test]
+fn mode_off_on_rearms_latch() {
+    let mut h = TestHarness::with_immediate_mode();
+    h.video.set_missing(true);
+    h.controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Error(_)));
+
+    h.controller
+        .handle(Command::SaveConfig(config_with_immediate_mode(false)));
+    assert!(matches!(h.controller.snapshot().state, State::Error(_)));
+    h.video.set_missing(false);
+
+    let effects = h
+        .controller
+        .handle(Command::SaveConfig(config_with_immediate_mode(true)));
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(count_osc_record(&effects, true), 1);
+}
+
+#[test]
+fn mode_off_while_recording_keeps_file_and_enables_manual_stop() {
+    let mut h = TestHarness::with_immediate_mode();
+    h.controller
+        .handle(Command::ImmediateSignal { present: true });
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("immediate signal did not reach Recording");
+    };
+    let path = session.path;
+
+    let effects = h
+        .controller
+        .handle(Command::SaveConfig(config_with_immediate_mode(false)));
+    assert!(effects.contains(&SideEffect::ConfigSaved));
+    assert_eq!(count_osc_record(&effects, false), 0);
+    let State::Recording(current) = h.controller.snapshot().state else {
+        panic!("saving the config stopped the recording");
+    };
+    assert_eq!(current.path, path);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert!(!h.controller.snapshot().immediate_mode);
+
+    let effects = h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(count_osc_record(&effects, false), 1);
+}
+
+#[test]
+fn mode_on_while_recording_does_not_split() {
+    let mut h = TestHarness::new();
+    h.controller.handle(Command::Start {
+        origin: StartOrigin::Tray,
+    });
+    let State::Recording(session) = h.controller.snapshot().state else {
+        panic!("manual start did not reach Recording");
+    };
+    let path = session.path;
+
+    let effects = h
+        .controller
+        .handle(Command::SaveConfig(config_with_immediate_mode(true)));
+    assert!(effects.contains(&SideEffect::ConfigSaved));
+    assert_eq!(count_osc_record(&effects, true), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+    assert_eq!(h.engine.stop_calls(), 0);
+    let State::Recording(current) = h.controller.snapshot().state else {
+        panic!("enabling immediate mode stopped the recording");
+    };
+    assert_eq!(current.path, path);
+    assert!(h.controller.snapshot().immediate_mode);
+}
+
+#[test]
+fn signal_loss_auto_stops_and_reappearance_restarts() {
+    let mut h = TestHarness::with_immediate_mode();
+    h.controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+
+    h.video.set_last_frame(h.clock.now());
+    h.controller
+        .handle(Command::ImmediateSignal { present: false });
+    h.clock.advance(Duration::from_millis(5_100));
+    let effects = h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::InputLost));
+    assert_eq!(count_osc_record(&effects, false), 1);
+
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.start_calls(), 2);
+    assert_eq!(count_osc_record(&effects, true), 1);
+}
+
+#[test]
+fn manual_stop_ignored_while_on_but_auto_stop_works() {
+    let mut h = TestHarness::with_immediate_mode();
+    h.controller
+        .handle(Command::ImmediateSignal { present: true });
+
+    let effects = h.controller.handle(Command::Stop {
+        origin: StopOrigin::Tray,
+    });
+    assert!(effects.is_empty());
+    assert!(matches!(h.controller.snapshot().state, State::Recording(_)));
+    assert_eq!(h.engine.stop_calls(), 0);
+
+    let effects = h.controller.handle(Command::Osc(OscEvent::Record(false)));
+    assert!(effects.is_empty());
+    assert_eq!(h.engine.stop_calls(), 0);
+
+    h.engine
+        .queue_event(EngineEvent::Error("pipeline failed".into()));
+    let effects = h.controller.handle(Command::Tick);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.last_stop_reason(), Some(StopReason::PipelineError));
+    assert_eq!(notification_count(&effects), 1);
+    assert_eq!(count_osc_record(&effects, false), 1);
+
+    // The automatic stop latches while the signal stays present.
+    let effects = h
+        .controller
+        .handle(Command::ImmediateSignal { present: true });
+    assert_eq!(effects, vec![SideEffect::SnapshotChanged]);
+    assert_eq!(h.engine.start_calls(), 1);
+    assert!(matches!(h.controller.snapshot().state, State::Idle));
+}
+
+#[test]
+fn immediate_signal_publishes_starting_snapshot() {
+    let h = TestHarness::with_immediate_mode();
+
+    let start = h
+        .controller
+        .provisional_snapshot(&Command::ImmediateSignal { present: true })
+        .expect("a present signal in immediate mode must predict a start");
+    assert_eq!(start.state, State::Starting(StartStep::CheckVideo));
+    assert!(start.immediate_mode);
+
+    assert!(
+        h.controller
+            .provisional_snapshot(&Command::Start {
+                origin: StartOrigin::Tray,
+            })
+            .is_none(),
+        "a manual start is ignored in immediate mode"
+    );
+    assert!(
+        h.controller
+            .provisional_snapshot(&Command::ImmediateSignal { present: false })
+            .is_none(),
+        "an absent signal must not predict a start"
+    );
 }
