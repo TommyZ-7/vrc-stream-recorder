@@ -77,6 +77,61 @@ enum Conversion {
     D3d11Download,
 }
 
+/// One element inserted into the conversion chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversionStep {
+    /// Full-range BT.709 source capsfilter. It must stay immediately before
+    /// the first element that converts or downloads the D3D11 texture.
+    SourceCaps,
+    /// GStreamer element factory name.
+    Element(&'static str),
+}
+
+/// Converter chain for a strategy.
+///
+/// The source-side full-range capsfilter is part of the table so the D3D11
+/// download path cannot accidentally omit it.
+fn conversion_steps(conversion: Conversion) -> &'static [ConversionStep] {
+    match conversion {
+        Conversion::Software => &[
+            ConversionStep::Element("videoconvert"),
+            ConversionStep::Element("videoscale"),
+            ConversionStep::Element("videorate"),
+        ],
+        Conversion::Va => &[
+            ConversionStep::Element("vapostproc"),
+            ConversionStep::Element("videorate"),
+        ],
+        Conversion::Nv => &[
+            ConversionStep::Element("videoconvert"),
+            ConversionStep::Element("videoscale"),
+            ConversionStep::Element("videorate"),
+        ],
+        Conversion::Vulkan => &[
+            ConversionStep::Element("videoconvert"),
+            ConversionStep::Element("videoscale"),
+            ConversionStep::Element("videorate"),
+            ConversionStep::Element("vulkanupload"),
+        ],
+        Conversion::D3d11 => &[
+            ConversionStep::SourceCaps,
+            ConversionStep::Element("d3d11convert"),
+        ],
+        Conversion::D3d11Upload => &[
+            ConversionStep::Element("videorate"),
+            ConversionStep::Element("d3d11upload"),
+            ConversionStep::Element("d3d11convert"),
+        ],
+        Conversion::D3d11Download => &[
+            ConversionStep::SourceCaps,
+            ConversionStep::Element("d3d11download"),
+            ConversionStep::Element("videoconvert"),
+            ConversionStep::Element("videoscale"),
+            ConversionStep::Element("videorate"),
+        ],
+    }
+}
+
 /// Build the H.264 video branch around `src`.
 ///
 /// `src` is owned by the returned bin. The bin exposes a ghost `src` pad with
@@ -117,51 +172,15 @@ pub fn build_video_chain(
     elements.push(src);
     elements.push(make_element("queue")?);
 
-    match conversion {
-        Conversion::Software => {
-            elements.push(make_element("videoconvert")?);
-            elements.push(make_element("videoscale")?);
-            elements.push(make_element("videorate")?);
-        }
-        Conversion::Va => {
-            elements.push(make_element("vapostproc")?);
-            elements.push(make_element("videorate")?);
-        }
-        Conversion::Nv => {
-            elements.push(make_element("videoconvert")?);
-            elements.push(make_element("videoscale")?);
-            elements.push(make_element("videorate")?);
-        }
-        Conversion::Vulkan => {
-            elements.push(make_element("videoconvert")?);
-            elements.push(make_element("videoscale")?);
-            elements.push(make_element("videorate")?);
-            if gst::ElementFactory::find("vulkanupload").is_none() {
-                return Err(pipeline_error("vulkanupload is not available"));
-            }
-            elements.push(make_element("vulkanupload")?);
-        }
-        Conversion::D3d11 => {
-            // Pin the full-range BGRA source before the converter. Without
-            // this, the downstream NV12 `range=limited` filter can propagate
-            // upstream and make `d3d11convert` interpret full-range camera
-            // pixels as limited-range samples.
-            elements.push(source_caps_filter()?);
-            elements.push(make_element("d3d11convert")?);
-        }
-        Conversion::D3d11Upload => {
-            // Rate-convert in system memory: `d3d11convert` scales and
-            // color-converts but does not change the frame rate.
-            elements.push(make_element("videorate")?);
-            elements.push(make_element("d3d11upload")?);
-            elements.push(make_element("d3d11convert")?);
-        }
-        Conversion::D3d11Download => {
-            elements.push(make_element("d3d11download")?);
-            elements.push(make_element("videoconvert")?);
-            elements.push(make_element("videoscale")?);
-            elements.push(make_element("videorate")?);
-        }
+    if conversion == Conversion::Vulkan && gst::ElementFactory::find("vulkanupload").is_none() {
+        return Err(pipeline_error("vulkanupload is not available"));
+    }
+
+    for step in conversion_steps(conversion) {
+        elements.push(match step {
+            ConversionStep::SourceCaps => source_caps_filter()?,
+            ConversionStep::Element(factory) => make_element(factory)?,
+        });
     }
 
     let raw_caps_filter = make_element("capsfilter")?;
@@ -647,6 +666,48 @@ mod tests {
 
         assert_eq!(structure.get::<String>("format").unwrap(), "I420");
         assert!(caps.features(0).is_none_or(|features| features.is_empty()));
+    }
+
+    #[test]
+    fn windows_download_path_pins_full_range_before_d3d11download() {
+        use ConversionStep::{Element, SourceCaps};
+
+        assert_eq!(
+            conversion_steps(Conversion::D3d11Download),
+            &[
+                SourceCaps,
+                Element("d3d11download"),
+                Element("videoconvert"),
+                Element("videoscale"),
+                Element("videorate"),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_d3d11_convert_path_still_pins_full_range() {
+        use ConversionStep::{Element, SourceCaps};
+
+        assert_eq!(
+            conversion_steps(Conversion::D3d11),
+            &[SourceCaps, Element("d3d11convert")]
+        );
+    }
+
+    #[test]
+    fn software_and_linux_paths_do_not_add_a_source_capsfilter() {
+        for conversion in [
+            Conversion::Software,
+            Conversion::Va,
+            Conversion::Nv,
+            Conversion::Vulkan,
+            Conversion::D3d11Upload,
+        ] {
+            assert!(
+                !conversion_steps(conversion).contains(&ConversionStep::SourceCaps),
+                "{conversion:?} must not add the Windows D3D11 source caps"
+            );
+        }
     }
 
     #[test]
