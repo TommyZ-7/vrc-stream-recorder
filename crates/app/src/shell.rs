@@ -9,8 +9,6 @@
 //! `ksni` D-Bus callbacks.
 
 use std::any::Any;
-use std::ffi::OsString;
-use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,13 +23,13 @@ use vrc_core::config::{Config, ConfigError, Language, OscConfig};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{AppSnapshot, State};
 use vrc_diagnostics::Diagnostics;
-use vrc_ipc::{IpcListener, IpcMessage};
 use vrc_osc::{OscError, OscEvent, OscInitialState, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
 use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel};
-use vrc_ui::{SharedUiContext, UiAction, UiDeps};
+use vrc_ui::{SharedUiContext, UiAction};
 
+pub use crate::args::{AppArgs, AppArgsError, ApplyUpdateArgs};
 use crate::commands::{Command, StartOrigin, StopOrigin};
 use crate::controller::{Controller, SideEffect};
 
@@ -74,159 +72,6 @@ const OSC_RETRY_INITIAL: Duration = Duration::from_secs(1);
 
 /// Maximum retry delay for a persistent OSC bind failure.
 const OSC_RETRY_MAX: Duration = Duration::from_secs(30);
-
-/// Startup flags accepted by the application binary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AppArgs {
-    /// Launched by the desktop autostart entry.
-    pub autostart: bool,
-    /// Print the GStreamer environment report and exit.
-    pub check: bool,
-    /// Open the settings window even when a config file already exists.
-    pub show_settings: bool,
-    /// Use the synthetic test video and audio sources.
-    pub test_source: bool,
-    /// Echo diagnostics to stderr. `GST_DEBUG` is left untouched.
-    pub debug: bool,
-    /// Portable-update helper mode, started by the previous application.
-    pub apply_update: Option<ApplyUpdateArgs>,
-}
-
-/// Arguments for the detached portable-update helper.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ApplyUpdateArgs {
-    /// Downloaded tar.gz archive.
-    pub archive: PathBuf,
-    /// Portable installation root to replace.
-    pub target: PathBuf,
-    /// Process ID the helper must wait for before touching the files.
-    pub wait_pid: u32,
-}
-
-impl AppArgs {
-    /// Parse command-line arguments, skipping the program name.
-    ///
-    /// Unknown arguments are rejected instead of silently ignored so a typo in
-    /// a desktop entry is visible. `--help` and `-h` return
-    /// [`AppArgsError::Help`].
-    pub fn parse_from<I, S>(args: I) -> Result<AppArgs, AppArgsError>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<OsString>,
-    {
-        let mut parsed = AppArgs::default();
-        let mut args = args.into_iter().skip(1);
-
-        while let Some(raw) = args.next() {
-            let raw = raw.into();
-            let Some(arg) = raw.to_str() else {
-                return Err(AppArgsError::UnknownArgument(
-                    raw.to_string_lossy().into_owned(),
-                ));
-            };
-
-            match arg {
-                "--autostart" => parsed.autostart = true,
-                "--check" => parsed.check = true,
-                "--show-settings" => parsed.show_settings = true,
-                "--test-source" => parsed.test_source = true,
-                "--debug" => parsed.debug = true,
-                "--apply-update" => {
-                    parsed.apply_update = Some(ApplyUpdateArgs {
-                        archive: PathBuf::from(next_value(&mut args, arg)?),
-                        ..ApplyUpdateArgs::default()
-                    });
-                }
-                "--target" => {
-                    let update = parsed
-                        .apply_update
-                        .as_mut()
-                        .ok_or_else(|| AppArgsError::MissingOption("--apply-update".to_owned()))?;
-                    update.target = PathBuf::from(next_value(&mut args, arg)?);
-                }
-                "--wait-pid" => {
-                    let update = parsed
-                        .apply_update
-                        .as_mut()
-                        .ok_or_else(|| AppArgsError::MissingOption("--apply-update".to_owned()))?;
-                    let value = next_value(&mut args, arg)?;
-                    update.wait_pid = value
-                        .parse()
-                        .map_err(|_| AppArgsError::InvalidValue(arg.to_owned(), value))?;
-                }
-                "--help" | "-h" => return Err(AppArgsError::Help),
-                other => return Err(AppArgsError::UnknownArgument(other.to_owned())),
-            }
-        }
-
-        if let Some(update) = &parsed.apply_update {
-            if update.archive.as_os_str().is_empty() {
-                return Err(AppArgsError::MissingOption("--apply-update".to_owned()));
-            }
-            if update.target.as_os_str().is_empty() {
-                return Err(AppArgsError::MissingOption("--target".to_owned()));
-            }
-            if update.wait_pid == 0 {
-                return Err(AppArgsError::MissingOption("--wait-pid".to_owned()));
-            }
-        }
-
-        Ok(parsed)
-    }
-
-    /// Usage text shown for `--help` and invalid arguments.
-    pub fn usage() -> &'static str {
-        "Usage: vrc-stream-recorder [--autostart] [--check] [--show-settings] [--test-source] [--debug]\n\
-         \n\
-         Options:\n\
-         \x20 --autostart     Started by the desktop autostart entry (never opens settings)\n\
-         \x20 --check         Print the GStreamer environment report and exit\n\
-         \x20 --show-settings Open the settings window at startup\n\
-         \x20 --test-source   Use synthetic video and audio sources (test-source builds)\n\
-         \x20 --debug         Echo diagnostics to stderr\n\
-         \x20 -h, --help      Print this help"
-    }
-}
-
-/// Read the value following an option.
-fn next_value<I, S>(args: &mut I, option: &str) -> Result<String, AppArgsError>
-where
-    I: Iterator<Item = S>,
-    S: Into<OsString>,
-{
-    args.next()
-        .map(Into::into)
-        .and_then(|value| value.to_str().map(str::to_owned))
-        .ok_or_else(|| AppArgsError::MissingOption(option.to_owned()))
-}
-
-/// Why [`AppArgs::parse_from`] rejected the command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppArgsError {
-    /// An argument outside the documented flag set.
-    UnknownArgument(String),
-    /// An option was missing its value.
-    MissingOption(String),
-    /// An option had a value of the wrong type.
-    InvalidValue(String, String),
-    /// `--help` or `-h` was requested.
-    Help,
-}
-
-impl fmt::Display for AppArgsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AppArgsError::UnknownArgument(arg) => write!(f, "unknown argument: {arg}"),
-            AppArgsError::MissingOption(option) => write!(f, "missing value for {option}"),
-            AppArgsError::InvalidValue(option, value) => {
-                write!(f, "invalid value for {option}: {value}")
-            }
-            AppArgsError::Help => write!(f, "help requested"),
-        }
-    }
-}
-
-impl std::error::Error for AppArgsError {}
 
 /// Message sent from the controller worker thread to the shell.
 // The brief fixes `Snapshot(AppSnapshot)`; boxing it would make every consumer
@@ -521,7 +366,7 @@ pub fn map_tray_command(command: TrayCommand) -> Command {
 /// window is open. The watcher reads the shared snapshot and locale directly
 /// and applies coalesced model updates to a `Send + Sync` tray backend, so the
 /// tray never goes stale and a burst of snapshots cannot grow a queue.
-fn spawn_tray_watcher(
+pub(crate) fn spawn_tray_watcher(
     tray: Arc<dyn TrayBackend>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     i18n: Arc<RwLock<I18n>>,
@@ -698,7 +543,6 @@ type AutostartFn = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 pub struct Shell {
     config: Config,
     paths: Box<dyn AppPaths>,
-    ipc: Option<IpcListener>,
     commands: Sender<Command>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     tray: Option<Arc<dyn TrayBackend>>,
@@ -719,6 +563,7 @@ pub struct Shell {
     save_requested: Arc<AtomicBool>,
     ui_context: SharedUiContext,
     diagnostics: Arc<Diagnostics>,
+    #[allow(dead_code)]
     ui_actions: Sender<UiAction>,
     ui_actions_rx: Option<Receiver<UiAction>>,
     tray_bridge: Option<JoinHandle<()>>,
@@ -741,7 +586,6 @@ impl Shell {
     pub fn new(
         config: Config,
         paths: Box<dyn AppPaths>,
-        ipc: Option<IpcListener>,
         commands: Sender<Command>,
         snapshot: Arc<RwLock<AppSnapshot>>,
         tray_rx: Receiver<TrayCommand>,
@@ -756,7 +600,6 @@ impl Shell {
         Shell {
             config,
             paths,
-            ipc,
             commands,
             snapshot,
             tray: None,
@@ -820,7 +663,6 @@ impl Shell {
         let shell = Shell {
             config,
             paths,
-            ipc: None,
             commands,
             snapshot: Arc::new(RwLock::new(AppSnapshot::default())),
             tray: None,
@@ -1019,9 +861,6 @@ impl Shell {
             ));
         }
         let _ = spawn_tick(self.commands.clone());
-        if let Some(ipc) = self.ipc.take() {
-            let _ = spawn_ipc_listener(ipc, self.commands.clone(), self.focus_requested.clone());
-        }
     }
 
     fn event_loop(&mut self) {
@@ -1076,6 +915,7 @@ impl Shell {
                     self.quit = true;
                     return;
                 }
+                SideEffect::ConfigSaveFinished { .. } => {}
             }
         }
     }
@@ -1128,21 +968,9 @@ impl Shell {
     }
 
     fn open_settings(&mut self) {
-        let deps = UiDeps {
-            snapshot: self.snapshot.clone(),
-            actions: self.ui_actions.clone(),
-            i18n: self.i18n.clone(),
-            focus_requested: self.focus_requested.clone(),
-            context: self.ui_context.clone(),
-            diagnostics: self.diagnostics.clone(),
-        };
-
-        log::info!("opening the settings window");
-        if let Err(err) = vrc_ui::run_settings_with_config(deps, self.config.clone()) {
-            log::warn!("settings window failed: {err}");
-        }
-
+        log::warn!("legacy shell does not launch the settings window; use the GUI process");
         self.finish_settings_window();
+        log::info!("settings window close handling finished");
     }
 
     /// Apply the post-window save wait, config reload, and queued effects.
@@ -1191,6 +1019,7 @@ impl Shell {
     /// thread. Reloading before the acknowledgement would read the old file,
     /// so queued snapshots and effects are applied while waiting.
     fn await_config_save_ack(&mut self) {
+        log::info!("settings window close: waiting for config save acknowledgement");
         match await_config_saved(&self.effects_rx, CONFIG_SAVE_TIMEOUT) {
             ConfigSaveWait::Acknowledged(events) => {
                 self.apply_shell_events(events);
@@ -1708,7 +1537,7 @@ fn spawn_ui_action_bridge(
                 UiAction::ApplyUpdate => Command::ApplyUpdate,
                 UiAction::OpenFolder => Command::OpenOutputFolder,
                 // eframe closes the window itself.
-                UiAction::Close => continue,
+                UiAction::Close | UiAction::Reconnect => continue,
             };
 
             if is_save {
@@ -1798,38 +1627,6 @@ fn spawn_tick(commands: Sender<Command>) -> JoinHandle<()> {
             thread::sleep(TICK_INTERVAL);
             if commands.send(Command::Tick).is_err() {
                 break;
-            }
-        }
-    })
-}
-
-/// Poll the single-instance listener and ask the controller to show settings.
-fn spawn_ipc_listener(
-    ipc: IpcListener,
-    commands: Sender<Command>,
-    focus_requested: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut last_forwarded = None;
-
-        loop {
-            match ipc.recv_blocking(Duration::from_millis(250)) {
-                Ok(Some(IpcMessage::ShowSettings)) => {
-                    let now = Instant::now();
-                    if !should_forward_show(last_forwarded, now) {
-                        continue;
-                    }
-                    last_forwarded = Some(now);
-                    focus_requested.store(true, Ordering::SeqCst);
-                    if commands.send(Command::ShowSettings).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    log::warn!("single-instance listener failed: {err}");
-                    thread::sleep(Duration::from_millis(100));
-                }
             }
         }
     })
@@ -2656,7 +2453,7 @@ mod tests {
         *snapshot.write().unwrap() = AppSnapshot {
             state: State::Error(vrc_core::state::ErrorState {
                 kind: vrc_core::state::ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()

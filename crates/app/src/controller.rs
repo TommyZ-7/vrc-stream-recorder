@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vrc_core::config::{Config, Language};
+use vrc_core::config::{Config, ConfigFieldError, Language};
 use vrc_core::encoder::Platform;
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::i18n::I18n;
@@ -70,7 +70,29 @@ pub struct ControllerDeps {
     pub update: Option<Box<dyn UpdateBackend>>,
 }
 
+/// Input accepted by the controller worker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControllerInput {
+    /// Legacy/local command path (tray, OSC, signals, tests).
+    Command(Command),
+    /// Validated save request arriving from the settings GUI over IPC.
+    SaveConfig { request_id: u64, config: Config },
+}
+
+/// Explicit outcome of one settings-GUI save request.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum SaveConfigOutcome {
+    /// Config was validated, written atomically, and applied.
+    Saved(Config),
+    /// Validation rejected the submitted config; nothing was written.
+    Rejected(Vec<ConfigFieldError>),
+    /// Atomic write failed; the previous config remains active.
+    WriteFailed(String),
+}
+
 /// Something the app shell must do after handling a command.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum SideEffect {
     /// Show a desktop notification.
@@ -88,6 +110,11 @@ pub enum SideEffect {
     OpenFolder(PathBuf),
     /// Stop the event loop and exit the application.
     Quit,
+    /// Reply to an IPC save request after the daemon reloads its copies.
+    ConfigSaveFinished {
+        request_id: u64,
+        outcome: SaveConfigOutcome,
+    },
 }
 
 /// Synchronous controller driving the recorder state machine.
@@ -170,6 +197,25 @@ impl Controller {
 
     /// Handle one command and return the effects the app shell must apply.
     pub fn handle(&mut self, cmd: Command) -> Vec<SideEffect> {
+        self.handle_input(ControllerInput::Command(cmd))
+    }
+
+    /// Handle either a local command or an IPC config save request.
+    pub fn handle_input(&mut self, input: ControllerInput) -> Vec<SideEffect> {
+        match input {
+            ControllerInput::Command(cmd) => self.handle_command(cmd),
+            ControllerInput::SaveConfig { request_id, config } => {
+                let (outcome, mut effects) = self.save_config_transaction(config);
+                effects.push(SideEffect::ConfigSaveFinished {
+                    request_id,
+                    outcome,
+                });
+                effects
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: Command) -> Vec<SideEffect> {
         match cmd {
             Command::Start { origin } => self.start(origin),
             Command::Stop { origin } => self.stop(origin),
@@ -587,7 +633,7 @@ impl Controller {
         log::warn!("recording start failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Start,
-            message_key: err.message_key(),
+            message_key: err.message_key().to_string(),
             detail: detail.clone(),
         };
         self.last_error = Some(error.clone());
@@ -686,7 +732,7 @@ impl Controller {
         log::error!("recording finalization failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Finalize,
-            message_key: err.message_key(),
+            message_key: err.message_key().to_string(),
             detail: detail.clone(),
         };
         self.last_error = Some(error.clone());
@@ -948,52 +994,69 @@ impl Controller {
     }
 
     fn save_config(&mut self, config: Config) -> Vec<SideEffect> {
-        match config.validate() {
-            Ok(()) => {
-                let path = self.paths.config_dir().join("config.toml");
-                if let Err(err) = config.save_atomic(&path) {
-                    log::warn!("config save failed: {err}");
-                    return vec![SideEffect::Notify(Notification::Other(format!(
-                        "{}: {err}",
-                        self.localized("notify.save_failed")
-                    )))];
-                }
-
-                log::info!("config saved: {}", path.display());
-                let immediate_mode_before = self.config.system.immediate_mode;
-                let auto_update_changed =
-                    self.config.system.auto_update != config.system.auto_update;
-                self.config = config;
-                if auto_update_changed {
-                    self.reconfigure_update_schedule();
-                }
-                if !immediate_mode_before && self.immediate_mode_enabled() {
-                    log::info!("immediate mode enabled: start latch re-armed");
-                    self.immediate_latched = false;
-                }
-
-                let mut effects = vec![SideEffect::ConfigSaved];
-                let start_effects = self.try_immediate_start();
-                let start_changed_snapshot = start_effects.contains(&SideEffect::SnapshotChanged);
-                effects.extend(start_effects);
-                if !start_changed_snapshot {
-                    effects.push(SideEffect::SnapshotChanged);
-                }
-                effects
-            }
-            Err(errors) => {
+        let (outcome, effects) = self.save_config_transaction(config);
+        match outcome {
+            SaveConfigOutcome::Saved(_) => effects,
+            SaveConfigOutcome::Rejected(errors) => {
                 let detail = errors
                     .iter()
                     .map(|error| format!("{}: {}", error.field, error.message))
                     .collect::<Vec<_>>()
                     .join("; ");
-                log::warn!("config rejected: {detail}");
                 vec![SideEffect::Notify(Notification::Other(format!(
                     "{}: {detail}",
                     self.localized("notify.invalid_config")
                 )))]
             }
+            SaveConfigOutcome::WriteFailed(message) => {
+                vec![SideEffect::Notify(Notification::Other(format!(
+                    "{}: {message}",
+                    self.localized("notify.save_failed")
+                )))]
+            }
         }
+    }
+
+    /// Validate, atomically persist, and apply a config while returning an
+    /// explicit outcome shared by legacy commands and IPC saves.
+    fn save_config_transaction(&mut self, config: Config) -> (SaveConfigOutcome, Vec<SideEffect>) {
+        if let Err(errors) = config.validate() {
+            let detail = errors
+                .iter()
+                .map(|error| format!("{}: {}", error.field, error.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            log::warn!("config rejected: {detail}");
+            return (SaveConfigOutcome::Rejected(errors), Vec::new());
+        }
+
+        let path = self.paths.config_dir().join("config.toml");
+        if let Err(err) = config.save_atomic(&path) {
+            log::warn!("config save failed: {err}");
+            return (SaveConfigOutcome::WriteFailed(err.to_string()), Vec::new());
+        }
+
+        log::info!("config saved: {}", path.display());
+        let immediate_mode_before = self.config.system.immediate_mode;
+        let auto_update_changed = self.config.system.auto_update != config.system.auto_update;
+        self.config = config;
+        let saved = self.config.clone();
+        if auto_update_changed {
+            self.reconfigure_update_schedule();
+        }
+        if !immediate_mode_before && self.immediate_mode_enabled() {
+            log::info!("immediate mode enabled: start latch re-armed");
+            self.immediate_latched = false;
+        }
+
+        let mut effects = vec![SideEffect::ConfigSaved];
+        let start_effects = self.try_immediate_start();
+        let start_changed_snapshot = start_effects.contains(&SideEffect::SnapshotChanged);
+        effects.extend(start_effects);
+        if !start_changed_snapshot {
+            effects.push(SideEffect::SnapshotChanged);
+        }
+        (SaveConfigOutcome::Saved(saved), effects)
     }
 
     /// Start an update check on the updater worker.

@@ -5,16 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+default-run = "vrc-stream-recorder"
 
 [[bin]]
 name = "vrc-stream-recorder"
 path = "src/main.rs"
+
+[[bin]]
+name = "vrc-gui-stub"
+path = "src/bin/vrc_gui_stub.rs"
+required-features = ["test-source"]
 
 [features]
 default = []
 test-source = [
     "vrc-platform-linux/test-source",
     "vrc-platform-windows/test-source",
+    "vrc-ipc/test-endpoint-scope",
     "dep:gstreamer",
 ]
 
@@ -31,10 +38,13 @@ chrono.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 semver.workspace = true
+serde_json.workspace = true
 sys-locale.workspace = true
+thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 flate2.workspace = true
+libc = "0.2"
 gstreamer = { workspace = true, optional = true }
 signal-hook = "0.3"
 tar.workspace = true
@@ -46,6 +56,5 @@ vrc-platform-windows = { path = "../platform-windows" }
 
 [dev-dependencies]
 eframe.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 vrc-test-support = { path = "../test-support" }

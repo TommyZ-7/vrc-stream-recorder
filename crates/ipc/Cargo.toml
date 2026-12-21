@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-endpoint-scope = []
+
 [dependencies]
+vrc-core = { path = "../core" }
+crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -15,9 +20,9 @@ thiserror.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+fs2.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-crossbeam-channel.workspace = true
 log.workspace = true
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }

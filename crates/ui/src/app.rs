@@ -10,29 +10,25 @@ use chrono::Local;
 use crossbeam_channel::Sender;
 use eframe::egui;
 use vrc_core::config::{
-    BitrateMode, ColorRange, Config, EncoderId, Fps, Language, ResolutionCap, TrackLayout,
+    BitrateMode, ColorRange, EncoderId, Fps, Language, ResolutionCap, TrackLayout,
 };
 use vrc_core::i18n::I18n;
-use vrc_core::state::AppSnapshot;
-use vrc_diagnostics::Diagnostics;
 
 use crate::model::{Field, SettingsModel, UiAction};
+use crate::state::{ConnectionState, SharedGuiState};
 use crate::theme;
 
 const WINDOW_TITLE: &str = "VRC Stream Recorder";
 const NOTO_SANS_JP: &str = "noto_sans_jp";
 
-/// Shared handles between the application shell and the settings window.
+/// Shared handles between the GUI process session and the settings window.
 #[derive(Clone)]
 pub struct UiDeps {
-    pub snapshot: Arc<RwLock<AppSnapshot>>,
+    pub state: SharedGuiState,
     pub actions: Sender<UiAction>,
     pub i18n: Arc<RwLock<I18n>>,
     pub focus_requested: Arc<AtomicBool>,
     pub context: crate::SharedUiContext,
-    /// Shared diagnostics ring buffer. Task 24 builds this alongside its
-    /// logger installation and passes the same handle here.
-    pub diagnostics: Arc<Diagnostics>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,34 +49,12 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
-    /// Create the window with [`Config::default`].
-    ///
-    /// **Important:** this fixed constructor cannot see the shell's loaded
-    /// configuration. Task 24 must call [`SettingsApp::new_with_config`] (or
-    /// [`run_settings_with_config`]) so opening and saving the window does not
-    /// replace the user's settings with defaults.
+    /// Create the window from the GUI process's local state cache.
     pub fn new(cc: &eframe::CreationContext<'_>, deps: UiDeps) -> SettingsApp {
-        Self::with_context(&cc.egui_ctx, deps, Config::default(), false)
+        Self::with_context(&cc.egui_ctx, deps)
     }
 
-    /// Create the window with an explicit configuration draft.
-    ///
-    /// This is the constructor the application shell should use via
-    /// [`run_settings_with_config`].
-    pub fn new_with_config(
-        cc: &eframe::CreationContext<'_>,
-        deps: UiDeps,
-        config: Config,
-    ) -> SettingsApp {
-        Self::with_context(&cc.egui_ctx, deps, config, true)
-    }
-
-    fn with_context(
-        ctx: &egui::Context,
-        deps: UiDeps,
-        config: Config,
-        apply_language: bool,
-    ) -> SettingsApp {
+    fn with_context(ctx: &egui::Context, deps: UiDeps) -> SettingsApp {
         install_fonts(ctx);
         theme::apply(ctx);
 
@@ -89,22 +63,14 @@ impl SettingsApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx.clone());
 
-        let snapshot = deps
-            .snapshot
+        let state = deps
+            .state
             .read()
-            .map(|snapshot| snapshot.clone())
+            .map(|state| state.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        if apply_language {
-            let language =
-                Language::resolve(config.system.language, sys_locale::get_locale().as_deref());
-            deps.i18n
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .set_language(language);
-        }
-
-        let mut model = SettingsModel::new(config, snapshot.state.is_recording());
-        model.set_snapshot(&snapshot);
+        let mut model =
+            SettingsModel::new(state.config.clone(), state.snapshot.state.is_recording());
+        model.apply_gui_state(&state);
 
         SettingsApp {
             deps,
@@ -122,15 +88,14 @@ impl SettingsApp {
         self.model.is_pipeline_field_enabled(field)
     }
 
-    fn refresh_snapshot(&mut self) {
-        let snapshot = self
+    fn refresh_state(&mut self) {
+        let state = self
             .deps
-            .snapshot
+            .state
             .read()
-            .map(|snapshot| snapshot.clone())
+            .map(|state| state.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        self.model.set_snapshot(&snapshot);
-        self.model.set_diagnostics(self.deps.diagnostics.snapshot());
+        self.model.apply_gui_state(&state);
     }
 
     fn header(&mut self, ctx: &egui::Context, i18n: &I18n) {
@@ -177,15 +142,60 @@ impl SettingsApp {
                         .small(),
                 );
             }
+            self.connection_banner(ui, i18n);
             ui.add_space(4.0);
         });
+    }
+
+    fn connection_banner(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        match &self.model.connection {
+            ConnectionState::Connecting => {
+                ui.label(
+                    egui::RichText::new(i18n.t("settings.connection.connecting"))
+                        .color(theme::WARNING),
+                );
+            }
+            ConnectionState::Disconnected { reason } => {
+                let reason = reason.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            i18n.tf("settings.connection.disconnected", &[("reason", &reason)]),
+                        )
+                        .color(theme::ERROR),
+                    );
+                    if ui.button(i18n.t("settings.connection.reconnect")).clicked() {
+                        self.send(UiAction::Reconnect);
+                    }
+                });
+            }
+            ConnectionState::Connected { .. } => {}
+        }
+        if let Some(error) = &self.model.operation_error {
+            ui.label(
+                egui::RichText::new(
+                    i18n.tf("settings.operation.failed", &[("detail", error.as_str())]),
+                )
+                .color(theme::ERROR),
+            );
+        }
     }
 
     fn footer(&mut self, ctx: &egui::Context, i18n: &I18n) {
         egui::TopBottomPanel::bottom("settings_footer").show(ctx, |ui| {
             ui.add_space(4.0);
+            if let Some(error) = &self.model.save_error {
+                ui.label(
+                    egui::RichText::new(
+                        i18n.tf("settings.save.failed", &[("detail", error.as_str())]),
+                    )
+                    .color(theme::ERROR),
+                );
+            } else if self.model.save_pending() {
+                ui.label(egui::RichText::new(i18n.t("settings.save.pending")).weak());
+            }
             ui.horizontal(|ui| {
-                if self.model.can_save() {
+                if self.model.can_save() && !self.model.save_pending() {
                     ui.label(egui::RichText::new(i18n.t("settings.unsaved")).weak());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -194,11 +204,9 @@ impl SettingsApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     let actions = self.deps.actions.clone();
+                    let can_save = self.model.can_save() && !self.model.save_pending();
                     if ui
-                        .add_enabled(
-                            self.model.can_save(),
-                            egui::Button::new(i18n.t("settings.save")),
-                        )
+                        .add_enabled(can_save, egui::Button::new(i18n.t("settings.save")))
                         .clicked()
                     {
                         self.model.save(&actions);
@@ -267,6 +275,7 @@ impl SettingsApp {
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 let enabled = self.field_enabled(Field::OutputDir);
+                let connected = self.model.is_connected();
                 ui.label(i18n.t("settings.output.dir"));
                 ui.horizontal(|ui| {
                     ui.add_enabled(
@@ -275,7 +284,13 @@ impl SettingsApp {
                             .desired_width(320.0)
                             .hint_text(i18n.t("settings.output.dir_hint")),
                     );
-                    if ui.button(i18n.t("settings.output.open_folder")).clicked() {
+                    if ui
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(i18n.t("settings.output.open_folder")),
+                        )
+                        .clicked()
+                    {
                         self.send(UiAction::OpenFolder);
                     }
                 });
@@ -564,6 +579,7 @@ impl SettingsApp {
     }
 
     fn system_tab(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let connected = self.model.is_connected();
         egui::Grid::new("settings_system_grid")
             .num_columns(2)
             .spacing([16.0, 8.0])
@@ -617,7 +633,10 @@ impl SettingsApp {
                 ui.label(i18n.t("settings.diagnostics.update"));
                 ui.horizontal(|ui| {
                     if ui
-                        .button(i18n.t("settings.diagnostics.check_update"))
+                        .add_enabled(
+                            connected,
+                            egui::Button::new(i18n.t("settings.diagnostics.check_update")),
+                        )
                         .clicked()
                     {
                         self.send(UiAction::CheckUpdate);
@@ -628,7 +647,10 @@ impl SettingsApp {
                             &[("version", &version)],
                         ));
                         if ui
-                            .button(i18n.t("settings.diagnostics.apply_update"))
+                            .add_enabled(
+                                connected,
+                                egui::Button::new(i18n.t("settings.diagnostics.apply_update")),
+                            )
                             .clicked()
                         {
                             self.send(UiAction::ApplyUpdate);
@@ -662,6 +684,7 @@ impl SettingsApp {
     }
 
     fn diagnostics_tab(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let connected = self.model.is_connected();
         ui.label(egui::RichText::new(i18n.t("settings.diagnostics.resolved_path")).strong());
         egui::Grid::new("settings_diagnostics_grid")
             .num_columns(2)
@@ -726,7 +749,10 @@ impl SettingsApp {
         ui.label(egui::RichText::new(i18n.t("settings.diagnostics.update")).strong());
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(i18n.t("settings.diagnostics.check_update"))
+                .add_enabled(
+                    connected,
+                    egui::Button::new(i18n.t("settings.diagnostics.check_update")),
+                )
                 .clicked()
             {
                 self.send(UiAction::CheckUpdate);
@@ -737,7 +763,10 @@ impl SettingsApp {
                     &[("version", &version)],
                 ));
                 if ui
-                    .button(i18n.t("settings.diagnostics.apply_update"))
+                    .add_enabled(
+                        connected,
+                        egui::Button::new(i18n.t("settings.diagnostics.apply_update")),
+                    )
                     .clicked()
                 {
                     self.send(UiAction::ApplyUpdate);
@@ -748,10 +777,21 @@ impl SettingsApp {
 
     fn draw(&mut self, ctx: &egui::Context) {
         if self.deps.focus_requested.swap(false, Ordering::AcqRel) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        self.refresh_snapshot();
+        self.refresh_state();
+        if self
+            .deps
+            .state
+            .read()
+            .map(|state| state.closing)
+            .unwrap_or(false)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.model.validate();
 
         let i18n = self.deps.i18n.clone();
@@ -787,19 +827,8 @@ impl eframe::App for SettingsApp {
     }
 }
 
-/// Open the settings window with [`Config::default`].
-///
-/// **Important:** this fixed entry point cannot see the shell's loaded
-/// configuration. Task 24 must call [`run_settings_with_config`]; using this
-/// function would show defaults and could overwrite the real config on save.
-pub fn run_settings(deps: UiDeps) -> Result<(), eframe::Error> {
-    run_settings_with_config(deps, Config::default())
-}
-
-/// Open the settings window with an explicit configuration draft.
-///
-/// This is the preferred entry point for the application shell (Task 24).
-pub fn run_settings_with_config(deps: UiDeps, config: Config) -> Result<(), eframe::Error> {
+/// Open the settings window from the GUI process's local state cache.
+pub fn run_settings_window(deps: UiDeps) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 700.0])
@@ -811,7 +840,7 @@ pub fn run_settings_with_config(deps: UiDeps, config: Config) -> Result<(), efra
     eframe::run_native(
         WINDOW_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(SettingsApp::new_with_config(cc, deps, config)))),
+        Box::new(move |cc| Ok(Box::new(SettingsApp::new(cc, deps)))),
     )
 }
 
@@ -903,28 +932,25 @@ fn format_elapsed(total_seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, RwLock};
 
     use chrono::Local;
     use crossbeam_channel::unbounded;
     use eframe::egui;
-    use log::Level;
     use vrc_core::config::{Config, Fps, Language};
     use vrc_core::i18n::I18n;
     use vrc_core::plan::RecordingPlan;
     use vrc_core::state::{AppSnapshot, RecordingSession, ResolvedPath, State};
-    use vrc_diagnostics::Diagnostics;
 
     use super::{SettingsApp, Tab, UiAction, UiDeps, format_elapsed, install_fonts};
+    use crate::state::{ConnectionState, GuiState, SaveStatus};
 
     fn test_deps() -> (UiDeps, crossbeam_channel::Receiver<UiAction>) {
         let (actions, receiver) = unbounded();
-        let diagnostics = Arc::new(Diagnostics::new(16));
-        diagnostics.push(Level::Info, "test", "settings diagnostics line");
-        let deps = UiDeps {
-            snapshot: Arc::new(RwLock::new(AppSnapshot {
+        let state = Arc::new(RwLock::new(GuiState {
+            snapshot: AppSnapshot {
                 resolved: Some(ResolvedPath {
                     video: "pipewiresrc".into(),
                     convert: "vapostproc".into(),
@@ -934,14 +960,39 @@ mod tests {
                 }),
                 pending_update: Some("0.2.0".into()),
                 ..AppSnapshot::default()
-            })),
+            },
+            config: Config::default(),
+            config_revision: 0,
+            config_epoch: 1,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 1 },
+            save_status: SaveStatus::Idle,
+            operation_error: None,
+            diagnostics_text: "settings diagnostics line".into(),
+            closing: false,
+        }));
+        let deps = UiDeps {
+            state,
             actions,
             i18n: Arc::new(RwLock::new(I18n::new(Language::En))),
             focus_requested: Arc::new(AtomicBool::new(false)),
             context: Arc::new(Mutex::new(None)),
-            diagnostics,
         };
         (deps, receiver)
+    }
+
+    fn app_with_config_and_snapshot(
+        ctx: &egui::Context,
+        deps: UiDeps,
+        config: Config,
+        snapshot: AppSnapshot,
+    ) -> SettingsApp {
+        {
+            let mut state = deps.state.write().unwrap();
+            state.config = config;
+            state.snapshot = snapshot;
+        }
+        SettingsApp::with_context(ctx, deps)
     }
 
     fn recording_snapshot() -> AppSnapshot {
@@ -949,7 +1000,7 @@ mod tests {
         let plan = RecordingPlan::from_config(&config, Local::now(), Path::new("/tmp/vrc-ui-test"));
         AppSnapshot {
             state: State::Recording(RecordingSession {
-                path: std::path::PathBuf::from("/tmp/vrc-ui-test/out.mp4"),
+                path: PathBuf::from("/tmp/vrc-ui-test/out.mp4"),
                 started_at: Local::now(),
                 plan,
                 resolved: ResolvedPath {
@@ -998,12 +1049,67 @@ mod tests {
     }
 
     #[test]
+    fn close_button_emits_viewport_close_command() {
+        let ctx = egui::Context::default();
+        let (deps, actions) = test_deps();
+        let mut app = SettingsApp::with_context(&ctx, deps);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+
+        let pos = egui::pos2(863.0, 677.0);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "clicking Close must request the native window to close: {commands:?}"
+        );
+        assert!(matches!(actions.try_recv(), Ok(UiAction::Close)));
+        assert!(
+            actions.try_recv().is_err(),
+            "Close must remain a local action with no extra controller action"
+        );
+    }
+
+    #[test]
     fn every_tab_renders_headlessly_in_japanese() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
+        deps.i18n
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_language(Language::Ja);
         let mut config = Config::default();
         config.system.language = Language::Ja;
-        let mut app = SettingsApp::with_context(&ctx, deps, config, true);
+        let mut app = app_with_config_and_snapshot(&ctx, deps, config, AppSnapshot::default());
 
         for tab in [
             Tab::Output,
@@ -1030,7 +1136,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        let mut app = SettingsApp::with_context(&ctx, deps);
         assert_eq!(
             app.model.draft.osc.vrchat_audio_source_param,
             "VRCStreamCam_SystemAudio"
@@ -1055,7 +1161,8 @@ mod tests {
         let (deps, _actions) = test_deps();
         let mut config = Config::default();
         config.osc.immediate_mode_param = "CustomImmediate".into();
-        let mut app = SettingsApp::with_context(&ctx, deps, config.clone(), true);
+        let mut app =
+            app_with_config_and_snapshot(&ctx, deps, config.clone(), AppSnapshot::default());
 
         app.tab = Tab::Osc;
         let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
@@ -1068,15 +1175,12 @@ mod tests {
     fn immediate_mode_snapshot_renders_the_waiting_state_and_disables_manual_controls() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        *deps
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = AppSnapshot {
+        let snapshot = AppSnapshot {
             immediate_mode: true,
             immediate_signal: false,
             ..AppSnapshot::default()
         };
-        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        let mut app = app_with_config_and_snapshot(&ctx, deps, Config::default(), snapshot);
 
         assert!(app.model.immediate_mode);
         assert!(!app.model.immediate_signal);
@@ -1098,8 +1202,13 @@ mod tests {
         config.output.dir = "/tmp/vrc-ui-custom-output".into();
         config.osc.listen_port = 9101;
         config.system.language = Language::Ja;
+        deps.i18n
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_language(Language::Ja);
 
-        let mut app = SettingsApp::with_context(&ctx, deps, config.clone(), true);
+        let mut app =
+            app_with_config_and_snapshot(&ctx, deps, config.clone(), AppSnapshot::default());
         assert_eq!(app.model.draft, config);
         assert_eq!(
             app.deps
@@ -1108,7 +1217,7 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .language(),
             Language::Ja,
-            "the supplied config's language must reach the shared I18n"
+            "the shared i18n language must not be overwritten by rendering"
         );
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
@@ -1127,7 +1236,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_language(Language::Ja);
 
-        let app = SettingsApp::with_context(&ctx, deps, Config::default(), false);
+        let app = SettingsApp::with_context(&ctx, deps);
 
         assert_eq!(app.model.draft, Config::default());
         assert_eq!(
@@ -1137,15 +1246,15 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .language(),
             Language::Ja,
-            "the default-config path must not overwrite the shell's language"
+            "construction must not overwrite the shared language"
         );
     }
 
     #[test]
-    fn diagnostics_ring_buffer_is_loaded_into_the_model() {
+    fn diagnostics_text_is_loaded_into_the_model() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        let mut app = SettingsApp::with_context(&ctx, deps);
 
         app.tab = Tab::Diagnostics;
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
@@ -1163,7 +1272,7 @@ mod tests {
         let (deps, _actions) = test_deps();
         let mut config = Config::default();
         config.system.language = Language::En;
-        let mut app = SettingsApp::with_context(&ctx, deps, config, true);
+        let mut app = app_with_config_and_snapshot(&ctx, deps, config, AppSnapshot::default());
 
         app.pending_language = Some(Language::Ja);
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
@@ -1182,11 +1291,8 @@ mod tests {
     fn recording_state_renders_output_and_audio_with_elapsed_header() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        *deps
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = recording_snapshot();
-        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        let mut app =
+            app_with_config_and_snapshot(&ctx, deps, Config::default(), recording_snapshot());
 
         for tab in [Tab::Output, Tab::Audio] {
             app.tab = tab;
@@ -1196,5 +1302,68 @@ mod tests {
 
         assert!(app.model.recording);
         assert!(app.model.started_at.is_some());
+    }
+
+    #[test]
+    fn disconnected_and_save_banners_render_and_close_still_works() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        {
+            let mut state = deps.state.write().unwrap();
+            state.connection = ConnectionState::Disconnected {
+                reason: "daemon not running".into(),
+            };
+            state.save_status = SaveStatus::Failed {
+                message: "disk full".into(),
+            };
+        }
+        let mut app = SettingsApp::with_context(&ctx, deps);
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        assert!(!output.shapes.is_empty());
+        assert!(!app.model.can_start());
+        assert!(!app.model.can_save());
+        assert_eq!(app.model.save_error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn focus_request_restores_and_focuses_window() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        deps.focus_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut app = SettingsApp::with_context(&ctx, deps);
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+    }
+
+    #[test]
+    fn closing_state_requests_window_close() {
+        let ctx = egui::Context::default();
+        let (deps, _actions) = test_deps();
+        deps.state.write().unwrap().closing = true;
+        let mut app = SettingsApp::with_context(&ctx, deps);
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::Close));
+    }
+
+    #[test]
+    fn connection_and_save_banner_locale_keys_exist() {
+        for language in [Language::En, Language::Ja] {
+            let i18n = I18n::new(language);
+            for key in [
+                "settings.connection.connecting",
+                "settings.connection.disconnected",
+                "settings.connection.reconnect",
+                "settings.save.pending",
+                "settings.save.failed",
+                "settings.operation.failed",
+            ] {
+                assert_ne!(i18n.t(key), key, "{key} is missing for {language:?}");
+            }
+        }
     }
 }

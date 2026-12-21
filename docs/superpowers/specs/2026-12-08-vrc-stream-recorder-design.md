@@ -73,6 +73,10 @@ VRChat の Stream Camera 映像（Spout2）と VRChat 音声・マイク音声�
 
 ### 4.1 プロセス / スレッド
 
+> **注記（2026-12-21）**: 以下の単一プロセス構成は歴史的経緯として残す。プロセス所有権は
+> `docs/superpowers/specs/2026-12-21-daemon-gui-separation-design.md` により、
+> 録画デーモンと設定 GUI の別プロセス構成へ置き換えられた。
+
 ```
 main thread
   └─ app shell event loop

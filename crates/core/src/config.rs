@@ -312,16 +312,16 @@ pub enum Language {
 }
 
 /// A single validation failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigFieldError {
-    pub field: &'static str,
+    pub field: String,
     pub message: String,
 }
 
 impl ConfigFieldError {
-    fn new(field: &'static str, message: impl Into<String>) -> Self {
+    fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            field,
+            field: field.into(),
             message: message.into(),
         }
     }
@@ -516,7 +516,7 @@ impl Config {
         for (index, (field, value)) in parameters.iter().enumerate() {
             if !is_valid_param_name(value) {
                 errors.push(ConfigFieldError::new(
-                    field,
+                    *field,
                     "parameter name must match [A-Za-z0-9_]+",
                 ));
             }
@@ -525,7 +525,7 @@ impl Config {
                 .any(|(_, previous)| *previous == *value)
             {
                 errors.push(ConfigFieldError::new(
-                    field,
+                    *field,
                     format!("parameter names must be unique (duplicate `{value}`)"),
                 ));
             }

@@ -13,4 +13,3 @@ sys-locale.workspace = true
 chrono.workspace = true
 log.workspace = true
 vrc-core = { path = "../core" }
-vrc-diagnostics = { path = "../diagnostics" }

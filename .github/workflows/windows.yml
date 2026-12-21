@@ -113,6 +113,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "vrc-app test-source build did not compile: $LASTEXITCODE"
           }
+      - name: Test daemon/GUI process isolation
+        shell: pwsh
+        run: |
+          $pluginDir = Join-Path $PWD 'target\debug'
+          $env:GST_PLUGIN_PATH = $pluginDir
+          $env:GST_PLUGIN_PATH_1_0 = $pluginDir
+          cargo test --locked -p vrc-app --features test-source --test process_split -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "vrc-app process_split tests failed: $LASTEXITCODE"
+          }
       - name: Run app Windows platform checks
         shell: pwsh
         run: |

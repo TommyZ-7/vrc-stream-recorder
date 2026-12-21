@@ -148,6 +148,13 @@
 "settings.system.language.ja" = "日本語"
 "settings.system.language.en" = "English"
 
+"settings.connection.connecting" = "Connecting to the recording daemon..."
+"settings.connection.disconnected" = "Cannot connect to the recording daemon: {reason}"
+"settings.connection.reconnect" = "Reconnect"
+"settings.save.pending" = "Saving settings..."
+"settings.save.failed" = "Could not save settings: {detail}"
+"settings.operation.failed" = "Operation failed: {detail}"
+
 "settings.diagnostics.state" = "State"
 "settings.diagnostics.resolved_path" = "Resolved pipeline"
 "settings.diagnostics.video" = "Video source"

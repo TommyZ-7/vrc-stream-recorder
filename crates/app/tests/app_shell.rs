@@ -106,7 +106,7 @@ fn parses_the_portable_update_helper_arguments() {
         update.target,
         std::path::PathBuf::from("/opt/VRCStreamRecorder")
     );
-    assert_eq!(update.wait_pid, 4242);
+    assert_eq!(update.wait_pids, vec![4242]);
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn tray_model_localizes_idle_recording_and_error_states() {
         &AppSnapshot {
             state: State::Error(ErrorState {
                 kind: ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()
@@ -297,7 +297,7 @@ fn tray_model_shows_immediate_mode_status_and_disables_manual_controls() {
             immediate_mode: true,
             state: State::Error(ErrorState {
                 kind: ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()

@@ -4275,6 +4275,7 @@ dependencies = [
  "eframe",
  "flate2",
  "gstreamer",
+ "libc",
  "log",
  "semver",
  "serde_json",
@@ -4282,6 +4283,7 @@ dependencies = [
  "sys-locale",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
  "vrc-core",
  "vrc-diagnostics",
  "vrc-gstpipe",
@@ -4335,12 +4337,14 @@ name = "vrc-ipc"
 version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
+ "fs2",
  "libc",
  "log",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "vrc-core",
  "windows 0.61.3",
 ]
 
@@ -4432,7 +4436,6 @@ dependencies = [
  "log",
  "sys-locale",
  "vrc-core",
- "vrc-diagnostics",
 ]
 
 [[package]]

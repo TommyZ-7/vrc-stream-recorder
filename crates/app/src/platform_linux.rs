@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use vrc_core::config::Config;
 use vrc_core::encoder::Platform;
@@ -18,8 +18,8 @@ use vrc_platform::audio::{
 use vrc_platform::audio::{AudioProbe, AudioSourceConfig, AudioSourceSpec};
 use vrc_platform::video::{VideoInput, VideoNode};
 use vrc_platform_linux::{
-    AudioDevice, LinuxAutostart, LinuxMicInput, LinuxPaths, LinuxVrchatInput, PipeWireVideoInput,
-    SystemCommandRunner,
+    AudioDevice, LinuxAutostart, LinuxMicInput, LinuxNotifier, LinuxPaths, LinuxTray,
+    LinuxVrchatInput, PipeWireVideoInput, SystemCommandRunner,
 };
 
 use crate::controller::ControllerDeps;
@@ -33,13 +33,28 @@ pub fn build_platform(
     config: Config,
     test_source: bool,
 ) -> Result<ControllerDeps, StartError> {
+    build_platform_with_registry(
+        paths,
+        config,
+        test_source,
+        crate::update::GuiRegistry::default(),
+    )
+}
+
+/// Build controller dependencies bound to the daemon's GUI PID registry.
+pub fn build_platform_with_registry(
+    paths: LinuxPaths,
+    config: Config,
+    test_source: bool,
+    gui_registry: crate::update::GuiRegistry,
+) -> Result<ControllerDeps, StartError> {
     if test_source && !cfg!(feature = "test-source") {
         return Err(StartError::Other(
             "--test-source requires a build with the `test-source` feature".to_owned(),
         ));
     }
 
-    let update = crate::update::platform_backend(paths.cache_dir());
+    let update = crate::update::platform_backend_with_registry(paths.cache_dir(), gui_registry);
 
     Ok(ControllerDeps {
         config,
@@ -53,6 +68,178 @@ pub fn build_platform(
         clock: Box::new(SystemClock),
         disk: Box::new(RealDiskSpace),
         update,
+    })
+}
+
+/// Run the headless recording daemon on Linux.
+pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+
+    let diagnostics = Arc::new(vrc_diagnostics::Diagnostics::new(2000));
+    if let Err(err) = vrc_diagnostics::init_logging(diagnostics.clone(), args.debug) {
+        eprintln!("failed to install the diagnostics logger: {err}");
+    }
+    if let Err(err) = vrc_gstpipe::init() {
+        eprintln!("GStreamer initialization failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    log::info!(
+        "GStreamer {} initialized (build API 1.24)",
+        vrc_gstpipe::runtime_version()
+    );
+
+    let paths = LinuxPaths::from_env();
+    let (config, config_error) = Config::load_or_default(&paths.config_file());
+    if let Some(err) = config_error {
+        log::warn!("failed to load config, using defaults: {err}");
+    }
+
+    if let Err(err) = crate::process::ensure_runtime_dir(&paths.runtime_dir()) {
+        log::warn!("failed to prepare the runtime directory: {err}");
+    }
+    let endpoint = vrc_ipc::daemon_endpoint(&paths.runtime_dir());
+    let listener = match vrc_ipc::FrameListener::bind(&endpoint) {
+        Ok(listener) => Some(listener),
+        Err(vrc_ipc::IpcError::AlreadyRunning) => return ExitCode::SUCCESS,
+        Err(err) => {
+            log::error!("daemon IPC listener unavailable: {err}");
+            eprintln!("daemon IPC listener unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let gui_registry = crate::update::GuiRegistry::new();
+    let deps = match build_platform_with_registry(
+        paths.clone(),
+        config.clone(),
+        args.test_source,
+        gui_registry.clone(),
+    ) {
+        Ok(deps) => deps,
+        Err(err) => {
+            eprintln!("failed to initialize the recording platform: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let language = vrc_core::config::Language::resolve(
+        config.system.language,
+        sys_locale::get_locale().as_deref(),
+    );
+    let i18n = Arc::new(RwLock::new(vrc_core::i18n::I18n::new(language)));
+
+    let (osc_tx, osc_rx) = crossbeam_channel::unbounded();
+    let osc_state = vrc_osc::OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
+    let (osc_service, osc_startup_error) = if config.osc.enabled {
+        match vrc_osc::OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
+            Ok(service) => (Some(service), None),
+            Err(err) => {
+                log::warn!("OSC is unavailable: {err}");
+                (None, Some(err))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+    let initial_model = {
+        let snapshot = vrc_core::state::AppSnapshot::default();
+        let i18n = i18n.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::shell::tray_model(&snapshot, &i18n)
+    };
+    let tray: Option<Box<dyn vrc_platform::tray::TrayBackend>> =
+        match LinuxTray::new(Arc::new(std::sync::Mutex::new(initial_model)), tray_tx) {
+            Ok(tray) => Some(Box::new(tray)),
+            Err(err) => {
+                log::warn!("system tray unavailable: {err}");
+                None
+            }
+        };
+
+    let notifier: Arc<dyn Notifier> = Arc::new(LinuxNotifier::new(i18n.clone()));
+    let autostart_manager = autostart(paths.clone());
+    let autostart_callback: crate::daemon::runtime::AutostartFn = Box::new(move |enabled| {
+        autostart_manager
+            .set(enabled)
+            .map_err(|err| err.to_string())
+    });
+
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder"));
+    let settings_launcher: Arc<dyn crate::daemon::SettingsLauncher> = Arc::new(
+        crate::daemon::settings_launcher::ProcessSettingsLauncher::new(exe, paths.runtime_dir()),
+    );
+    let parts = crate::daemon::DaemonParts {
+        controller_deps: deps,
+        paths: Box::new(paths),
+        diagnostics,
+        i18n,
+        tray,
+        tray_rx,
+        notifier: Some(notifier),
+        autostart: Some(autostart_callback),
+        settings_launcher,
+        listener,
+        osc_service,
+        osc_tx,
+        osc_rx,
+        osc_startup_error,
+        install_signal_handlers: true,
+        gui_registry,
+    };
+    crate::daemon::run(parts)
+}
+
+/// Run the settings GUI process on Linux.
+pub fn run_gui(args: crate::args::GuiArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+    let paths = LinuxPaths::from_env();
+    crate::gui::launcher::run_settings_process(&args, Arc::new(paths))
+}
+
+/// Run the no-role launch logic on Linux.
+pub fn run_launcher(args: crate::args::LauncherArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+    let paths = LinuxPaths::from_env();
+    crate::gui::launcher::run_launcher(&args, Arc::new(paths))
+}
+
+/// Forward SIGTERM/SIGINT to the controller as a graceful Quit command.
+pub fn spawn_daemon_signal_bridge(
+    commands: crossbeam_channel::Sender<crate::commands::Command>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut signals = match signal_hook::iterator::Signals::new([
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+        ]) {
+            Ok(signals) => signals,
+            Err(err) => {
+                log::warn!("failed to install termination signal handlers: {err}");
+                return;
+            }
+        };
+        for signal in signals.forever() {
+            log::info!("received signal {signal}; finalizing and quitting");
+            if commands.send(crate::commands::Command::Quit).is_err() {
+                break;
+            }
+        }
     })
 }
 

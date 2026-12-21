@@ -105,17 +105,24 @@ function Assert-SilentRelaunchEntry {
     if (($runLines -join "`n") -match 'skipifsilent') {
         throw 'installer.iss [Run] still uses skipifsilent; silent updates would not relaunch'
     }
-    $silent = $runLines | Where-Object {
+    $silent = @($runLines | Where-Object {
         $_ -match 'vrc-stream-recorder\.exe' -and $_ -match 'WizardSilent' -and $_ -match 'nowait'
-    }
-    if (-not $silent) {
+    })
+    if ($silent.Count -eq 0) {
         throw 'installer.iss has no nowait silent relaunch entry'
     }
-    $interactive = $runLines | Where-Object {
-        $_ -match 'not WizardSilent' -and $_ -match 'postinstall'
+    if (($silent -join "`n") -notmatch '--autostart') {
+        throw 'installer.iss silent relaunch must start the daemon only with --autostart'
     }
-    if (-not $interactive) {
+    $interactive = @($runLines | Where-Object {
+        $_ -match 'not WizardSilent' -and $_ -match 'postinstall'
+    })
+    if ($interactive.Count -eq 0) {
         throw 'installer.iss has no interactive launch entry'
+    }
+    $installerText = Get-Content -LiteralPath $script -Raw
+    if ($installerText -notmatch '--show-settings') {
+        throw 'installer.iss Settings shortcut must keep --show-settings'
     }
 }
 
@@ -233,6 +240,13 @@ try {
         throw "silent install launched $($apps.Count) application instances"
     }
     $launchedApp = $apps[0]
+    $cimProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($launchedApp.Id)" -ErrorAction SilentlyContinue
+    if (-not $cimProcess -or $cimProcess.CommandLine -notmatch '--autostart') {
+        throw "installed autostart process is not the daemon-only --autostart process: $($cimProcess.CommandLine)"
+    }
+    if ($launchedApp.MainWindowHandle -ne [IntPtr]::Zero) {
+        throw '--autostart opened a settings window; autostart must start the daemon only'
+    }
     Start-Sleep -Seconds 5
     if (-not (Get-Process -Id $launchedApp.Id -ErrorAction SilentlyContinue)) {
         throw 'the application launched by the installer exited during startup'
