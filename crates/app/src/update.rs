@@ -12,7 +12,9 @@
 //! results from `Command::Tick`, so a slow mirror or installer can never block
 //! Stop, Quit, or recording maintenance.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +26,68 @@ use vrc_updater::{
     UpdateApplier, UpdateClient, UpdateError, UpdateInfo, UpdateTarget, WindowsInstallerApplier,
     default_trusted_keys, portable_install_dir,
 };
+
+/// Connected settings-GUI process IDs shared with the updater.
+///
+/// The daemon registers each accepted GUI PID on connect and removes it on
+/// disconnect. Update helpers wait for both the daemon and these GUI PIDs
+/// before relaunching the new version.
+#[derive(Debug, Clone, Default)]
+pub struct GuiRegistry {
+    pids: Arc<Mutex<BTreeMap<u32, usize>>>,
+}
+
+impl GuiRegistry {
+    /// Create an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register one connected GUI process.
+    pub fn register(&self, pid: u32) {
+        let mut pids = self
+            .pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pids.entry(pid).or_insert(0) += 1;
+    }
+
+    /// Remove one disconnected GUI process.
+    pub fn unregister(&self, pid: u32) {
+        let mut pids = self
+            .pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = pids.get_mut(&pid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pids.remove(&pid);
+            }
+        }
+    }
+
+    /// Snapshot of currently connected GUI PIDs in deterministic order.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u32> {
+        self.pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+}
+
+/// Build the wait list for relaunch: daemon PID plus registered GUI PIDs.
+#[must_use]
+pub fn relaunch_wait_pids(daemon_pid: u32, gui: &GuiRegistry) -> Vec<u32> {
+    let mut pids = gui.snapshot();
+    pids.push(daemon_pid);
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
 
 /// File in the config directory holding the last successful check time.
 pub const UPDATE_STATE_FILE: &str = "update-state";
@@ -171,6 +235,7 @@ pub struct ClientUpdateBackend {
     runner: Box<dyn CommandRunner>,
     download_dir: PathBuf,
     removes_installer: bool,
+    gui_registry: GuiRegistry,
 }
 
 impl ClientUpdateBackend {
@@ -179,6 +244,7 @@ impl ClientUpdateBackend {
         cache_dir: PathBuf,
         executable: PathBuf,
         target: UpdateTarget,
+        gui_registry: GuiRegistry,
     ) -> Result<Self, UpdateError> {
         let client = UpdateClient::with_ureq(
             repository(),
@@ -209,6 +275,7 @@ impl ClientUpdateBackend {
             runner: Box::new(SystemCommandRunner),
             download_dir: cache_dir.join("updates"),
             removes_installer,
+            gui_registry,
         })
     }
 }
@@ -225,7 +292,9 @@ impl UpdateBackend for ClientUpdateBackend {
     }
 
     fn apply(&mut self, info: &UpdateInfo, installer: &Path) -> Result<(), UpdateError> {
-        self.applier.apply(info, installer, self.runner.as_mut())
+        let wait_pids = relaunch_wait_pids(std::process::id(), &self.gui_registry);
+        self.applier
+            .apply(info, installer, self.runner.as_mut(), &wait_pids)
     }
 
     fn removes_installer_on_success(&self) -> bool {
@@ -236,9 +305,18 @@ impl UpdateBackend for ClientUpdateBackend {
 /// Build the backend for the running executable, if this build can update.
 #[must_use]
 pub fn platform_backend(cache_dir: PathBuf) -> Option<Box<dyn UpdateBackend>> {
+    platform_backend_with_registry(cache_dir, GuiRegistry::default())
+}
+
+/// Build the update backend bound to the daemon's connected-GUI registry.
+#[must_use]
+pub fn platform_backend_with_registry(
+    cache_dir: PathBuf,
+    gui_registry: GuiRegistry,
+) -> Option<Box<dyn UpdateBackend>> {
     let executable = std::env::current_exe().ok()?;
     let target = current_update_target();
-    match ClientUpdateBackend::new(cache_dir, executable, target) {
+    match ClientUpdateBackend::new(cache_dir, executable, target, gui_registry) {
         Ok(backend) => Some(Box::new(backend)),
         Err(err) => {
             log::warn!("update backend unavailable: {err}");
@@ -441,6 +519,21 @@ fn asset_file_name(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_registry_tracks_and_deduplicates_wait_pids() {
+        let registry = GuiRegistry::new();
+        registry.register(3002);
+        registry.register(3001);
+        registry.register(3002);
+        assert_eq!(registry.snapshot(), vec![3001, 3002]);
+        assert_eq!(relaunch_wait_pids(100, &registry), vec![100, 3001, 3002]);
+        registry.unregister(3002);
+        assert_eq!(registry.snapshot(), vec![3001, 3002]);
+        registry.unregister(3002);
+        assert_eq!(registry.snapshot(), vec![3001]);
+        assert_eq!(relaunch_wait_pids(100, &registry), vec![100, 3001]);
+    }
 
     #[test]
     fn windows_target_never_uses_linux_markers() {

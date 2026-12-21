@@ -7,8 +7,9 @@
 #   - resolves the binary and bundled gstspout2.dll
 #   - runs `--check`
 #   - starts spout2-test-sender.exe (unless -SkipSender or -TestSource)
-#   - starts the app, triggers recording through a real OSC UDP datagram,
-#     records for -Seconds, stops it, and waits for finalization
+#   - starts the app with --autostart (daemon only, no settings window),
+#     triggers recording through a real OSC UDP datagram, records for -Seconds,
+#     stops it, and waits for finalization
 #   - ffprobes the newest VRChat_*.mp4 for H.264 High 1920x1080 60/1 and
 #     AAC 48 kHz stereo (unless -SkipAudioCheck)
 #   - checks the --debug log for the AMF encoder (unless -AllowSoftwareEncoder)
@@ -287,6 +288,9 @@ try {
     if ($TestSource) {
         $appArgs += '--test-source'
     }
+    # --autostart runs the recording daemon in this process. With no-role
+    # launcher semantics the daemon would detach and this PID would exit, so
+    # acceptance uses --autostart directly to own and observe the daemon.
     $appProcess = Start-Process -FilePath $app -ArgumentList $appArgs -PassThru `
         -RedirectStandardOutput $logOut -RedirectStandardError $logErr
     Start-Sleep -Seconds 3
@@ -371,11 +375,15 @@ try {
     Write-Host 'MANUAL CHECKS STILL REQUIRED (not verified by this script):'
     Write-Host '  - tray left click opens settings; right-click menu start/stop/folder/quit'
     Write-Host '  - start/stop/failure balloons are visible'
-    Write-Host '  - a second launch focuses the running instance'
-    Write-Host '  - autostart survives logout/login'
+    Write-Host '  - closing the settings window during recording leaves daemon/tray/OSC running'
+    Write-Host '  - killing/hanging the settings GUI does not stop the daemon recording'
+    Write-Host '  - tray Quit stops/finalizes the MP4 before the daemon exits'
+    Write-Host '  - a second launch focuses the running settings window (no duplicate window)'
+    Write-Host '  - autostart starts the daemon only and survives logout/login'
     Write-Host '  - staged folder or installed app starts after SmartScreen "More info" -> "Run"'
     Write-Host '  - release SHA256SUMS and latest.json.sig verify'
     Write-Host '  - auto-update check, confirmation, apply; NOT during recording'
+    Write-Host '  - update with settings GUI open (and stalled GUI bound) closes the GUI and restarts through launcher semantics'
     Write-Host '  - real VRChat camera and audio path, if a test sender was used'
     exit 0
 }
@@ -390,6 +398,8 @@ catch {
     exit 1
 }
 finally {
+    # $appProcess is the recording daemon (--autostart), never a GUI window.
+    # The recording was already finalized above; stop the remaining daemon.
     if ($appProcess -and -not $appProcess.HasExited) {
         try { Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue } catch { }
     }

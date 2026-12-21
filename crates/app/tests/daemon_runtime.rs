@@ -24,12 +24,57 @@ use vrc_ipc::{
     ClientKind, ClientRequest, CommandError, CommandOutcome, DaemonCommand, FrameConnection,
     FrameListener, PROTOCOL_VERSION, ServerFrame, StateFrame, daemon_endpoint,
 };
+use semver::Version;
+use vrc_app::update::{GuiRegistry, UpdateBackend};
 use vrc_osc::OscEvent;
 use vrc_platform::tray::TrayCommand;
 use vrc_platform::audio::Notification;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
 };
+use vrc_updater::{UpdateAsset, UpdateError, UpdateInfo};
+
+#[derive(Clone, Default)]
+struct TestUpdateBackend {
+    inner: Arc<Mutex<TestUpdateState>>,
+}
+
+#[derive(Default)]
+struct TestUpdateState {
+    check_calls: usize,
+    apply_calls: usize,
+    available: bool,
+}
+
+fn available_update() -> UpdateInfo {
+    UpdateInfo {
+        version: Version::new(0, 9, 0),
+        notes: std::collections::BTreeMap::new(),
+        asset: UpdateAsset {
+            url: "https://example/update".to_owned(),
+            sha256: "00".repeat(32),
+            size: 1,
+        },
+        manifest_bytes: b"{}".to_vec(),
+    }
+}
+
+impl UpdateBackend for TestUpdateBackend {
+    fn check(&mut self) -> Result<Option<UpdateInfo>, UpdateError> {
+        let mut state = self.inner.lock().unwrap();
+        state.check_calls += 1;
+        Ok(state.available.then(available_update))
+    }
+
+    fn download(&mut self, _info: &UpdateInfo) -> Result<PathBuf, UpdateError> {
+        Ok(PathBuf::from("/tmp/vrc-test-update"))
+    }
+
+    fn apply(&mut self, _info: &UpdateInfo, _installer: &Path) -> Result<(), UpdateError> {
+        self.inner.lock().unwrap().apply_calls += 1;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Default)]
 struct EngineState {
@@ -140,6 +185,7 @@ struct Harness {
     notifier: FakeNotifier,
     engine: FakeEngine,
     i18n: Arc<RwLock<I18n>>,
+    gui_registry: GuiRegistry,
     config: Config,
 }
 
@@ -149,6 +195,18 @@ impl Harness {
     }
 
     fn with_launcher(launcher: Arc<dyn SettingsLauncher>, write_config: bool) -> Self {
+        Self::build(launcher, write_config, None)
+    }
+
+    fn with_update_backend(backend: Box<dyn UpdateBackend>) -> Self {
+        Self::build(placeholder_settings_launcher(), true, Some(backend))
+    }
+
+    fn build(
+        launcher: Arc<dyn SettingsLauncher>,
+        write_config: bool,
+        update: Option<Box<dyn UpdateBackend>>,
+    ) -> Self {
         vrc_gstpipe::init().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -184,6 +242,7 @@ impl Harness {
         let engine = FakeEngine::default();
         let video = FakeVideoInput::new();
 
+        let gui_registry = GuiRegistry::new();
         let deps = vrc_app::controller::ControllerDeps {
             config: config.clone(),
             paths: Box::new(FakePaths::new(root.clone())),
@@ -195,7 +254,7 @@ impl Harness {
             osc: Box::new(FakeOsc::default()),
             clock: Box::new(FakeClock::new(Instant::now())),
             disk: Box::new(FakeDisk::with_gb(10.0)),
-            update: None,
+            update,
         };
 
         let (tray_tx, tray_rx) = unbounded();
@@ -216,6 +275,7 @@ impl Harness {
             osc_rx,
             osc_startup_error: None,
             install_signal_handlers: false,
+            gui_registry: gui_registry.clone(),
         };
 
         let join = thread::Builder::new()
@@ -234,6 +294,7 @@ impl Harness {
             notifier,
             engine,
             i18n,
+            gui_registry,
             config,
         }
     }
@@ -679,6 +740,7 @@ fn first_run_config_write_failure_notifies_without_blocking_connection() {
         osc_rx,
         osc_startup_error: None,
         install_signal_handlers: false,
+        gui_registry: vrc_app::update::GuiRegistry::default(),
     };
     let join = thread::spawn(move || vrc_app::daemon::run(parts));
     let mut client = Client::connect(&endpoint, 207);
@@ -899,4 +961,57 @@ fn tray_quit_requests_controller_quit_once_and_no_window_close_is_needed() {
     assert_eq!(h.engine.stop_calls(), 1);
     assert_eq!(h.engine.last_stop_reason(), Some(StopReason::AppExit));
     drop(client);
+}
+
+#[test]
+fn gui_registry_tracks_accepted_and_disconnected_gui_pids() {
+    let h = Harness::new();
+    let client = h.connect(400);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.gui_registry.snapshot() != vec![400] && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.gui_registry.snapshot(), vec![400]);
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.gui_registry.snapshot().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.gui_registry.snapshot().is_empty());
+    h.shutdown();
+}
+
+#[test]
+fn update_apply_success_shutdowns_gui_and_exits_daemon() {
+    let backend = TestUpdateBackend::default();
+    backend.inner.lock().unwrap().available = true;
+    let backend_handle = backend.clone();
+    let mut h = Harness::with_update_backend(Box::new(backend));
+    let mut client = h.connect(401);
+    let _ = client.recv_initial_state();
+    client.send_command(1, DaemonCommand::CheckUpdate);
+    let _ = client.recv_state_where(Duration::from_secs(2), |state| {
+        state.snapshot.pending_update.as_deref() == Some("0.9.0")
+    });
+    assert_eq!(backend_handle.inner.lock().unwrap().check_calls, 1);
+
+    client.send_command(2, DaemonCommand::ApplyUpdate);
+    let mut saw_shutdown = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match client.recv(remaining) {
+            ServerFrame::Shutdown => {
+                saw_shutdown = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_shutdown, "GUI must receive Shutdown after an applied update");
+    assert!(h.wait_finished(Duration::from_secs(3)));
+    assert_eq!(backend_handle.inner.lock().unwrap().apply_calls, 1);
 }

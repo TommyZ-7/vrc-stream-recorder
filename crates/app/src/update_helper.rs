@@ -44,7 +44,7 @@ pub fn run(args: &ApplyUpdateArgs) -> Result<(), String> {
 }
 
 fn run_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
-    wait_for_pid_exit(args.wait_pid, WAIT_TIMEOUT)?;
+    wait_for_pids(&args.wait_pids, WAIT_TIMEOUT)?;
 
     let target = &args.target;
     let parent = target
@@ -73,19 +73,38 @@ fn run_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         .map_err(|err| format!("restart {}: {err}", executable.display()))
 }
 
-/// Wait until `pid` no longer exists, or fail after `timeout`.
-pub fn wait_for_pid_exit(pid: u32, timeout: Duration) -> Result<(), String> {
+/// Wait until every PID in `pids` no longer exists, using one overall
+/// deadline, or fail listing the processes still alive.
+pub fn wait_for_pids(pids: &[u32], timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    while pid_exists(pid) {
+    loop {
+        let alive: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| pid_exists(*pid))
+            .collect();
+        if alive.is_empty() {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
+            let list = alive
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "process {pid} did not exit within {} seconds",
+                "process(es) {list} did not exit within {} seconds",
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(WAIT_POLL);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(WAIT_POLL.min(remaining));
     }
-    Ok(())
+}
+
+/// Wait until one `pid` no longer exists, or fail after `timeout`.
+pub fn wait_for_pid_exit(pid: u32, timeout: Duration) -> Result<(), String> {
+    wait_for_pids(&[pid], timeout)
 }
 
 #[cfg(target_os = "linux")]
@@ -398,7 +417,7 @@ mod tests {
         let args = crate::shell::ApplyUpdateArgs {
             archive: archive.clone(),
             target: target.clone(),
-            wait_pid: u32::MAX,
+            wait_pids: vec![u32::MAX],
         };
 
         let error = run(&args).unwrap_err();
@@ -423,7 +442,7 @@ mod tests {
         let args = crate::shell::ApplyUpdateArgs {
             archive: archive.clone(),
             target: target.clone(),
-            wait_pid: finished_pid(),
+            wait_pids: vec![finished_pid()],
         };
 
         run(&args).unwrap();
@@ -443,6 +462,64 @@ mod tests {
         assert!(!target.join("plugins/stale.dll").exists());
         assert!(!backup_path(&target).exists());
         assert!(!archive.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_for_pids_accepts_multiple_processes_with_one_overall_deadline() {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        let mut first = Command::new("sh")
+            .args(["-c", "sleep 0.2"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut second = Command::new("sh")
+            .args(["-c", "sleep 0.5"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pids = [first.id(), second.id()];
+        // Reap in background threads so the PIDs disappear from /proc instead
+        // of lingering as zombies owned by the test process.
+        let reap_first = std::thread::spawn(move || {
+            let _ = first.wait();
+        });
+        let reap_second = std::thread::spawn(move || {
+            let _ = second.wait();
+        });
+        wait_for_pids(&pids, Duration::from_secs(3)).unwrap();
+        reap_first.join().unwrap();
+        reap_second.join().unwrap();
+
+        let mut stuck_a = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stuck_b = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = wait_for_pids(
+            &[stuck_a.id(), stuck_b.id()],
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = stuck_a.kill();
+        let _ = stuck_b.kill();
+        let _ = stuck_a.wait();
+        let _ = stuck_b.wait();
+        assert!(error.contains(&stuck_a.id().to_string()));
+        assert!(error.contains(&stuck_b.id().to_string()));
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "timeout must be one overall deadline, took {elapsed:?}"
+        );
     }
 
     #[test]

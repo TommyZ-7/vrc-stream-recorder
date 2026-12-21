@@ -62,10 +62,11 @@ impl IpcBridge {
         self.client_pids.insert(client, pid);
     }
 
-    pub fn on_disconnected(&mut self, client: ClientId) {
-        self.client_pids.remove(&client);
+    pub fn on_disconnected(&mut self, client: ClientId) -> Option<u32> {
+        let pid = self.client_pids.remove(&client);
         self.pending_saves
             .retain(|_, pending| pending.client != client);
+        pid
     }
 
     #[allow(dead_code)]

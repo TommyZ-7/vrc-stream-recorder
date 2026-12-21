@@ -106,7 +106,7 @@ fn parses_the_portable_update_helper_arguments() {
         update.target,
         std::path::PathBuf::from("/opt/VRCStreamRecorder")
     );
-    assert_eq!(update.wait_pid, 4242);
+    assert_eq!(update.wait_pids, vec![4242]);
 }
 
 #[test]

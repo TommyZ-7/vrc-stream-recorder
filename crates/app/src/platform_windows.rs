@@ -43,13 +43,28 @@ pub fn build_platform(
     config: Config,
     test_source: bool,
 ) -> Result<ControllerDeps, StartError> {
+    build_platform_with_registry(
+        paths,
+        config,
+        test_source,
+        crate::update::GuiRegistry::default(),
+    )
+}
+
+/// Build controller dependencies bound to the daemon's GUI PID registry.
+pub fn build_platform_with_registry(
+    paths: WindowsPaths,
+    config: Config,
+    test_source: bool,
+    gui_registry: crate::update::GuiRegistry,
+) -> Result<ControllerDeps, StartError> {
     if test_source && !cfg!(feature = "test-source") {
         return Err(StartError::Other(
             "--test-source requires a build with the `test-source` feature".to_owned(),
         ));
     }
 
-    let update = crate::update::platform_backend(paths.cache_dir());
+    let update = crate::update::platform_backend_with_registry(paths.cache_dir(), gui_registry);
 
     Ok(ControllerDeps {
         config,
@@ -118,7 +133,13 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         }
     };
 
-    let deps = match build_platform(paths.clone(), config.clone(), args.test_source) {
+    let gui_registry = crate::update::GuiRegistry::new();
+    let deps = match build_platform_with_registry(
+        paths.clone(),
+        config.clone(),
+        args.test_source,
+        gui_registry.clone(),
+    ) {
         Ok(deps) => deps,
         Err(err) => {
             eprintln!("failed to initialize the recording platform: {err}");
@@ -200,6 +221,7 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         osc_rx,
         osc_startup_error,
         install_signal_handlers: true,
+        gui_registry,
     };
     crate::daemon::run(parts)
 }

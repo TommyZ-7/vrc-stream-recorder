@@ -42,23 +42,23 @@ pub trait CommandRunner: Send {
             .map_err(UpdateError::Io)
     }
 
-    /// Start `program` after the process `wait_pid` exits, waiting at most
-    /// `timeout`, and return without waiting for the new process.
+    /// Start `program` after all `wait_pids` exit, waiting at most `timeout`
+    /// overall, and return without waiting for the new process.
     ///
-    /// The restart must not race the old instance: the new process would hit
-    /// the single-instance IPC, ask the old instance to show its window, and
-    /// exit while the old instance shuts down. On Unix the relaunch runs in a
-    /// small detached shell helper so it survives the old process. Other
-    /// platforms never use this path (Windows relaunches from the installer).
+    /// The restart must not race the old daemon or settings GUI processes:
+    /// waiting for a single daemon PID is not enough when a GUI is still
+    /// shutting down. On Unix the relaunch runs in a small detached shell
+    /// helper so it survives the old processes. Other platforms never use this
+    /// path (Windows relaunches from the installer).
     #[cfg(unix)]
     fn spawn_after_exit(
         &mut self,
         program: &str,
         args: &[String],
-        wait_pid: u32,
+        wait_pids: &[u32],
         timeout: Duration,
     ) -> Result<(), UpdateError> {
-        spawn_after_pid_exit(program, args, wait_pid, timeout)
+        spawn_after_pids_exit(program, args, wait_pids, timeout)
     }
 
     /// Fallback for platforms that do not use the detached Unix relauncher.
@@ -67,7 +67,7 @@ pub trait CommandRunner: Send {
         &mut self,
         program: &str,
         args: &[String],
-        _wait_pid: u32,
+        _wait_pids: &[u32],
         _timeout: Duration,
     ) -> Result<(), UpdateError> {
         self.spawn(program, args)
@@ -95,6 +95,7 @@ pub trait UpdateApplier: Send + Sync {
         info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        wait_pids: &[u32],
     ) -> Result<(), UpdateError>;
 }
 
@@ -108,6 +109,7 @@ impl UpdateApplier for WindowsInstallerApplier {
         _info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        _wait_pids: &[u32],
     ) -> Result<(), UpdateError> {
         let installer_text = path_text(installer);
         let args = strings(&[
@@ -166,6 +168,7 @@ impl UpdateApplier for AppImageApplier {
         _info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        wait_pids: &[u32],
     ) -> Result<(), UpdateError> {
         let parent = self
             .executable
@@ -195,7 +198,7 @@ impl UpdateApplier for AppImageApplier {
 
         let program = path_text(&self.executable);
         if let Err(err) =
-            runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)
+            runner.spawn_after_exit(&program, &[], wait_pids, RELAUNCH_WAIT_TIMEOUT)
         {
             // The swap succeeded but the new process could not be scheduled.
             // Restore the previous executable so the next launch still works.
@@ -249,6 +252,7 @@ impl UpdateApplier for DebApplier {
         info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        wait_pids: &[u32],
     ) -> Result<(), UpdateError> {
         let installer_text = path_text(installer);
         let status = runner.run(
@@ -264,7 +268,7 @@ impl UpdateApplier for DebApplier {
         }
 
         let program = path_text(&self.executable);
-        runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)?;
+        runner.spawn_after_exit(&program, &[], wait_pids, RELAUNCH_WAIT_TIMEOUT)?;
         Ok(())
     }
 }
@@ -296,6 +300,7 @@ impl UpdateApplier for ArchApplier {
         info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        wait_pids: &[u32],
     ) -> Result<(), UpdateError> {
         let installer_text = path_text(installer);
         let status = runner.run(
@@ -309,7 +314,7 @@ impl UpdateApplier for ArchApplier {
         }
 
         let program = path_text(&self.executable);
-        runner.spawn_after_exit(&program, &[], std::process::id(), RELAUNCH_WAIT_TIMEOUT)?;
+        runner.spawn_after_exit(&program, &[], wait_pids, RELAUNCH_WAIT_TIMEOUT)?;
         Ok(())
     }
 }
@@ -355,6 +360,7 @@ impl UpdateApplier for TarApplier {
         _info: &UpdateInfo,
         installer: &Path,
         runner: &mut dyn CommandRunner,
+        wait_pids: &[u32],
     ) -> Result<(), UpdateError> {
         if !is_writable(&self.install_dir) {
             let archive = preserve_failed_archive(installer);
@@ -365,14 +371,16 @@ impl UpdateApplier for TarApplier {
             )));
         }
 
-        let args = strings(&[
+        let mut args = strings(&[
             "--apply-update",
             &path_text(installer),
             "--target",
             &path_text(&self.install_dir),
-            "--wait-pid",
-            &std::process::id().to_string(),
         ]);
+        for pid in wait_pids {
+            args.push("--wait-pid".to_owned());
+            args.push(pid.to_string());
+        }
         let program = path_text(&self.executable);
         if let Err(err) = runner.spawn(&program, &args) {
             // The helper never consumed the archive. Move it beside the cache
@@ -466,27 +474,45 @@ fn pkexec_root_install_args(
     ])
 }
 
-/// Start `program` after `wait_pid` exits, or after `timeout` elapses.
+/// Start `program` after all `wait_pids` exit, or after `timeout` elapses
+/// overall.
 ///
-/// `/bin/sh` runs a fixed script; the PID, timeout, executable, and arguments
+/// `/bin/sh` runs a fixed script; timeout, PID list, executable, and arguments
 /// are positional parameters, so paths containing spaces or shell
-/// metacharacters are never evaluated as shell syntax.
+/// metacharacters are never evaluated as shell syntax. PIDs are passed as
+/// separate numeric arguments.
 #[cfg(unix)]
-fn spawn_after_pid_exit(
+fn spawn_after_pids_exit(
     program: &str,
     args: &[String],
-    wait_pid: u32,
+    wait_pids: &[u32],
     timeout: Duration,
 ) -> Result<(), UpdateError> {
     use std::os::unix::process::CommandExt as _;
 
-    const RELAUNCH_SCRIPT: &str = r#"pid=$1
-timeout_ms=$2
+    const RELAUNCH_SCRIPT: &str = r#"timeout_ms=$1
+count=$2
 shift 2
+pids=""
+i=0
+while [ "$i" -lt "$count" ]; do
+    pids="$pids $1"
+    shift
+    i=$((i + 1))
+done
 exe=$1
 shift
 waited=0
-while kill -0 "$pid" 2>/dev/null; do
+while :; do
+    alive=0
+    for pid in $pids; do
+        if kill -0 "$pid" 2>/dev/null; then
+            alive=1
+        fi
+    done
+    if [ "$alive" -eq 0 ]; then
+        break
+    fi
     if [ "$waited" -ge "$timeout_ms" ]; then
         break
     fi
@@ -501,8 +527,12 @@ exec "$exe" "$@"
         .arg("-c")
         .arg(RELAUNCH_SCRIPT)
         .arg("vrc-update-relaunch")
-        .arg(wait_pid.to_string())
         .arg(timeout.as_millis().to_string())
+        .arg(wait_pids.len().to_string());
+    for pid in wait_pids {
+        command.arg(pid.to_string());
+    }
+    command
         .arg(program)
         .args(args)
         // Keep the helper alive if the old process's terminal goes away.
@@ -773,10 +803,15 @@ mod tests {
             .arg("sleep 0.8")
             .spawn()
             .unwrap();
-        spawn_after_pid_exit(
+        let mut gui = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1.4")
+            .spawn()
+            .unwrap();
+        spawn_after_pids_exit(
             &path_text(&target),
             &["ignored".to_owned(), path_text(&marker)],
-            old.id(),
+            &[old.id(), gui.id()],
             Duration::from_secs(10),
         )
         .unwrap();
@@ -784,10 +819,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert!(
             !marker.exists(),
-            "the replacement must not start while the old process is alive"
+            "the replacement must not start while either old process is alive"
         );
-
         old.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !marker.exists(),
+            "the replacement must wait for the remaining GUI process too"
+        );
+        gui.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !marker.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -816,10 +856,10 @@ mod tests {
             .spawn()
             .unwrap();
         let started = Instant::now();
-        spawn_after_pid_exit(
+        spawn_after_pids_exit(
             &path_text(&target),
             &[path_text(&marker)],
-            old.id(),
+            &[old.id()],
             Duration::from_millis(300),
         )
         .unwrap();

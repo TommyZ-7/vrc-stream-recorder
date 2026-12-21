@@ -410,7 +410,7 @@ run_case() {
         GST_REGISTRY="$case_dir/gst-registry.bin" \
         APPIMAGE_EXTRACT_AND_RUN=1 \
         NO_AT_BRIDGE=1 \
-        "$app" --test-source --debug >"$log_out" 2>"$log_err" &
+        "$app" --daemon --test-source --debug >"$log_out" 2>"$log_err" &
     pid=$!
 
     # Give GStreamer and the tray/IPC initialization time to start. A missing
@@ -519,7 +519,7 @@ run_disk_case() {
         GST_REGISTRY="$case_dir/gst-registry.bin" \
         APPIMAGE_EXTRACT_AND_RUN=1 \
         NO_AT_BRIDGE=1 \
-        "$app" --test-source --debug >"$log_out" 2>"$log_err" &
+        "$app" --daemon --test-source --debug >"$log_out" 2>"$log_err" &
     pid=$!
     sleep 3
     for _ in 1 2 3 4; do
@@ -598,9 +598,15 @@ cat <<'EOF'
 MANUAL CHECKS STILL REQUIRED (this script does not automate them):
   - real VRChat camera through Spout2PW + PipeWire, and real VRChat audio
   - tray left/right click, settings window, balloon notifications
-  - second-launch focus and login autostart on a real desktop
+  - closing the settings window while recording (daemon/tray/OSC keep running)
+  - killing/hanging the settings GUI process while recording continues
+  - tray Quit finalizes the MP4 and closes the settings window
+  - second-launch focus and login autostart on a real desktop (--autostart
+    starts the daemon only, never a settings window)
   - VAAPI / NVENC / Vulkan hardware encode (the matrix forces x264)
   - apt/dpkg/pacman install and auto-update apply
+This script launches `--daemon --test-source` directly so the PID and debug
+log belong to the recording daemon process.
 Record the results in docs/acceptance.md; do not mark unrun items as passed.
 EOF
 

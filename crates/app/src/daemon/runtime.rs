@@ -30,6 +30,7 @@ use crate::controller::{
 use crate::daemon::ipc_bridge::IpcBridge;
 use crate::daemon::settings_launcher::SettingsLauncher;
 use crate::immediate::{SignalWatcher, spawn_signal_watcher};
+use crate::update::GuiRegistry;
 use crate::shell::{
     ShellEvent, SharedOsc, map_tray_command, osc_unavailable_message,
     partition_effects, spawn_remote_dispatcher_with_stop, spawn_tray_watcher,
@@ -80,6 +81,8 @@ pub struct DaemonParts {
     pub osc_startup_error: Option<OscError>,
     /// Install OS termination/session handlers (disabled by in-process tests).
     pub install_signal_handlers: bool,
+    /// Connected settings-GUI PID registry shared with the updater.
+    pub gui_registry: GuiRegistry,
 }
 
 enum BackgroundEvent {
@@ -138,6 +141,7 @@ struct DaemonRuntime {
     quit: bool,
     immediate_watcher: Option<SignalWatcher>,
     signal_thread: Option<JoinHandle<()>>,
+    gui_registry: GuiRegistry,
 }
 
 impl DaemonRuntime {
@@ -158,6 +162,7 @@ impl DaemonRuntime {
             osc_rx,
             osc_startup_error,
             install_signal_handlers,
+            gui_registry,
         } = parts;
 
         let config = controller_deps.config.clone();
@@ -361,6 +366,7 @@ impl DaemonRuntime {
             quit: false,
             immediate_watcher,
             signal_thread,
+            gui_registry,
         };
         // Keep launcher sender alive without adding a warning-prone field.
         runtime.launcher_keepalive = Some(_launcher_keepalive);
@@ -458,9 +464,14 @@ impl DaemonRuntime {
         match event {
             ServerEvent::Connected { client, pid } => {
                 self.bridge.on_connected(client, pid);
+                self.gui_registry.register(pid);
                 self.on_client_connected(client);
             }
-            ServerEvent::Disconnected(client) => self.bridge.on_disconnected(client),
+            ServerEvent::Disconnected(client) => {
+                if let Some(pid) = self.bridge.on_disconnected(client) {
+                    self.gui_registry.unregister(pid);
+                }
+            }
             ServerEvent::Diagnostics { client, request_id } => {
                 let text = self.diagnostics.snapshot();
                 self.bridge.send_diagnostics(client, request_id, &text);

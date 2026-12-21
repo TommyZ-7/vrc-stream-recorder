@@ -132,6 +132,38 @@ Linux の実映像入力で開始が必ず失敗する原因として、`pipewir
   実クリックと Windows 実機でのクローズは **未検証**。
 - クローズ処理の停滞箇所を診断できるよう、`--debug` / 診断情報にステージログを追加した。
 
+<a id="daemon-gui-separation-acceptance"></a>
+### 3.4 録画デーモン / 設定 GUI プロセス分離（2026-12-21）
+
+録画デーモンと設定 GUI を別プロセスに分離し、ローカル IPC（Linux: UNIX ソケット、
+Windows: セッション / ユーザー単位の名前付きパイプ）で接続する構成の検証状況です。
+Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの環境では実行できないため、
+自動テストで確認した範囲と未検証範囲を分けて記録します。
+
+| 受け入れ項目 | 状態 | 自動テスト・確認した範囲 | 未確認・実機確認が必要な範囲 |
+|---|---|---|---|
+| IPC の版・フレーミング・バックプレッシャー | ✅ Linux / ○ Windows | `vrc-ipc` の単体・統合テスト（15 件）で、長い双方向フレーム、64 KiB 超ペイロード、0 長・上限超過フレーム拒否、プロトコル版不一致の拒否と他クライアント継続、不完全 / 無応答クライアントでサーバーが止まらないこと、低速クライアントの切断と状態合流、診断チャンク分割・再構築、重複 bind がフレームを送らないこと、フォーカス要求 → Ack を確認 | Windows 用コードは `x86_64-pc-windows-gnu` 向けコンパイル確認のみ。Windows 上での実行テストは未実施（CI 手順に追加） |
+| GUI の kill / 切断 / 起動失敗が録画に影響しない | ◐ Linux 自動 | `gui_client` 10 件、`process_split` の実プロセス試験（GUI スタブの kill・正常終了、実バイナリの GUI 起動失敗ヘッドレス、録画継続と MP4 確定）、`daemon_runtime` 13 件（停止・Quit・設定保存・診断・更新適用・GUI 接続登録）を Linux で確認 | Windows 実機、実デスクトップでの設定 GUI フリーズ、実 VRChat 入力での録画継続は未確認 |
+| 設定ウィンドウを閉じると GUI のみ終了 | ◐ 一部検証 | 旧構成の X11 実デスクトップ確認は §3.3。新構成ではヘッドレス UI の閉じるコマンド、`close_action_is_local...`、`shutdown_event_requests_window_close_without_sending_quit`、GUI プロセスの終了 / kill 後もデーモンが録画継続する実プロセス試験を確認 | 新構成の実デスクトップで画面の閉じるボタン / OS の閉じるボタンを操作した確認、Windows 実機は未確認 |
+| トレイ終了 / Quit が録画を確定し GUI を待たない | ◐ Linux 自動 | `daemon_runtime` の `quit_while_stalled_client_connected_finalizes_and_exits_within_bound`、`tray_quit_requests_controller_quit_once_and_no_window_close_is_needed`、`process_split` の stall クライアント接続中 Quit で MP4 確定・2 秒以内終了を確認 | 実デスクトップのトレイ「終了」操作、Windows 実機のセッション終了は未確認 |
+| `--autostart` はデーモンのみ起動し画面を開かない | ◐ Linux 自動 / Windows スクリプト未実行 | `args` のモード解決テスト、ランチャーの初回判定テスト、`test-installer.ps1` の `--autostart` / ウィンドウなし検査（追加）、`acceptance-windows.ps1` はデーモンを直接起動 | Windows 実機でのインストーラー / ログイン自動起動、実デスクトップでのウィンドウ不在確認は未確認 |
+| 二重起動時の設定 GUI フォーカス・重複ウィンドウ防止 | ◐ Linux 自動 | `focus_ipc` 2 件、`gui_client::focus_listener_acks_and_sets_focus_flag_once`、プロセスの無応答 GUI に対する上限時間付きエラー終了テスト | 実デスクトップでのフォーカス / 最小化復帰、Windows 実機は未確認 |
+| 設定保存の成功 / 検証エラー / 書き込み失敗 / リビジョン | ✅ Linux 自動 | `daemon_runtime` の設定保存成功前の State 配信、検証拒否・書き込み失敗時の設定 / リビジョン不変、初回接続での既定設定 1 回書き込み、OSC 変更のリビジョン更新、`gui_client` の成功 / 拒否 / 失敗ステータス、`vrc-ui` の編集保持・未編集下書き追従 | Windows 実機、実デスクトップでの表示確認は未確認 |
+| 更新適用時のデーモン・GUI 協調と複数 PID 待機 | ◐ Linux 自動 / Windows 未実行 | `vrc-updater` の複数 PID 待機・AppImage / deb / Arch / tar.gz 引数検査・Windows `/CLOSEAPPLICATIONS` テスト、`update_helper::wait_for_pids` の単一期限テスト、`daemon_runtime` の更新成功時 Shutdown 配信・デーモン終了、GUI の `Shutdown` 受信テスト | 実リリース署名付き更新の適用、固まった実 GUI を伴う更新ヘルパー、Windows インストーラー実適用は未確認 |
+| Linux / Windows の録画開始・MP4 確定 | ◐ Linux 自動 / Windows 未検証 | Linux 実プロセス（`process_split`）で実 GStreamer + x264/AAC のテストソース録画を開始・停止・MP4 検証（ffprobe）。既存 `end_to_end_linux` も確認 | 実 VRChat / Spout2PW 入力での Linux 録画、Windows の実入力・テストソース録画は未確認 |
+
+自動テストの主な実行結果（2026-12-21、Linux）:
+
+- `cargo test -p vrc-ipc -- --test-threads=1`: 15 件 pass（Windows 向けはコンパイル確認のみ）
+- `cargo test -p vrc-app --test daemon_runtime -- --test-threads=1`: 13 件 pass
+- `cargo test -p vrc-app --test gui_client -- --test-threads=1`: 10 件 pass
+- `cargo test -p vrc-ui`: 45 件 pass
+- `cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`: 7 件 pass（Linux 実プロセス）
+- `cargo test -p vrc-updater -- --test-threads=1`: apply 11 件、installer_script 3 件を含む全件 pass
+- `cargo test -p vrc-app --lib -- --test-threads=1`: 76 件 pass（`wait_for_pids` の複数 PID・単一期限テストを含む）
+
+未検証項目は §5 と §7 に記録し、実機で確認するまで「検証済み」とはしません。
+
 ## 4. 受け入れ済みの逸脱
 
 次の項目は、設計時に受け入れた逸脱です。未達を「検証済み」として扱いません。
@@ -191,6 +223,11 @@ Linux の実映像入力で開始が必ず失敗する原因として、`pipewir
 - 実リリースからの自動更新、確認付き適用、録画中の適用ガード
 - Arch pkg、Windows インストーラー、Ubuntu 24.04 CI の GStreamer prefix を
   使った AppImage / tar.gz / deb
+
+- 新構成（別プロセス）での実デスクトップの設定ウィンドウ閉じる操作・フォーカス・トレイ終了
+- Windows 実機でのデーモン / GUI プロセス分離、`process_split`、自動起動時のウィンドウ不在
+- 実リリース署名付き更新の適用、固まった設定 GUI を伴う更新ヘルパーの実動作
+- Linux / Windows の実 VRChat / Spout2PW 入力での録画開始・確定（Windows はテストソース含む）
 
 ## 6. 判定
 

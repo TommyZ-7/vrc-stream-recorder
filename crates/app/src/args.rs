@@ -36,8 +36,8 @@ pub struct ApplyUpdateArgs {
     pub archive: PathBuf,
     /// Portable installation root to replace.
     pub target: PathBuf,
-    /// Process ID the helper must wait for before touching the files.
-    pub wait_pid: u32,
+    /// Process IDs the helper must wait for before touching the files.
+    pub wait_pids: Vec<u32>,
 }
 
 /// Arguments for the settings GUI process.
@@ -111,9 +111,10 @@ impl AppArgs {
                         .as_mut()
                         .ok_or_else(|| AppArgsError::MissingOption("--apply-update".to_owned()))?;
                     let value = next_value(&mut args, arg)?;
-                    update.wait_pid = value
-                        .parse()
+                    let pid = value
+                        .parse::<u32>()
                         .map_err(|_| AppArgsError::InvalidValue(arg.to_owned(), value))?;
+                    update.wait_pids.push(pid);
                 }
                 "--help" | "-h" => return Err(AppArgsError::Help),
                 other => return Err(AppArgsError::UnknownArgument(other.to_owned())),
@@ -127,7 +128,7 @@ impl AppArgs {
             if update.target.as_os_str().is_empty() {
                 return Err(AppArgsError::MissingOption("--target".to_owned()));
             }
-            if update.wait_pid == 0 {
+            if update.wait_pids.is_empty() || update.wait_pids.contains(&0) {
                 return Err(AppArgsError::MissingOption("--wait-pid".to_owned()));
             }
         }
@@ -272,7 +273,28 @@ mod tests {
         .unwrap()
         .resolve_mode()
         .unwrap();
-        assert!(matches!(update, AppMode::UpdateHelper(_)));
+        match update {
+            AppMode::UpdateHelper(args) => assert_eq!(args.wait_pids, vec![42]),
+            other => panic!("expected update helper, got {other:?}"),
+        }
+        let repeated = AppArgs::parse_from([
+            "app",
+            "--apply-update",
+            "/tmp/a.tar.gz",
+            "--target",
+            "/tmp/root",
+            "--wait-pid",
+            "42",
+            "--wait-pid",
+            "43",
+        ])
+        .unwrap()
+        .resolve_mode()
+        .unwrap();
+        match repeated {
+            AppMode::UpdateHelper(args) => assert_eq!(args.wait_pids, vec![42, 43]),
+            other => panic!("expected update helper, got {other:?}"),
+        }
 
         assert_eq!(
             AppArgs::parse_from(["app", "--daemon", "--test-source"])

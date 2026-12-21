@@ -49,7 +49,7 @@ fn status(code: i32) -> ExitStatus {
 struct FakeRunner {
     calls: Vec<(String, Vec<String>)>,
     spawns: Vec<(String, Vec<String>)>,
-    after_exits: Vec<(String, Vec<String>, u32, Duration)>,
+    after_exits: Vec<(String, Vec<String>, Vec<u32>, Duration)>,
     statuses: VecDeque<ExitStatus>,
     fail_spawn: bool,
     fail_after_exit: bool,
@@ -84,11 +84,11 @@ impl CommandRunner for FakeRunner {
         &mut self,
         program: &str,
         args: &[String],
-        wait_pid: u32,
+        wait_pids: &[u32],
         timeout: Duration,
     ) -> Result<(), UpdateError> {
         self.after_exits
-            .push((program.to_owned(), args.to_vec(), wait_pid, timeout));
+            .push((program.to_owned(), args.to_vec(), wait_pids.to_vec(), timeout));
         if self.fail_after_exit {
             return Err(UpdateError::Io(std::io::Error::other(
                 "simulated relaunch failure",
@@ -111,7 +111,7 @@ fn windows_applier_uses_silent_installer_args() {
     let mut runner = FakeRunner::default();
 
     WindowsInstallerApplier
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert_eq!(runner.calls[0].0, installer.to_string_lossy());
@@ -136,7 +136,7 @@ fn windows_failure_keeps_the_installer_for_retry() {
     let mut runner = FakeRunner::with_statuses([1]);
 
     let error = WindowsInstallerApplier
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
     assert!(matches!(error, UpdateError::CommandFailed(_)));
@@ -153,7 +153,7 @@ fn windows_applier_does_not_force_close_applications() {
     let mut runner = FakeRunner::default();
 
     WindowsInstallerApplier
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert!(
@@ -180,7 +180,7 @@ fn deb_applier_stages_the_package_for_root_and_restarts() {
     let mut runner = FakeRunner::default();
 
     DebApplier::new(&executable)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert_eq!(runner.calls.len(), 1);
@@ -198,7 +198,11 @@ fn deb_applier_stages_the_package_for_root_and_restarts() {
 
     assert_eq!(runner.after_exits.len(), 1);
     assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
-    assert_eq!(runner.after_exits[0].2, std::process::id());
+    assert_eq!(
+        runner.after_exits[0].2,
+        vec![1001, 1002],
+        "relaunch must wait for daemon and GUI PIDs"
+    );
     assert_eq!(runner.after_exits[0].3, Duration::from_secs(120));
 }
 
@@ -210,7 +214,7 @@ fn deb_failure_after_staged_install_keeps_the_package() {
     let mut runner = FakeRunner::with_statuses([1]);
 
     let error = DebApplier::new(&executable)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
     assert!(matches!(error, UpdateError::CommandFailed(_)));
@@ -226,7 +230,7 @@ fn arch_applier_stages_the_package_for_root_and_restarts() {
     let mut runner = FakeRunner::default();
 
     ArchApplier::new(&executable)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert_eq!(runner.calls.len(), 1);
@@ -242,7 +246,7 @@ fn arch_applier_stages_the_package_for_root_and_restarts() {
     assert_eq!(args[6], "/var/tmp");
 
     assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
-    assert_eq!(runner.after_exits[0].2, std::process::id());
+    assert_eq!(runner.after_exits[0].2, vec![1001, 1002]);
 }
 
 #[cfg(unix)]
@@ -256,7 +260,7 @@ fn appimage_replaces_the_executable_restarts_and_removes_the_backup() {
     let mut runner = FakeRunner::default();
 
     AppImageApplier::new(&executable)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert_eq!(std::fs::read(&executable).unwrap(), b"new");
@@ -268,7 +272,7 @@ fn appimage_replaces_the_executable_restarts_and_removes_the_backup() {
     );
     assert!(runner.spawns.is_empty());
     assert_eq!(runner.after_exits[0].0, executable.to_string_lossy());
-    assert_eq!(runner.after_exits[0].2, std::process::id());
+    assert_eq!(runner.after_exits[0].2, vec![1001, 1002]);
 }
 
 #[cfg(unix)]
@@ -283,7 +287,7 @@ fn appimage_restores_the_backup_when_relaunch_cannot_be_scheduled() {
     };
 
     let error = AppImageApplier::new(&executable)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
     assert!(matches!(error, UpdateError::Io(_)));
@@ -295,7 +299,7 @@ fn appimage_restores_the_backup_when_relaunch_cannot_be_scheduled() {
 }
 
 #[test]
-fn tar_applier_runs_the_helper_with_the_wait_pid() {
+fn tar_applier_runs_the_helper_with_all_wait_pids() {
     let temp = tempfile::tempdir().unwrap();
     let executable = temp
         .path()
@@ -307,7 +311,7 @@ fn tar_applier_runs_the_helper_with_the_wait_pid() {
     let mut runner = FakeRunner::default();
 
     TarApplier::new(&executable, &install_dir)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
     assert_eq!(runner.spawns.len(), 1);
@@ -318,7 +322,10 @@ fn tar_applier_runs_the_helper_with_the_wait_pid() {
     assert_eq!(args[2], "--target");
     assert_eq!(args[3], install_dir.to_string_lossy());
     assert_eq!(args[4], "--wait-pid");
-    assert_eq!(args[5], std::process::id().to_string());
+    assert_eq!(args[5], "1001");
+    assert_eq!(args[6], "--wait-pid");
+    assert_eq!(args[7], "1002");
+    assert_eq!(args.len(), 8, "all wait PIDs must be forwarded: {args:?}");
 }
 
 #[test]
@@ -338,7 +345,7 @@ fn tar_applier_keeps_the_archive_when_the_helper_cannot_start() {
     };
 
     let error = TarApplier::new(&executable, &install_dir)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
     let UpdateError::CommandFailed(detail) = error else {
@@ -364,7 +371,7 @@ fn tar_applier_reports_an_unwritable_install_directory() {
     let mut runner = FakeRunner::default();
 
     let error = TarApplier::new(&executable, &missing)
-        .apply(&info(), &installer, &mut runner)
+        .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
     let UpdateError::NotWritable(detail) = error else {
