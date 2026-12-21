@@ -102,13 +102,18 @@ fn raw_connect(endpoint: &Path) -> Box<dyn RawPeer> {
     #[cfg(windows)]
     {
         use std::fs::OpenOptions;
-        Box::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(endpoint)
-                .unwrap(),
-        )
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match OpenOptions::new().read(true).write(true).open(endpoint) {
+                Ok(file) => break Box::new(file),
+                Err(err) if err.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                    // ERROR_PIPE_BUSY: the single pending server instance is
+                    // momentarily being handed to another client.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("failed to open raw pipe: {err}"),
+            }
+        }
     }
 }
 
