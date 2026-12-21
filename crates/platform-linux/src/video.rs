@@ -27,7 +27,10 @@ const VRC_SENDER_MATCH: &str = "vrcsender1";
 const SPOUT2PW_MATCH: &str = "spout2pw";
 
 /// Maximum time `probe` waits for the source to negotiate caps.
-const PROBE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for live-source caps negotiation.
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Maximum time a discovery helper such as `pw-dump` may run.
 ///
@@ -468,36 +471,46 @@ fn run_probe(
     src: &gst::Element,
     filter: &gst::Element,
 ) -> Result<gst::Caps, StartError> {
+    // `pipewiresrc` is a live source. A transition to PAUSED returns
+    // NO_PREROLL and never posts ASYNC_DONE, so waiting for ASYNC_DONE while
+    // paused always times out even when the node exists. Start PLAYING and
+    // poll the negotiated caps directly.
     pipeline
-        .set_state(gst::State::Paused)
+        .set_state(gst::State::Playing)
         .map_err(|err| unavailable(format!("probe pipeline failed to start: {err}")))?;
 
     let bus = pipeline
         .bus()
         .ok_or_else(|| unavailable("probe pipeline has no bus"))?;
-    let message = bus.timed_pop_filtered(
-        PROBE_TIMEOUT,
-        &[gst::MessageType::AsyncDone, gst::MessageType::Error],
-    );
+    let deadline = Instant::now() + PROBE_TIMEOUT;
 
-    match message {
-        Some(message) => {
+    loop {
+        if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
             if let gst::MessageView::Error(error) = message.view() {
                 return Err(unavailable(format!("pipewiresrc error: {}", error.error())));
             }
         }
-        None => {
+
+        if let Some(caps) = negotiated_caps(src, filter) {
+            return Ok(caps);
+        }
+
+        if Instant::now() >= deadline {
             return Err(unavailable(format!(
-                "timed out after {} waiting for video caps",
-                PROBE_TIMEOUT
+                "timed out after {}s waiting for video caps",
+                PROBE_TIMEOUT.as_secs()
             )));
         }
-    }
 
+        std::thread::sleep(PROBE_POLL_INTERVAL);
+    }
+}
+
+/// Caps currently negotiated on either side of the probe capsfilter.
+fn negotiated_caps(src: &gst::Element, filter: &gst::Element) -> Option<gst::Caps> {
     src.static_pad("src")
         .and_then(|pad| pad.current_caps())
         .or_else(|| filter.static_pad("sink").and_then(|pad| pad.current_caps()))
-        .ok_or_else(|| unavailable("pipewiresrc did not negotiate video caps"))
 }
 
 /// Turn negotiated raw-video caps into the format reported by `probe`.
