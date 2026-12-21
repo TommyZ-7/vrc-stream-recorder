@@ -888,6 +888,42 @@ mod tests {
     }
 
     #[test]
+    fn live_source_negotiates_caps_in_probe() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videotestsrc").is_none() {
+            eprintln!("skipping: videotestsrc is not installed");
+            return;
+        }
+
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let filter_caps = raw_caps("I420");
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &filter_caps)
+            .build()
+            .unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&src, &filter, &sink]).unwrap();
+        gst::Element::link_many([&src, &filter, &sink]).unwrap();
+
+        let result = run_probe(&pipeline, &src, &filter);
+        let _ = pipeline.set_state(gst::State::Null);
+
+        let caps = result.expect("a live source must negotiate caps without an ASYNC_DONE in PAUSED");
+        let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
+        assert_eq!(info.width(), 1280);
+        assert_eq!(info.height(), 720);
+        assert_eq!(info.format(), gst_video::VideoFormat::I420);
+    }
+
+    #[test]
     fn caps_info_reports_dimensions_and_format() {
         gst::init().unwrap();
 
