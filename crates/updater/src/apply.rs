@@ -197,9 +197,7 @@ impl UpdateApplier for AppImageApplier {
         drop(persisted);
 
         let program = path_text(&self.executable);
-        if let Err(err) =
-            runner.spawn_after_exit(&program, &[], wait_pids, RELAUNCH_WAIT_TIMEOUT)
-        {
+        if let Err(err) = runner.spawn_after_exit(&program, &[], wait_pids, RELAUNCH_WAIT_TIMEOUT) {
             // The swap succeeded but the new process could not be scheduled.
             // Restore the previous executable so the next launch still works.
             // Renaming is atomic and works while the old inode is running.

@@ -207,7 +207,9 @@ impl DClient {
             request_id,
             command,
         };
-        self.conn.send(&serde_json::to_vec(&request).unwrap()).unwrap();
+        self.conn
+            .send(&serde_json::to_vec(&request).unwrap())
+            .unwrap();
         request_id
     }
 
@@ -240,7 +242,10 @@ impl DClient {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for command response");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for command response"
+            );
             if let ServerFrame::Response {
                 request_id: got,
                 result,
@@ -390,7 +395,10 @@ fn stalled_gui_process_does_not_block_daemon_recording_or_quit() {
     );
     assert!(quit_started.elapsed() < Duration::from_secs(12));
     let files = env.output_files();
-    assert!(files.len() >= 2, "expected second finalized file: {files:?}");
+    assert!(
+        files.len() >= 2,
+        "expected second finalized file: {files:?}"
+    );
     for file in files {
         assert_valid_mp4(&file);
     }
@@ -439,7 +447,9 @@ fn closing_gui_connection_does_not_send_quit_or_stop() {
     let ready = env.root.join("exit-ready");
     let mut stub = spawn_stub(&env, "exit", Some(&ready));
     wait_ready_file(&mut stub, &ready, Duration::from_secs(5));
-    let status = stub.wait_exit(Duration::from_secs(5)).expect("stub did not exit");
+    let status = stub
+        .wait_exit(Duration::from_secs(5))
+        .expect("stub did not exit");
     assert!(status.success());
     thread::sleep(Duration::from_millis(150));
 
@@ -472,7 +482,10 @@ fn duplicate_daemon_launch_does_not_replace_recorder_or_lose_recording() {
     let status = second
         .wait_exit(Duration::from_secs(10))
         .expect("second daemon did not exit");
-    assert!(status.success(), "duplicate daemon should exit successfully");
+    assert!(
+        status.success(),
+        "duplicate daemon should exit successfully"
+    );
 
     client.stop_recording();
     let files = env.output_files();

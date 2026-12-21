@@ -14,9 +14,7 @@ use vrc_ui::new_context_handle;
 use crate::args::{GuiArgs, LauncherArgs};
 use crate::gui::client::spawn_gui_session;
 use crate::gui::focus::FocusListener;
-use crate::process::{
-    daemon_running, ensure_daemon, ensure_runtime_dir, launch_or_focus_settings,
-};
+use crate::process::{daemon_running, ensure_daemon, ensure_runtime_dir, launch_or_focus_settings};
 use vrc_ipc::{IpcError, daemon_endpoint, gui_endpoint, send_focus_request};
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,20 +38,17 @@ pub fn run_settings_process(args: &GuiArgs, paths: Arc<dyn AppPaths>) -> ExitCod
     let endpoint = gui_endpoint(&runtime_dir);
     let focus_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let context = new_context_handle();
-    let listener = match FocusListener::spawn(
-        endpoint.clone(),
-        focus_requested.clone(),
-        context.clone(),
-    ) {
-        Ok(listener) => listener,
-        Err(IpcError::AlreadyRunning) => {
-            return focus_existing_gui(&endpoint);
-        }
-        Err(err) => {
-            eprintln!("failed to bind the settings GUI focus endpoint: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let listener =
+        match FocusListener::spawn(endpoint.clone(), focus_requested.clone(), context.clone()) {
+            Ok(listener) => listener,
+            Err(IpcError::AlreadyRunning) => {
+                return focus_existing_gui(&endpoint);
+            }
+            Err(err) => {
+                eprintln!("failed to bind the settings GUI focus endpoint: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let mut session = spawn_gui_session(
         daemon_endpoint(&runtime_dir),

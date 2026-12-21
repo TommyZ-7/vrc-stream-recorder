@@ -796,7 +796,13 @@ mod tests {
         });
         assert!(!m.save_pending());
         assert!(!m.can_save(), "acknowledged config is the new baseline");
-        assert_eq!(m.save_status, SaveStatus::Succeeded { config: saved, revision: 1 });
+        assert_eq!(
+            m.save_status,
+            SaveStatus::Succeeded {
+                config: saved,
+                revision: 1
+            }
+        );
     }
 
     #[test]
@@ -816,12 +822,14 @@ mod tests {
             config: Config::default(),
             config_revision: 0,
             connection: ConnectionState::Connected { daemon_pid: 1 },
-            save_status: SaveStatus::Rejected { errors: errors.clone() },
+            save_status: SaveStatus::Rejected {
+                errors: errors.clone(),
+            },
             ..GuiState::default()
         });
         assert_eq!(m.errors, errors);
         assert_eq!(m.draft, submitted, "the unsaved draft must be preserved");
-        assert!(m.save_pending() == false);
+        assert!(!m.save_pending());
         assert!(m.save_error.is_none());
         assert_eq!(m.last_saved, Config::default());
     }
@@ -902,7 +910,10 @@ mod tests {
         m.validate();
         assert!(!m.can_save());
         assert!(!m.save(&actions));
-        assert!(rx.is_empty(), "disconnected GUI must not emit a save request");
+        assert!(
+            rx.is_empty(),
+            "disconnected GUI must not emit a save request"
+        );
         assert_eq!(m.draft.output.dir, "/tmp/changed");
     }
 

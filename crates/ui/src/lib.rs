@@ -14,9 +14,7 @@ pub mod theme;
 
 pub use app::{SettingsApp, UiDeps, run_settings_window};
 pub use model::{Field, SettingsModel, UiAction};
-pub use state::{
-    ConnectionState, GuiState, SaveStatus, SharedGuiState, shared_gui_state,
-};
+pub use state::{ConnectionState, GuiState, SaveStatus, SharedGuiState, shared_gui_state};
 
 /// Shared slot that holds the live egui context while the settings window is
 /// open.

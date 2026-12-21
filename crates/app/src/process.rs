@@ -262,10 +262,12 @@ mod tests {
         assert!(proc_path.exists());
         let _ = child;
         thread::sleep(Duration::from_millis(50));
-        assert!(proc_path.exists(), "dropping DetachedChild must not kill it");
+        assert!(
+            proc_path.exists(),
+            "dropping DetachedChild must not kill it"
+        );
         let _ = Command::new("kill")
             .args(["-9", &proc_path.file_name().unwrap().to_string_lossy()])
             .status();
     }
-
 }

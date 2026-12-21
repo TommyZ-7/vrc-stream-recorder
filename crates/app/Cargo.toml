@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+default-run = "vrc-stream-recorder"
 
 [[bin]]
 name = "vrc-stream-recorder"

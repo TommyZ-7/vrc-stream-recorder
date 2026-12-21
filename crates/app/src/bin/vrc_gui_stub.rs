@@ -8,9 +8,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use vrc_ipc::{
-    ClientKind, ClientRequest, FrameConnection, PROTOCOL_VERSION, ServerFrame,
-};
+use vrc_ipc::{ClientKind, ClientRequest, FrameConnection, PROTOCOL_VERSION, ServerFrame};
 
 fn main() -> ExitCode {
     let mut endpoint: Option<PathBuf> = None;

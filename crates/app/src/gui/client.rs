@@ -3,7 +3,7 @@
 //! Background IPC client for the settings GUI process.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -124,14 +124,12 @@ fn session_worker(
             );
         }
         match connection_result {
-            Ok(connection) => {
-                match run_connected(connection, &state, &i18n, &actions_rx) {
-                    ConnectedExit::Shutdown | ConnectedExit::ActionsClosed => return,
-                    ConnectedExit::Disconnected(reason) => {
-                        mark_disconnected(&state, &reason);
-                    }
+            Ok(connection) => match run_connected(connection, &state, &i18n, &actions_rx) {
+                ConnectedExit::Shutdown | ConnectedExit::ActionsClosed => return,
+                ConnectedExit::Disconnected(reason) => {
+                    mark_disconnected(&state, &reason);
                 }
-            }
+            },
             Err(reason) => {
                 mark_disconnected(&state, &reason);
             }
@@ -147,7 +145,7 @@ fn session_worker(
 fn ensure_and_retry_connect(
     state: &SharedGuiState,
     i18n: &Arc<RwLock<I18n>>,
-    endpoint: &PathBuf,
+    endpoint: &Path,
     paths: &dyn AppPaths,
     daemon_test_source: bool,
 ) -> Result<FrameConnection, String> {
@@ -193,10 +191,7 @@ fn wait_for_reconnect(state: &SharedGuiState, actions_rx: &Receiver<UiAction>) -
             Ok(UiAction::Reconnect) => return true,
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                let closing = state
-                    .read()
-                    .map(|guard| guard.closing)
-                    .unwrap_or(false);
+                let closing = state.read().map(|guard| guard.closing).unwrap_or(false);
                 if closing {
                     return false;
                 }
@@ -207,7 +202,7 @@ fn wait_for_reconnect(state: &SharedGuiState, actions_rx: &Receiver<UiAction>) -
 }
 
 fn attempt_connect(
-    endpoint: &PathBuf,
+    endpoint: &Path,
     state: &SharedGuiState,
     i18n: &Arc<RwLock<I18n>>,
 ) -> Result<FrameConnection, String> {
@@ -219,7 +214,8 @@ fn attempt_connect(
         kind: ClientKind::SettingsGui,
         pid: std::process::id(),
     };
-    let payload = serde_json::to_vec(&hello).map_err(|err| format!("hello encode failed: {err}"))?;
+    let payload =
+        serde_json::to_vec(&hello).map_err(|err| format!("hello encode failed: {err}"))?;
     connection
         .send(&payload)
         .map_err(|err| format!("hello send failed: {err}"))?;
@@ -227,8 +223,8 @@ fn attempt_connect(
     let reply = connection
         .recv(HANDSHAKE_TIMEOUT)
         .map_err(|err| format!("handshake failed: {err}"))?;
-    let frame: ServerFrame = serde_json::from_slice(&reply)
-        .map_err(|err| format!("invalid handshake frame: {err}"))?;
+    let frame: ServerFrame =
+        serde_json::from_slice(&reply).map_err(|err| format!("invalid handshake frame: {err}"))?;
     match frame {
         ServerFrame::Hello {
             protocol_version,
@@ -267,6 +263,7 @@ enum ConnectedExit {
     Disconnected(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PendingRequest {
     Simple,
     Save { config: Config },
@@ -409,8 +406,8 @@ fn handle_server_frame(
                 let mut guard = state
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let changed = *first_state
-                    || guard.config.system.language != frame.config.system.language;
+                let changed =
+                    *first_state || guard.config.system.language != frame.config.system.language;
                 guard.snapshot = frame.snapshot;
                 guard.config = frame.config.clone();
                 guard.config_revision = frame.config_revision;
@@ -436,10 +433,9 @@ fn handle_server_frame(
             match request {
                 PendingRequest::Save { config } => {
                     guard.save_status = match result {
-                        Ok(CommandOutcome::ConfigSaved { revision }) => SaveStatus::Succeeded {
-                            config,
-                            revision,
-                        },
+                        Ok(CommandOutcome::ConfigSaved { revision }) => {
+                            SaveStatus::Succeeded { config, revision }
+                        }
                         Ok(CommandOutcome::Completed) => SaveStatus::Failed {
                             message: "unexpected save acknowledgement".to_owned(),
                         },
@@ -467,9 +463,7 @@ fn handle_server_frame(
                 );
             };
             if assembly.request_id != request_id || assembly.next_seq != seq {
-                return FrameOutcome::Disconnect(
-                    "out-of-order diagnostics chunk".to_owned(),
-                );
+                return FrameOutcome::Disconnect("out-of-order diagnostics chunk".to_owned());
             }
             assembly.text.push_str(&text);
             assembly.next_seq = assembly.next_seq.wrapping_add(1);
@@ -490,9 +484,9 @@ fn handle_server_frame(
                 .closing = true;
             FrameOutcome::Shutdown
         }
-        ServerFrame::Hello { .. } | ServerFrame::HelloRejected { .. } => FrameOutcome::Disconnect(
-            "unexpected handshake frame after connect".to_owned(),
-        ),
+        ServerFrame::Hello { .. } | ServerFrame::HelloRejected { .. } => {
+            FrameOutcome::Disconnect("unexpected handshake frame after connect".to_owned())
+        }
     }
 }
 

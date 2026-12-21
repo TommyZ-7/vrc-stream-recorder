@@ -191,19 +191,17 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
             }
         };
 
-    let notifier: Arc<dyn Notifier> =
-        Arc::new(WindowsNotifier::new(i18n.clone(), balloons));
+    let notifier: Arc<dyn Notifier> = Arc::new(WindowsNotifier::new(i18n.clone(), balloons));
     let autostart_manager = autostart(paths.clone());
-    let autostart_callback: crate::daemon::runtime::AutostartFn =
-        Box::new(move |enabled| autostart_manager.set(enabled).map_err(|err| err.to_string()));
+    let autostart_callback: crate::daemon::runtime::AutostartFn = Box::new(move |enabled| {
+        autostart_manager
+            .set(enabled)
+            .map_err(|err| err.to_string())
+    });
 
-    let exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder.exe"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder.exe"));
     let settings_launcher: Arc<dyn crate::daemon::SettingsLauncher> = Arc::new(
-        crate::daemon::settings_launcher::ProcessSettingsLauncher::new(
-            exe,
-            paths.runtime_dir(),
-        ),
+        crate::daemon::settings_launcher::ProcessSettingsLauncher::new(exe, paths.runtime_dir()),
     );
     let parts = crate::daemon::DaemonParts {
         controller_deps: deps,

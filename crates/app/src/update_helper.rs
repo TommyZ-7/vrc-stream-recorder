@@ -504,11 +504,8 @@ mod tests {
             .spawn()
             .unwrap();
         let started = Instant::now();
-        let error = wait_for_pids(
-            &[stuck_a.id(), stuck_b.id()],
-            Duration::from_millis(250),
-        )
-        .unwrap_err();
+        let error =
+            wait_for_pids(&[stuck_a.id(), stuck_b.id()], Duration::from_millis(250)).unwrap_err();
         let elapsed = started.elapsed();
         let _ = stuck_a.kill();
         let _ = stuck_b.kill();

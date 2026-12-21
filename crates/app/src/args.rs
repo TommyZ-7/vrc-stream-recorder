@@ -165,10 +165,18 @@ impl AppArgs {
             roles.push("--apply-update");
         }
         if daemon {
-            roles.push(if self.daemon { "--daemon" } else { "--autostart" });
+            roles.push(if self.daemon {
+                "--daemon"
+            } else {
+                "--autostart"
+            });
         }
         if gui {
-            roles.push(if self.settings { "--settings" } else { "--show-settings" });
+            roles.push(if self.settings {
+                "--settings"
+            } else {
+                "--show-settings"
+            });
         }
         if roles.len() > 1 {
             return Err(AppArgsError::ConflictingRoles(roles.join(" + ")));
@@ -251,7 +259,10 @@ mod tests {
     #[test]
     fn mode_resolution_covers_all_flags_and_rejects_conflicts() {
         assert_eq!(
-            AppArgs::parse_from(["app"]).unwrap().resolve_mode().unwrap(),
+            AppArgs::parse_from(["app"])
+                .unwrap()
+                .resolve_mode()
+                .unwrap(),
             AppMode::Launcher(LauncherArgs::default())
         );
         assert_eq!(

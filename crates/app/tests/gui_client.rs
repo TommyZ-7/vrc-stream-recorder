@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
 use vrc_app::gui::focus::FocusListener;
-use vrc_app::gui::{
-    ConnectionState, GuiState, SaveStatus, spawn_gui_session,
-};
+use vrc_app::gui::{ConnectionState, GuiState, SaveStatus, spawn_gui_session};
 use vrc_core::config::{Config, ConfigFieldError, Language};
 use vrc_core::state::{AppSnapshot, State};
 use vrc_ipc::{
@@ -79,9 +77,7 @@ fn state_frame(snapshot: AppSnapshot, config: Config, revision: u64) -> ServerFr
     }))
 }
 
-fn next_command_ignoring_diagnostics(
-    conn: &mut FrameConnection,
-) -> (u64, DaemonCommand) {
+fn next_command_ignoring_diagnostics(conn: &mut FrameConnection) -> (u64, DaemonCommand) {
     loop {
         match recv_request(conn, Duration::from_secs(3)) {
             ClientRequest::Command {
@@ -118,7 +114,10 @@ fn wait_gui_state(
         if predicate(&current) {
             return current;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for GUI state: {current:?}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for GUI state: {current:?}"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -161,29 +160,20 @@ fn hello_state_and_command_roundtrip_update_cached_state() {
                 result: Ok(CommandOutcome::Completed),
             },
         );
-        send_frame(
-            &mut conn,
-            &state_frame(AppSnapshot::default(), config, 3),
-        );
+        send_frame(&mut conn, &state_frame(AppSnapshot::default(), config, 3));
         let _ = release_rx.recv();
     });
 
-    let session = spawn_gui_session(
-        endpoint,
-        false,
-        paths_for(dir.path()),
-        Config::default(),
-    );
+    let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
     let connected = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
-        matches!(state.connection, ConnectionState::Connected { daemon_pid: 555 })
-            && state.snapshot == AppSnapshot::default()
+        matches!(
+            state.connection,
+            ConnectionState::Connected { daemon_pid: 555 }
+        ) && state.snapshot == AppSnapshot::default()
     });
     assert_eq!(connected.config.system.language, Language::Ja);
     assert_eq!(connected.config_revision, 3);
-    assert_eq!(
-        session.i18n.read().unwrap().language(),
-        Language::Ja
-    );
+    assert_eq!(session.i18n.read().unwrap().language(), Language::Ja);
 
     session.actions.send(UiAction::Start).unwrap();
     let recording = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
@@ -196,8 +186,14 @@ fn hello_state_and_command_roundtrip_update_cached_state() {
         state.snapshot.state == State::Idle
     });
     assert_eq!(idle.snapshot.state, State::Idle);
-    assert_eq!(seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(), DaemonCommand::Start);
-    assert_eq!(seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(), DaemonCommand::Stop);
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        DaemonCommand::Start
+    );
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        DaemonCommand::Stop
+    );
 
     let _ = release_tx.send(());
     drop(session);
@@ -268,7 +264,10 @@ fn save_response_success_rejected_and_failure_update_save_status() {
 
     let mut first = Config::default();
     first.output.dir = dir.path().join("saved").display().to_string();
-    session.actions.send(UiAction::SaveConfig(first.clone())).unwrap();
+    session
+        .actions
+        .send(UiAction::SaveConfig(first.clone()))
+        .unwrap();
     let succeeded = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
         matches!(state.save_status, SaveStatus::Succeeded { .. })
     });
@@ -281,7 +280,10 @@ fn save_response_success_rejected_and_failure_update_save_status() {
     );
     assert_eq!(succeeded.config, first);
 
-    session.actions.send(UiAction::SaveConfig(first.clone())).unwrap();
+    session
+        .actions
+        .send(UiAction::SaveConfig(first.clone()))
+        .unwrap();
     let rejected = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
         matches!(state.save_status, SaveStatus::Rejected { .. })
     });
@@ -320,29 +322,28 @@ fn diagnostics_chunks_are_reassembled_into_cached_text() {
             &state_frame(AppSnapshot::default(), Config::default(), 0),
         );
         loop {
-            match recv_request(&mut conn, Duration::from_secs(2)) {
-                ClientRequest::GetDiagnostics { request_id } => {
-                    send_frame(
-                        &mut conn,
-                        &ServerFrame::DiagnosticsChunk {
-                            request_id,
-                            seq: 0,
-                            final_chunk: false,
-                            text: "一行目: 日本語 ".into(),
-                        },
-                    );
-                    send_frame(
-                        &mut conn,
-                        &ServerFrame::DiagnosticsChunk {
-                            request_id,
-                            seq: 1,
-                            final_chunk: true,
-                            text: "二行目".into(),
-                        },
-                    );
-                    break;
-                }
-                _ => {}
+            if let ClientRequest::GetDiagnostics { request_id } =
+                recv_request(&mut conn, Duration::from_secs(2))
+            {
+                send_frame(
+                    &mut conn,
+                    &ServerFrame::DiagnosticsChunk {
+                        request_id,
+                        seq: 0,
+                        final_chunk: false,
+                        text: "一行目: 日本語 ".into(),
+                    },
+                );
+                send_frame(
+                    &mut conn,
+                    &ServerFrame::DiagnosticsChunk {
+                        request_id,
+                        seq: 1,
+                        final_chunk: true,
+                        text: "二行目".into(),
+                    },
+                );
+                break;
             }
         }
         let _ = release_rx.recv();
@@ -410,7 +411,10 @@ fn disconnect_marks_gui_disconnected_and_does_not_stop_daemon_or_auto_restart() 
 
     let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
     wait_gui_state(&session.state, Duration::from_secs(2), |state| {
-        matches!(state.connection, ConnectionState::Connected { daemon_pid: 558 })
+        matches!(
+            state.connection,
+            ConnectionState::Connected { daemon_pid: 558 }
+        )
     });
     let _ = drop_tx.send(());
     let disconnected = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
@@ -430,7 +434,10 @@ fn disconnect_marks_gui_disconnected_and_does_not_stop_daemon_or_auto_restart() 
 
     session.actions.send(UiAction::Reconnect).unwrap();
     let reconnected = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
-        matches!(state.connection, ConnectionState::Connected { daemon_pid: 559 })
+        matches!(
+            state.connection,
+            ConnectionState::Connected { daemon_pid: 559 }
+        )
     });
     assert_eq!(
         reconnected.connection,
@@ -441,10 +448,9 @@ fn disconnect_marks_gui_disconnected_and_does_not_stop_daemon_or_auto_restart() 
     drop(session);
     let commands = server.join().unwrap();
     assert!(
-        !commands.iter().any(|command| matches!(
-            command,
-            DaemonCommand::Stop | DaemonCommand::Quit
-        )),
+        !commands
+            .iter()
+            .any(|command| matches!(command, DaemonCommand::Stop | DaemonCommand::Quit)),
         "disconnecting or reconnecting the GUI must not stop the daemon: {commands:?}"
     );
 }
@@ -478,7 +484,9 @@ fn shutdown_event_requests_window_close_without_sending_quit() {
     });
 
     let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
-    let state = wait_gui_state(&session.state, Duration::from_secs(2), |state| state.closing);
+    let state = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        state.closing
+    });
     assert!(state.closing);
     drop(session);
     server.join().unwrap();

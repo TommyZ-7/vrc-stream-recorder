@@ -586,7 +586,7 @@ impl Shell {
     pub fn new(
         config: Config,
         paths: Box<dyn AppPaths>,
-            commands: Sender<Command>,
+        commands: Sender<Command>,
         snapshot: Arc<RwLock<AppSnapshot>>,
         tray_rx: Receiver<TrayCommand>,
         effects_rx: Receiver<ShellEvent>,

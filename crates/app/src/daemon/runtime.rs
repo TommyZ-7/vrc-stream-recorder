@@ -30,11 +30,11 @@ use crate::controller::{
 use crate::daemon::ipc_bridge::IpcBridge;
 use crate::daemon::settings_launcher::SettingsLauncher;
 use crate::immediate::{SignalWatcher, spawn_signal_watcher};
-use crate::update::GuiRegistry;
 use crate::shell::{
-    ShellEvent, SharedOsc, map_tray_command, osc_unavailable_message,
-    partition_effects, spawn_remote_dispatcher_with_stop, spawn_tray_watcher,
+    SharedOsc, ShellEvent, map_tray_command, osc_unavailable_message, partition_effects,
+    spawn_remote_dispatcher_with_stop, spawn_tray_watcher,
 };
+use crate::update::GuiRegistry;
 
 const CONFIG_FILE: &str = "config.toml";
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -256,19 +256,11 @@ impl DaemonRuntime {
             Some(tray) => {
                 let tray_backend: Arc<dyn TrayBackend> = Arc::from(tray);
                 let stop = Arc::new(AtomicBool::new(false));
-                let (wake, handle) = spawn_tray_watcher(
-                    tray_backend,
-                    snapshot.clone(),
-                    i18n.clone(),
-                    stop.clone(),
-                );
+                let (wake, handle) =
+                    spawn_tray_watcher(tray_backend, snapshot.clone(), i18n.clone(), stop.clone());
                 (Some(wake), Some(handle), stop)
             }
-            None => (
-                None,
-                None,
-                Arc::new(AtomicBool::new(true)),
-            ),
+            None => (None, None, Arc::new(AtomicBool::new(true))),
         };
 
         let (bg_tx, bg_rx) = bounded::<BackgroundEvent>(64);
@@ -307,8 +299,8 @@ impl DaemonRuntime {
                     match launcher_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(()) => {
                             if let Err(err) = settings_launcher.open_settings() {
-                                let _ = launcher_bg
-                                    .send(BackgroundEvent::SettingsLaunchFailed(err));
+                                let _ =
+                                    launcher_bg.send(BackgroundEvent::SettingsLaunchFailed(err));
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -453,7 +445,10 @@ impl DaemonRuntime {
                     self.quit = true;
                     return;
                 }
-                SideEffect::ConfigSaveFinished { request_id, outcome } => {
+                SideEffect::ConfigSaveFinished {
+                    request_id,
+                    outcome,
+                } => {
                     self.finish_save(request_id, outcome);
                 }
             }
@@ -512,12 +507,7 @@ impl DaemonRuntime {
         self.bridge.send_state(client, self.state_frame());
     }
 
-    fn handle_daemon_command(
-        &mut self,
-        client: ClientId,
-        request_id: u64,
-        command: DaemonCommand,
-    ) {
+    fn handle_daemon_command(&mut self, client: ClientId, request_id: u64, command: DaemonCommand) {
         let immediate = match command {
             DaemonCommand::Start => {
                 self.submit_command(Command::Start {
@@ -570,12 +560,17 @@ impl DaemonRuntime {
             }
         };
         if immediate {
-            self.bridge.respond(client, request_id, Ok(CommandOutcome::Completed));
+            self.bridge
+                .respond(client, request_id, Ok(CommandOutcome::Completed));
         }
     }
 
     fn submit_command(&self, command: Command) {
-        if self.input_tx.send(ControllerInput::Command(command)).is_err() {
+        if self
+            .input_tx
+            .send(ControllerInput::Command(command))
+            .is_err()
+        {
             log::warn!("controller input channel is unavailable");
         }
     }
@@ -600,11 +595,7 @@ impl DaemonRuntime {
             BackgroundEvent::Tray(TrayCommand::OpenSettings) => self.request_settings_launch(),
             BackgroundEvent::Tray(command) => {
                 let mapped = map_tray_command(command);
-                if self
-                    .command_tx
-                    .send(mapped)
-                    .is_err()
-                {
+                if self.command_tx.send(mapped).is_err() {
                     log::warn!("failed to forward a tray command to the controller");
                 }
             }
@@ -887,7 +878,11 @@ impl DaemonRuntime {
         }
         self.remote_stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.remote_thread.take() {
-            wait_for_thread(handle, REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT, "remote dispatcher");
+            wait_for_thread(
+                handle,
+                REMOTE_DISPATCHER_SHUTDOWN_TIMEOUT,
+                "remote dispatcher",
+            );
         }
         self.stop_osc_service();
         self.tray_watch_stop.store(true, Ordering::SeqCst);

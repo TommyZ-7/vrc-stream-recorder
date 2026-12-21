@@ -22,12 +22,12 @@ pub mod update;
 #[cfg(target_os = "linux")]
 pub mod update_helper;
 
-pub use commands::{Command, StartOrigin, StopOrigin};
-pub use controller::{
-    Controller, ControllerDeps, ControllerInput, SaveConfigOutcome, SideEffect,
-};
 pub use args::{AppArgs, AppArgsError, AppMode, GuiArgs, LauncherArgs};
+pub use commands::{Command, StartOrigin, StopOrigin};
+pub use controller::{Controller, ControllerDeps, ControllerInput, SaveConfigOutcome, SideEffect};
+pub use process::{
+    DetachedChild, LaunchError, ensure_daemon, launch_or_focus_settings, spawn_detached,
+};
 pub use shell::{Shell, ShellEvent, spawn_controller};
-pub use process::{DetachedChild, LaunchError, ensure_daemon, launch_or_focus_settings, spawn_detached};
 pub use snapshot::AppSnapshot;
 pub use update::{ClientUpdateBackend, UpdateBackend};

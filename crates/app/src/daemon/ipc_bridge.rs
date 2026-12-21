@@ -35,15 +35,15 @@ impl IpcBridge {
     /// headless but able to record; it never prevents daemon startup.
     pub fn new(listener: Option<FrameListener>, protocol_version: u32) -> Self {
         let (events_tx, events_rx) = bounded(SERVER_EVENT_CAPACITY);
-        let server = listener.and_then(
-            |listener| match serve(listener, protocol_version, events_tx.clone()) {
+        let server = listener.and_then(|listener| {
+            match serve(listener, protocol_version, events_tx.clone()) {
                 Ok(server) => Some(server),
                 Err(err) => {
                     log::warn!("daemon IPC server unavailable: {err}");
                     None
                 }
-            },
-        );
+            }
+        });
         Self {
             server,
             events_rx,
@@ -78,13 +78,8 @@ impl IpcBridge {
     pub fn remember_save(&mut self, client: ClientId, request_id: u64) -> u64 {
         let internal_id = self.next_internal_save_id;
         self.next_internal_save_id = self.next_internal_save_id.wrapping_add(1);
-        self.pending_saves.insert(
-            internal_id,
-            PendingSave {
-                client,
-                request_id,
-            },
-        );
+        self.pending_saves
+            .insert(internal_id, PendingSave { client, request_id });
         internal_id
     }
 
@@ -143,4 +138,3 @@ impl IpcBridge {
         self.events_tx.clone()
     }
 }
-

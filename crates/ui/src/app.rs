@@ -68,10 +68,8 @@ impl SettingsApp {
             .read()
             .map(|state| state.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        let mut model = SettingsModel::new(
-            state.config.clone(),
-            state.snapshot.state.is_recording(),
-        );
+        let mut model =
+            SettingsModel::new(state.config.clone(), state.snapshot.state.is_recording());
         model.apply_gui_state(&state);
 
         SettingsApp {
@@ -166,10 +164,7 @@ impl SettingsApp {
                         )
                         .color(theme::ERROR),
                     );
-                    if ui
-                        .button(i18n.t("settings.connection.reconnect"))
-                        .clicked()
-                    {
+                    if ui.button(i18n.t("settings.connection.reconnect")).clicked() {
                         self.send(UiAction::Reconnect);
                     }
                 });
@@ -178,10 +173,9 @@ impl SettingsApp {
         }
         if let Some(error) = &self.model.operation_error {
             ui.label(
-                egui::RichText::new(i18n.tf(
-                    "settings.operation.failed",
-                    &[("detail", error.as_str())],
-                ))
+                egui::RichText::new(
+                    i18n.tf("settings.operation.failed", &[("detail", error.as_str())]),
+                )
                 .color(theme::ERROR),
             );
         }
@@ -192,10 +186,9 @@ impl SettingsApp {
             ui.add_space(4.0);
             if let Some(error) = &self.model.save_error {
                 ui.label(
-                    egui::RichText::new(i18n.tf(
-                        "settings.save.failed",
-                        &[("detail", error.as_str())],
-                    ))
+                    egui::RichText::new(
+                        i18n.tf("settings.save.failed", &[("detail", error.as_str())]),
+                    )
                     .color(theme::ERROR),
                 );
             } else if self.model.save_pending() {
@@ -1185,8 +1178,7 @@ mod tests {
             immediate_signal: false,
             ..AppSnapshot::default()
         };
-        let mut app =
-            app_with_config_and_snapshot(&ctx, deps, Config::default(), snapshot);
+        let mut app = app_with_config_and_snapshot(&ctx, deps, Config::default(), snapshot);
 
         assert!(app.model.immediate_mode);
         assert!(!app.model.immediate_signal);
@@ -1297,12 +1289,8 @@ mod tests {
     fn recording_state_renders_output_and_audio_with_elapsed_header() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        let mut app = app_with_config_and_snapshot(
-            &ctx,
-            deps,
-            Config::default(),
-            recording_snapshot(),
-        );
+        let mut app =
+            app_with_config_and_snapshot(&ctx, deps, Config::default(), recording_snapshot());
 
         for tab in [Tab::Output, Tab::Audio] {
             app.tab = tab;
@@ -1339,7 +1327,8 @@ mod tests {
     fn focus_request_restores_and_focuses_window() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
-        deps.focus_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+        deps.focus_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut app = SettingsApp::with_context(&ctx, deps);
         let output = ctx.run(egui::RawInput::default(), |ctx| app.draw(ctx));
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;

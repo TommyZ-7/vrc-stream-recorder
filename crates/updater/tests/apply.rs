@@ -87,8 +87,12 @@ impl CommandRunner for FakeRunner {
         wait_pids: &[u32],
         timeout: Duration,
     ) -> Result<(), UpdateError> {
-        self.after_exits
-            .push((program.to_owned(), args.to_vec(), wait_pids.to_vec(), timeout));
+        self.after_exits.push((
+            program.to_owned(),
+            args.to_vec(),
+            wait_pids.to_vec(),
+            timeout,
+        ));
         if self.fail_after_exit {
             return Err(UpdateError::Io(std::io::Error::other(
                 "simulated relaunch failure",

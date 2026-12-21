@@ -10,25 +10,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use semver::Version;
 use vrc_app::daemon::settings_launcher::SettingsLauncher;
 use vrc_app::daemon::{DaemonParts, placeholder_settings_launcher};
+use vrc_app::update::{GuiRegistry, UpdateBackend};
 use vrc_core::config::{Config, Language};
 use vrc_core::error::{FinalizeError, StartError};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{RecordingSession, ResolvedPath, State, StopReason};
 use vrc_diagnostics::Diagnostics;
-use vrc_gstpipe::engine::{
-    EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest,
-};
+use vrc_gstpipe::engine::{EngineEvent, FinalizeResult, RecordingEngine, SplitError, StartRequest};
 use vrc_ipc::{
     ClientKind, ClientRequest, CommandError, CommandOutcome, DaemonCommand, FrameConnection,
     FrameListener, PROTOCOL_VERSION, ServerFrame, StateFrame, daemon_endpoint,
 };
-use semver::Version;
-use vrc_app::update::{GuiRegistry, UpdateBackend};
 use vrc_osc::OscEvent;
-use vrc_platform::tray::TrayCommand;
 use vrc_platform::audio::Notification;
+use vrc_platform::tray::TrayCommand;
 use vrc_test_support::fake::{
     FakeAudioInput, FakeClock, FakeDisk, FakeNotifier, FakeOsc, FakePaths, FakeVideoInput,
 };
@@ -216,16 +214,8 @@ impl Harness {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                temp.path(),
-                std::fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
-            std::fs::set_permissions(
-                &runtime_dir,
-                std::fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
 
         if write_config {
@@ -400,7 +390,10 @@ impl Client {
     }
 
     fn send_command(&mut self, request_id: u64, command: DaemonCommand) {
-        self.send_request(&ClientRequest::Command { request_id, command });
+        self.send_request(&ClientRequest::Command {
+            request_id,
+            command,
+        });
     }
 
     fn recv(&mut self, timeout: Duration) -> ServerFrame {
@@ -439,9 +432,7 @@ fn recv_frame(connection: &mut FrameConnection, timeout: Duration) -> ServerFram
 fn try_connect_client(endpoint: &Path, pid: u32) -> Option<Client> {
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        if let Ok(mut connection) =
-            FrameConnection::connect(endpoint, Duration::from_millis(100))
-        {
+        if let Ok(mut connection) = FrameConnection::connect(endpoint, Duration::from_millis(100)) {
             let hello = serde_json::to_vec(&ClientRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 kind: ClientKind::SettingsGui,
@@ -475,7 +466,10 @@ fn wait_for_notification(
         if let Some(found) = notifier.notifications().into_iter().find(|n| predicate(n)) {
             return found;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for notification");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for notification"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -489,10 +483,7 @@ fn daemon_publishes_initial_state_and_handles_start_stop_over_ipc() {
     assert_eq!(initial.config, h.config);
     assert_eq!(initial.config_revision, 0);
 
-    client.send_command(
-        1,
-        DaemonCommand::Start,
-    );
+    client.send_command(1, DaemonCommand::Start);
     let recording = client.recv_state_where(Duration::from_secs(2), |state| {
         state.snapshot.state.is_recording()
     });
@@ -538,7 +529,10 @@ fn client_save_succeeds_only_after_reload_and_revision_publish() {
                     saw_state_before_response = true;
                 }
             }
-            ServerFrame::Response { request_id, result } if request_id == 10 => {
+            ServerFrame::Response {
+                request_id: 10,
+                result,
+            } => {
                 break result;
             }
             _ => {}
@@ -554,10 +548,7 @@ fn client_save_succeeds_only_after_reload_and_revision_publish() {
         state.config_revision == 1 && state.config == saved
     });
     assert_eq!(second_state.config, saved);
-    assert_eq!(
-        h.i18n.read().unwrap().language(),
-        Language::Ja
-    );
+    assert_eq!(h.i18n.read().unwrap().language(), Language::Ja);
     let persisted = Config::load(&h.config_path()).unwrap();
     assert_eq!(persisted, saved);
     h.shutdown();
@@ -571,14 +562,14 @@ fn client_save_rejected_or_write_failed_leaves_config_and_revision_unchanged() {
 
     let mut invalid = h.config.clone();
     invalid.osc.listen_port = 0;
-    client.send_command(
-        11,
-        DaemonCommand::SaveConfig { config: invalid },
-    );
+    client.send_command(11, DaemonCommand::SaveConfig { config: invalid });
     let response = loop {
-        match client.recv(Duration::from_secs(2)) {
-            ServerFrame::Response { request_id: 11, result } => break result,
-            _ => {}
+        if let ServerFrame::Response {
+            request_id: 11,
+            result,
+        } = client.recv(Duration::from_secs(2))
+        {
+            break result;
         }
     };
     match response {
@@ -605,9 +596,12 @@ fn client_save_rejected_or_write_failed_leaves_config_and_revision_unchanged() {
     }
     client.send_command(12, DaemonCommand::SaveConfig { config: valid });
     let response = loop {
-        match client.recv(Duration::from_secs(2)) {
-            ServerFrame::Response { request_id: 12, result } => break result,
-            _ => {}
+        if let ServerFrame::Response {
+            request_id: 12,
+            result,
+        } = client.recv(Duration::from_secs(2))
+        {
+            break result;
         }
     };
     match response {
@@ -646,12 +640,16 @@ fn osc_config_change_increments_revision_and_broadcasts_to_clients() {
         .send(OscEvent::ImmediateMode(true))
         .expect("OSC bridge is running");
 
-    let changed = client.recv_state_where(Duration::from_secs(2), |state| {
-        state.config_revision == 1
-    });
+    let changed =
+        client.recv_state_where(Duration::from_secs(2), |state| state.config_revision == 1);
     assert!(changed.config.system.immediate_mode);
     assert_eq!(changed.config_revision, 1);
-    assert!(Config::load(&h.config_path()).unwrap().system.immediate_mode);
+    assert!(
+        Config::load(&h.config_path())
+            .unwrap()
+            .system
+            .immediate_mode
+    );
     h.shutdown();
 }
 
@@ -669,11 +667,19 @@ fn first_settings_gui_connection_writes_defaults_once_if_config_missing() {
 
     let mut custom = h.config.clone();
     custom.output.dir = h.root.join("out-custom").display().to_string();
-    first.send_command(20, DaemonCommand::SaveConfig { config: custom.clone() });
+    first.send_command(
+        20,
+        DaemonCommand::SaveConfig {
+            config: custom.clone(),
+        },
+    );
     let response = loop {
-        match first.recv(Duration::from_secs(2)) {
-            ServerFrame::Response { request_id: 20, result } => break result,
-            _ => {}
+        if let ServerFrame::Response {
+            request_id: 20,
+            result,
+        } = first.recv(Duration::from_secs(2))
+        {
+            break result;
         }
     };
     assert_eq!(response, Ok(CommandOutcome::ConfigSaved { revision: 2 }));
@@ -683,7 +689,10 @@ fn first_settings_gui_connection_writes_defaults_once_if_config_missing() {
     let state = second.recv_initial_state();
     assert_eq!(state.config_revision, 2);
     assert_eq!(state.config.output.dir, custom.output.dir);
-    assert_eq!(Config::load(&h.config_path()).unwrap().output.dir, custom.output.dir);
+    assert_eq!(
+        Config::load(&h.config_path()).unwrap().output.dir,
+        custom.output.dir
+    );
     h.shutdown();
 }
 
@@ -746,9 +755,11 @@ fn first_run_config_write_failure_notifies_without_blocking_connection() {
     let mut client = Client::connect(&endpoint, 207);
     let state = client.recv_initial_state();
     assert_eq!(state.config_revision, 0);
-    wait_for_notification(&notifier, Duration::from_secs(2), |notification| {
-        matches!(notification, Notification::Other(message) if message.contains("initial config"))
-    });
+    wait_for_notification(
+        &notifier,
+        Duration::from_secs(2),
+        |notification| matches!(notification, Notification::Other(message) if message.contains("initial config")),
+    );
     client.send_command(99, DaemonCommand::Quit);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !join.is_finished() && Instant::now() < deadline {
@@ -779,24 +790,22 @@ fn diagnostics_request_is_chunked_through_ipc_and_reassembles() {
     let mut chunks = 0usize;
     let mut last_seq = None;
     loop {
-        match client.recv(Duration::from_secs(5)) {
-            ServerFrame::DiagnosticsChunk {
-                request_id: 44,
-                seq,
-                final_chunk,
-                text,
-            } => {
-                if let Some(previous) = last_seq {
-                    assert_eq!(seq, previous + 1);
-                }
-                last_seq = Some(seq);
-                chunks += 1;
-                assembled.push_str(&text);
-                if final_chunk {
-                    break;
-                }
+        if let ServerFrame::DiagnosticsChunk {
+            request_id: 44,
+            seq,
+            final_chunk,
+            text,
+        } = client.recv(Duration::from_secs(5))
+        {
+            if let Some(previous) = last_seq {
+                assert_eq!(seq, previous + 1);
             }
-            _ => {}
+            last_seq = Some(seq);
+            chunks += 1;
+            assembled.push_str(&text);
+            if final_chunk {
+                break;
+            }
         }
     }
     assert!(chunks >= 2, "large diagnostics must be split into chunks");
@@ -816,9 +825,11 @@ fn tray_settings_launch_failure_or_hang_does_not_block_recording() {
     let _ = client.recv_initial_state();
 
     h.tray_tx.send(TrayCommand::OpenSettings).unwrap();
-    wait_for_notification(&h.notifier, Duration::from_secs(2), |notification| {
-        matches!(notification, Notification::Other(message) if message.contains("no display"))
-    });
+    wait_for_notification(
+        &h.notifier,
+        Duration::from_secs(2),
+        |notification| matches!(notification, Notification::Other(message) if message.contains("no display")),
+    );
     assert!(called.load(Ordering::SeqCst));
 
     client.send_command(1, DaemonCommand::Start);
@@ -1003,15 +1014,15 @@ fn update_apply_success_shutdowns_gui_and_exits_daemon() {
         if remaining.is_zero() {
             break;
         }
-        match client.recv(remaining) {
-            ServerFrame::Shutdown => {
-                saw_shutdown = true;
-                break;
-            }
-            _ => {}
+        if client.recv(remaining) == ServerFrame::Shutdown {
+            saw_shutdown = true;
+            break;
         }
     }
-    assert!(saw_shutdown, "GUI must receive Shutdown after an applied update");
+    assert!(
+        saw_shutdown,
+        "GUI must receive Shutdown after an applied update"
+    );
     assert!(h.wait_finished(Duration::from_secs(3)));
     assert_eq!(backend_handle.inner.lock().unwrap().apply_calls, 1);
 }

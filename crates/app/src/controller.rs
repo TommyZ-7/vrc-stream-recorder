@@ -80,6 +80,7 @@ pub enum ControllerInput {
 }
 
 /// Explicit outcome of one settings-GUI save request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum SaveConfigOutcome {
     /// Config was validated, written atomically, and applied.
@@ -91,6 +92,7 @@ pub enum SaveConfigOutcome {
 }
 
 /// Something the app shell must do after handling a command.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum SideEffect {
     /// Show a desktop notification.
@@ -204,7 +206,10 @@ impl Controller {
             ControllerInput::Command(cmd) => self.handle_command(cmd),
             ControllerInput::SaveConfig { request_id, config } => {
                 let (outcome, mut effects) = self.save_config_transaction(config);
-                effects.push(SideEffect::ConfigSaveFinished { request_id, outcome });
+                effects.push(SideEffect::ConfigSaveFinished {
+                    request_id,
+                    outcome,
+                });
                 effects
             }
         }
@@ -1003,12 +1008,12 @@ impl Controller {
                     self.localized("notify.invalid_config")
                 )))]
             }
-            SaveConfigOutcome::WriteFailed(message) => vec![SideEffect::Notify(
-                Notification::Other(format!(
+            SaveConfigOutcome::WriteFailed(message) => {
+                vec![SideEffect::Notify(Notification::Other(format!(
                     "{}: {message}",
                     self.localized("notify.save_failed")
-                )),
-            )],
+                )))]
+            }
         }
     }
 

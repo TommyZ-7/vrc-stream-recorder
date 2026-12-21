@@ -33,6 +33,7 @@ impl Default for RequestIds {
 }
 
 /// What kind of response a request expects.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestKind {
     Simple,
@@ -40,6 +41,7 @@ pub enum RequestKind {
 }
 
 /// Result of interpreting one UI action.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranslatedAction {
     Request {
@@ -94,14 +96,20 @@ mod tests {
     #[test]
     fn close_is_local_and_does_not_allocate_a_request_id() {
         let ids = RequestIds::new();
-        assert_eq!(translate_action(UiAction::Close, &ids), TranslatedAction::LocalClose);
+        assert_eq!(
+            translate_action(UiAction::Close, &ids),
+            TranslatedAction::LocalClose
+        );
         assert_eq!(ids.next(), 1);
     }
 
     #[test]
     fn reconnect_is_a_local_control_action() {
         let ids = RequestIds::new();
-        assert_eq!(translate_action(UiAction::Reconnect, &ids), TranslatedAction::Reconnect);
+        assert_eq!(
+            translate_action(UiAction::Reconnect, &ids),
+            TranslatedAction::Reconnect
+        );
         assert_eq!(ids.next(), 1);
     }
 }
