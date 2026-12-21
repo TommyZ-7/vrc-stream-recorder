@@ -50,6 +50,9 @@ impl IsolatedEnv {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        #[cfg(windows)]
+        let config_file = config_home.join("VRCStreamRecorder").join("config.toml");
+        #[cfg(not(windows))]
         let config_file = config_home.join("vrc-stream-recorder").join("config.toml");
         let mut config = Config::default();
         config.output.dir = output_dir.display().to_string();
