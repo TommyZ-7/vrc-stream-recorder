@@ -62,7 +62,14 @@ const WINDOWS_REQUIRED: &[&str] = &[
 ];
 
 /// Hardware encoders and GPU converters that improve Linux performance.
-const LINUX_OPTIONAL: &[&str] = &["vapostproc", "vah264enc", "nvh264enc", "vulkanh264enc"];
+const LINUX_OPTIONAL: &[&str] = &[
+    "vapostproc",
+    "vah264enc",
+    "nvh264enc",
+    "vulkanh264enc",
+    "glupload",
+    "gldownload",
+];
 
 /// Hardware encoders and GPU upload used by improved Windows paths.
 const WINDOWS_OPTIONAL: &[&str] = &["nvd3d11h264enc", "amfh264enc", "qsvh264enc", "d3d11upload"];
@@ -258,7 +265,15 @@ mod tests {
     fn optional_elements_are_listed_per_platform() {
         assert_eq!(
             optional_elements(Platform::Linux),
-            ["vapostproc", "vah264enc", "nvh264enc", "vulkanh264enc"].as_slice()
+            [
+                "vapostproc",
+                "vah264enc",
+                "nvh264enc",
+                "vulkanh264enc",
+                "glupload",
+                "gldownload",
+            ]
+            .as_slice()
         );
         assert_eq!(
             optional_elements(Platform::Windows),
