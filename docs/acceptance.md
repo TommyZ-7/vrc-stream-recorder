@@ -97,6 +97,26 @@
 確定は自動テストで確認済みです。実 Spout2PW / Spout2 の信号検出は、実機で
 VRChat カメラを開閉して確認するまで検証済みとしません。
 
+<a id="recording-start-probe-fix"></a>
+### 3.2 録画開始プローブ修正（2026-12-21）
+
+Linux の実映像入力で開始が必ず失敗する原因として、`pipewiresrc` がライブソースで
+あるにもかかわらず、プローブが `PAUSED` 状態で `ASYNC_DONE` を待っていた不具合を
+修正した。ライブソースは `PAUSED` で `NO_PREROLL` となり `ASYNC_DONE` を投稿しない
+ため、5 秒タイムアウトで `VideoUnavailable` になっていた。
+
+- 修正: `crates/platform-linux/src/video.rs` の `run_probe` を `PLAYING` に遷移させ、
+  ネゴシエート済み caps を上限時間付きでポーリングする方式に変更。
+- 回帰テスト: `video::tests::live_source_negotiates_caps_in_probe`
+  （ライブ `videotestsrc` で旧実装は 5 秒タイムアウトで失敗、修正後は成功）。
+- 開発環境の実バイナリ `--test-source` で OSC 開始/停止を確認:
+  - 手動 x264: `recording started` → `recording stopped ... reason=Osc`、MP4 2,240,553 bytes
+  - 自動エンコーダ: `vah264enc` 選択で録画・確定、MP4 5,981,282 bytes
+- 実 VRChat / Spout2PW の Linux 映像ノードは開発環境にないため、実入力での録画は
+  **未検証**。Windows の実入力・`--test-source` 録画も Windows 環境がないため
+  **未検証**。`--check` は Linux で `Missing: []`、PipeWire video はノード不在で
+  `none` を確認した。
+
 ## 4. 受け入れ済みの逸脱
 
 次の項目は、設計時に受け入れた逸脱です。未達を「検証済み」として扱いません。
