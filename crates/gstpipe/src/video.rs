@@ -762,6 +762,7 @@ mod tests {
         assert!(!caps_have_dmabuf(&system));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_dmabuf_source_imports_through_gl_before_conversion() {
         crate::init().unwrap();
