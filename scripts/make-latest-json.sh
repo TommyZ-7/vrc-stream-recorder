@@ -9,13 +9,13 @@
 #
 # Usage:
 #   scripts/make-latest-json.sh \
-#     --version 0.2.3 --repo TommyZ-7/vrc-stream-recorder --tag v0.2.3 \
+#     --version 0.2.4 --repo TommyZ-7/vrc-stream-recorder --tag v0.2.4 \
 #     --assets-dir dist \
-#     --windows VRCStreamRecorder-0.2.3-windows-x86_64-setup.exe \
-#     --appimage VRCStreamRecorder-0.2.3-linux-x86_64.AppImage \
-#     --deb VRCStreamRecorder-0.2.3-linux-x86_64.deb \
-#     --tar VRCStreamRecorder-0.2.3-linux-x86_64.tar.gz \
-#     --arch vrc-stream-recorder-0.2.3-1-x86_64.pkg.tar.zst \
+#     --windows VRCStreamRecorder-0.2.4-windows-x86_64-setup.exe \
+#     --appimage VRCStreamRecorder-0.2.4-linux-x86_64.AppImage \
+#     --deb VRCStreamRecorder-0.2.4-linux-x86_64.deb \
+#     --tar VRCStreamRecorder-0.2.4-linux-x86_64.tar.gz \
+#     --arch vrc-stream-recorder-0.2.4-1-x86_64.pkg.tar.zst \
 #     --notes-ja "..." --notes-en "..." \
 #     --out dist/latest.json
 #
