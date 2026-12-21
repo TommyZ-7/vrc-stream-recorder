@@ -810,12 +810,28 @@ fn source_frame_seen(last_frame: &Mutex<Option<Instant>>) -> bool {
     }
 }
 
+/// Factory name of the selected source, looking through source bins.
+fn source_factory_name(src: &gst::Element) -> String {
+    if let Some(factory) = src.factory() {
+        return factory.name().to_string();
+    }
+    if let Ok(bin) = src.clone().downcast::<gst::Bin>() {
+        if let Some(name) = bin
+            .children()
+            .into_iter()
+            .filter_map(|child| child.factory())
+            .map(|factory| factory.name().to_string())
+            .find(|name| name != "capsfilter")
+        {
+            return name;
+        }
+    }
+    "video".to_string()
+}
+
 /// Describe the selected source, conversion, and encoder for the UI.
 fn resolved_path(req: &StartRequest, encoder: &ResolvedEncoder) -> ResolvedPath {
-    let video = req
-        .video
-        .factory()
-        .map_or_else(|| "video".to_string(), |factory| factory.name().to_string());
+    let video = source_factory_name(&req.video);
 
     let convert = if encoder.spec.id == EncoderId::Va {
         "vapostproc"

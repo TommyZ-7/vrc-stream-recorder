@@ -48,8 +48,8 @@ body:
     id: version
     attributes:
       label: バージョン
-      description: "リリースタグ（例: v0.2.4）または commit hash"
-      placeholder: v0.2.4
+      description: "リリースタグ（例: v0.2.5）または commit hash"
+      placeholder: v0.2.5
     validations:
       required: true
 

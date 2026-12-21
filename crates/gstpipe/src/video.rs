@@ -161,7 +161,9 @@ pub fn build_video_chain(
         apply_source_framerate(&src, plan);
     }
 
-    let source_is_d3d11 = produces_d3d11(&src);
+    let source_caps = source_pad_caps(&src);
+    let source_is_d3d11 = caps_have_d3d11(&source_caps);
+    let source_is_dmabuf = platform != Platform::Windows && caps_have_dmabuf(&source_caps);
     let conversion = conversion_for(encoder, platform, source_is_d3d11);
     let last_frame = Arc::new(Mutex::new(None));
     let resolution = Arc::new(Mutex::new(None));
@@ -171,6 +173,15 @@ pub fn build_video_chain(
     let mut elements = Vec::new();
     elements.push(src);
     elements.push(make_element("queue")?);
+
+    // Spout2PW's PipeWire source delivers DMA-BUF frames with DRM modifiers
+    // that software converters cannot map and VA postproc may not support.
+    // Importing through GL and downloading to system memory gives every
+    // encoder candidate a real frame without changing the source negotiation.
+    if source_is_dmabuf {
+        elements.push(make_element("glupload")?);
+        elements.push(make_element("gldownload")?);
+    }
 
     if conversion == Conversion::Vulkan && gst::ElementFactory::find("vulkanupload").is_none() {
         return Err(pipeline_error("vulkanupload is not available"));
@@ -301,11 +312,11 @@ fn apply_source_framerate(src: &gst::Element, plan: &RecordingPlan) {
     src.set_property_from_value("framerate", &value);
 }
 
-/// Whether the source pad can produce D3D11 texture memory.
-fn produces_d3d11(src: &gst::Element) -> bool {
+/// Caps currently advertised by a source element's `src` pad.
+fn source_pad_caps(src: &gst::Element) -> gst::Caps {
     src.static_pad("src")
-        .map(|pad| caps_have_d3d11(&pad.query_caps(None)))
-        .unwrap_or(false)
+        .map(|pad| pad.query_caps(None))
+        .unwrap_or_else(gst::Caps::new_any)
 }
 
 /// Whether any structure in `caps` is a D3D11-memory feature.
@@ -313,6 +324,14 @@ fn caps_have_d3d11(caps: &gst::Caps) -> bool {
     (0..caps.size()).any(|index| {
         caps.features(index)
             .is_some_and(|features| features.contains("memory:D3D11Memory"))
+    })
+}
+
+/// Whether any structure in `caps` is a DMABuf-memory feature.
+fn caps_have_dmabuf(caps: &gst::Caps) -> bool {
+    (0..caps.size()).any(|index| {
+        caps.features(index)
+            .is_some_and(|features| features.contains("memory:DMABuf"))
     })
 }
 
@@ -727,5 +746,61 @@ mod tests {
             .field("format", "NV12")
             .build();
         assert!(!caps_have_d3d11(&system));
+    }
+    #[test]
+    fn dmabuf_memory_caps_are_detected() {
+        crate::init().unwrap();
+        let dmabuf = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .build();
+        assert!(caps_have_dmabuf(&dmabuf));
+
+        let system = gst::Caps::builder("video/x-raw")
+            .field("format", "NV12")
+            .build();
+        assert!(!caps_have_dmabuf(&system));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dmabuf_source_imports_through_gl_before_conversion() {
+        crate::init().unwrap();
+        if gst::ElementFactory::find("glupload").is_none()
+            || gst::ElementFactory::find("gldownload").is_none()
+        {
+            eprintln!("skipping: GL upload/download plugins are not installed");
+            return;
+        }
+        let plan = plan_1080p60();
+        let encoder = spec(EncoderId::X264);
+        let caps = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .field("drm-format", "AR24:0x020000044051ba01")
+            .build();
+
+        let inner = make_element("appsrc").unwrap();
+        let filter = make_element("capsfilter").unwrap();
+        filter.set_property("caps", &caps);
+        let source_bin = gst::Bin::new();
+        source_bin.add_many([&inner, &filter]).unwrap();
+        gst::Element::link_many([&inner, &filter]).unwrap();
+        let target = filter.static_pad("src").unwrap();
+        let ghost = gst::GhostPad::with_target(&target).unwrap();
+        source_bin.add_pad(&ghost).unwrap();
+
+        let chain =
+            build_video_chain(source_bin.upcast(), &plan, encoder, Platform::Linux).unwrap();
+        let children = chain.bin.children();
+        let has_factory = |name: &str| {
+            children.iter().any(|element| {
+                element
+                    .factory()
+                    .is_some_and(|factory| factory.name().as_str() == name)
+            })
+        };
+        assert!(has_factory("glupload"));
+        assert!(has_factory("gldownload"));
     }
 }

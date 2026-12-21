@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ const VRC_SENDER: &str = "VRCSender1";
 /// Lower-case match strings used when selecting the camera node.
 const VRC_SENDER_MATCH: &str = "vrcsender1";
 const SPOUT2PW_MATCH: &str = "spout2pw";
+
+/// DRM sentinel meaning the source did not advertise a fixed modifier.
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Maximum time `probe` waits for the source to negotiate caps.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,10 +154,33 @@ fn join_reader(
     result.map_err(PlatformError::from)
 }
 
+/// Raw video format advertised by a PipeWire node's `EnumFormat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeFormat {
+    format: String,
+    modifier: Option<u64>,
+}
+
+/// Discovered node plus the format metadata needed to negotiate with it.
+#[derive(Debug, Clone)]
+struct DiscoveredVideoNode {
+    node: VideoNode,
+    formats: Vec<NodeFormat>,
+}
+
+/// Relaxed caps used to negotiate with a probed node and later rebuild the
+/// recording source without pinning its resolution or frame rate.
+#[derive(Debug)]
+struct ProbedSourceCaps {
+    node_id: u32,
+    caps: gst::Caps,
+}
+
 /// PipeWire-backed video input for the Spout2PW camera.
 pub struct PipeWireVideoInput<R: CommandRunner> {
     runner: R,
     last_frame: Arc<Mutex<Option<Instant>>>,
+    probed_caps: Arc<Mutex<Option<ProbedSourceCaps>>>,
 }
 
 impl<R: CommandRunner> PipeWireVideoInput<R> {
@@ -162,54 +189,55 @@ impl<R: CommandRunner> PipeWireVideoInput<R> {
         Self {
             runner,
             last_frame: Arc::new(Mutex::new(None)),
+            probed_caps: Arc::new(Mutex::new(None)),
         }
     }
 
     /// List the PipeWire nodes that produce video.
     pub fn discover_nodes(&self) -> Result<Vec<VideoNode>, StartError> {
+        Ok(self
+            .discover_video_nodes()?
+            .into_iter()
+            .map(|discovered| discovered.node)
+            .collect())
+    }
+
+    fn discover_video_nodes(&self) -> Result<Vec<DiscoveredVideoNode>, StartError> {
         let json = self
             .runner
             .run("pw-dump", &[])
             .map_err(|err| unavailable(err.to_string()))?;
 
-        parse_video_nodes(&json).map_err(|err| unavailable(err.to_string()))
-    }
-}
-
-/// Resolve a DMABuf probe, retrying in system memory unless the source is HDR.
-///
-/// HDR is a property of the stream rather than of the memory transport, so an
-/// HDR result is authoritative and must not be retried. Every other failure
-/// (no DMABuf support, unparseable caps, and so on) falls back to the raw
-/// `video/x-raw` probe.
-fn finish_probe(
-    dmabuf: Result<VideoInputInfo, StartError>,
-    raw: impl FnOnce() -> Result<VideoInputInfo, StartError>,
-) -> Result<VideoInputInfo, StartError> {
-    match dmabuf {
-        Ok(info) => Ok(info),
-        Err(StartError::VideoHdrUnsupported) => Err(StartError::VideoHdrUnsupported),
-        Err(_) => raw(),
+        parse_discovered_video_nodes(&json).map_err(|err| unavailable(err.to_string()))
     }
 }
 
 impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
     fn probe(&self) -> Result<VideoInputInfo, StartError> {
-        let nodes = self.discover_nodes()?;
-        let node = select_vrc_node(&nodes).ok_or_else(missing_vrc_sender)?;
+        let discovered = self.discover_video_nodes()?;
+        let index = select_vrc_index(&discovered).ok_or_else(missing_vrc_sender)?;
+        let discovered_node = &discovered[index];
+        let node = &discovered_node.node;
 
-        // Prefer a DMABuf negotiation so the recording pipeline can stay on
-        // the GPU. If the node cannot deliver DMABuf, or the DMABuf caps
-        // cannot be interpreted, probe system memory and report the source as
-        // copy-based. HDR is authoritative and stops the fallback. Each probe
-        // tears its pipeline down before the next one starts.
-        let dmabuf = probe_caps(node.id, true)
-            .and_then(|caps| video_info_from_caps(&caps, Some(node.id), true));
+        ensure_gst()?;
+        let filter_caps = if discovered_node.formats.is_empty() {
+            // Nodes without exported EnumFormat metadata fall back to the
+            // broad raw-video negotiation used before format parsing existed.
+            gst::Caps::builder("video/x-raw").build()
+        } else {
+            probe_filter_caps(&discovered_node.formats)
+                .ok_or_else(|| unavailable("no supported raw video format in pw-dump EnumFormat"))?
+        };
 
-        finish_probe(dmabuf, || {
-            let caps = probe_caps(node.id, false)?;
-            video_info_from_caps(&caps, Some(node.id), false)
-        })
+        let info = probe_caps_with_timeout(node.id, filter_caps.clone())?;
+        *self
+            .probed_caps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ProbedSourceCaps {
+            node_id: node.id,
+            caps: filter_caps,
+        });
+        Ok(info)
     }
 
     fn build_src(&self, info: &VideoInputInfo) -> Result<gst::Element, StartError> {
@@ -224,7 +252,17 @@ impl<R: CommandRunner> VideoInput for PipeWireVideoInput<R> {
             .map_err(|err| pipeline_error(format!("failed to create pipewiresrc: {err}")))?;
 
         attach_frame_probe(&src, "pipewiresrc", &self.last_frame)?;
-        Ok(src)
+        let caps = self
+            .probed_caps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|probed| probed.node_id == node_id)
+            .map(|probed| probed.caps.clone());
+        match caps {
+            Some(caps) => wrap_source_with_caps(src, &caps),
+            None => Ok(src),
+        }
     }
 
     fn signal_present(&self) -> Result<bool, StartError> {
@@ -325,8 +363,17 @@ impl VideoInput for TestVideoInput {
 /// `PipeWire:Interface:Node` objects with a video source media class are
 /// returned: both legacy `Video/Source` nodes and Spout2PW's
 /// `Stream/Output/Video` stream nodes. A missing `node.description` falls back
-/// to the node name.
+/// to the node name. The stored id is PipeWire's `object.serial`, which is what
+/// `pipewiresrc target-object` expects; `id` is only a fallback for minimal
+/// fixtures and older dumps that omit the serial.
 pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error> {
+    Ok(parse_discovered_video_nodes(json)?
+        .into_iter()
+        .map(|discovered| discovered.node)
+        .collect())
+}
+
+fn parse_discovered_video_nodes(json: &str) -> Result<Vec<DiscoveredVideoNode>, serde_json::Error> {
     let objects: Vec<serde_json::Value> = serde_json::from_str(json)?;
     let mut nodes = Vec::new();
 
@@ -346,9 +393,10 @@ pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error
             continue;
         }
 
-        let Some(id) = object
-            .get("id")
+        let Some(id) = props
+            .get("object.serial")
             .and_then(serde_json::Value::as_u64)
+            .or_else(|| object.get("id").and_then(serde_json::Value::as_u64))
             .and_then(|id| u32::try_from(id).ok())
         else {
             continue;
@@ -364,15 +412,90 @@ pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| name.clone());
+        let formats = parse_enum_formats(&object);
 
-        nodes.push(VideoNode {
-            id,
-            name,
-            description,
+        nodes.push(DiscoveredVideoNode {
+            node: VideoNode {
+                id,
+                name,
+                description,
+            },
+            formats,
         });
     }
 
     Ok(nodes)
+}
+
+/// Parse fixed/choice raw video formats from a node's `EnumFormat` params.
+fn parse_enum_formats(object: &serde_json::Value) -> Vec<NodeFormat> {
+    object
+        .pointer("/info/params/EnumFormat")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let media_type = entry.get("mediaType")?.as_str()?;
+                    let media_subtype = entry.get("mediaSubtype")?.as_str()?;
+                    if media_type != "video" || media_subtype != "raw" {
+                        return None;
+                    }
+                    let format = entry.get("format")?.as_str()?.to_owned();
+                    let modifier = entry.get("modifier").and_then(serde_json::Value::as_u64);
+                    Some(NodeFormat { format, modifier })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build caps that match the raw formats advertised by a PipeWire node.
+///
+/// `gstpipewiresrc` converts SPA formats with a modifier into DMABuf
+/// `DMA_DRM` caps, and its caps sanitizer rejects DMABuf structures that omit
+/// `format` or `drm-format`. Building the filter from the node's own
+/// `EnumFormat` gives `pipewiresrc` an exact, valid intersection before the
+/// live negotiation starts instead of letting it fixate empty caps.
+fn probe_filter_caps(formats: &[NodeFormat]) -> Option<gst::Caps> {
+    let mut caps = gst::Caps::new_empty();
+    for format in formats {
+        let video_format = gst_video::VideoFormat::from_string(&format.format);
+        if video_format == gst_video::VideoFormat::Unknown {
+            continue;
+        }
+
+        let single = match format.modifier {
+            None => gst::Caps::builder("video/x-raw")
+                .field("format", format.format.as_str())
+                .build(),
+            Some(DRM_FORMAT_MOD_INVALID) => {
+                gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:DMABuf"]))
+                    .structure(
+                        gst::Structure::builder("video/x-raw")
+                            .field("format", format.format.as_str())
+                            .build(),
+                    )
+                    .build()
+            }
+            Some(modifier) => {
+                let Ok(fourcc) = gst_video::dma_drm_fourcc_from_format(video_format) else {
+                    continue;
+                };
+                let drm_format = gst_video::dma_drm_fourcc_to_string(fourcc, modifier);
+                let structure = gst::Structure::builder("video/x-raw")
+                    .field("format", "DMA_DRM")
+                    .field("drm-format", drm_format.as_str())
+                    .build();
+                gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:DMABuf"]))
+                    .structure(structure)
+                    .build()
+            }
+        };
+        caps.merge(single);
+    }
+
+    (caps.size() > 0).then_some(caps)
 }
 
 /// Whether a PipeWire `media.class` publishes video suitable for capture.
@@ -397,6 +520,17 @@ pub fn select_vrc_node(nodes: &[VideoNode]) -> Option<&VideoNode> {
             nodes
                 .iter()
                 .find(|node| node_contains(node, SPOUT2PW_MATCH))
+        })
+}
+
+fn select_vrc_index(nodes: &[DiscoveredVideoNode]) -> Option<usize> {
+    nodes
+        .iter()
+        .position(|discovered| node_contains(&discovered.node, VRC_SENDER_MATCH))
+        .or_else(|| {
+            nodes
+                .iter()
+                .position(|discovered| node_contains(&discovered.node, SPOUT2PW_MATCH))
         })
 }
 
@@ -438,12 +572,80 @@ fn last_frame_time(last_frame: &Mutex<Option<Instant>>) -> Option<Instant> {
         .unwrap_or_else(|poisoned| *poisoned.into_inner())
 }
 
+/// Wrap a raw `pipewiresrc` with the relaxed caps selected during probing.
+///
+/// Keeping the format/modifier constraint on the source itself guarantees
+/// `pipewiresrc` negotiates a non-empty caps intersection. Resolution and
+/// frame rate stay unconstrained so the existing resolution-change probe can
+/// still observe a new camera size and restart the recording.
+fn wrap_source_with_caps(src: gst::Element, caps: &gst::Caps) -> Result<gst::Element, StartError> {
+    let filter = gst::ElementFactory::make("capsfilter")
+        .property("caps", caps)
+        .build()
+        .map_err(|err| pipeline_error(format!("failed to create capsfilter: {err}")))?;
+    let bin = gst::Bin::new();
+    bin.add_many([&src, &filter])
+        .map_err(|err| pipeline_error(format!("failed to build source bin: {err}")))?;
+    gst::Element::link_many([&src, &filter])
+        .map_err(|err| pipeline_error(format!("failed to link source bin: {err}")))?;
+
+    let target = filter
+        .static_pad("src")
+        .ok_or_else(|| pipeline_error("source capsfilter has no src pad"))?;
+    let ghost = gst::GhostPad::with_target(&target)
+        .map_err(|err| pipeline_error(format!("failed to create source ghost pad: {err}")))?;
+    bin.add_pad(&ghost)
+        .map_err(|err| pipeline_error(format!("failed to export source bin: {err}")))?;
+    Ok(bin.upcast())
+}
+
+/// Run the probe pipeline in a worker thread with a hard outer timeout.
+///
+/// Even with valid caps, `pipewiresrc` negotiates inside
+/// `gst_element_set_state` and can block in its native wait when the producer
+/// changes format unexpectedly. The worker keeps the controller responsive so
+/// a failed probe becomes a normal start error instead of a stuck 「開始中」.
+fn probe_caps_with_timeout(
+    node_id: u32,
+    filter_caps: gst::Caps,
+) -> Result<VideoInputInfo, StartError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::Builder::new()
+        .name("pipewire-video-probe".to_owned())
+        .spawn(move || {
+            let result = probe_caps(node_id, filter_caps)
+                .and_then(|caps| video_info_from_caps(&caps, Some(node_id), false));
+            let _ = tx.send(result);
+        })
+        .map_err(|err| unavailable(format!("failed to start video probe: {err}")))?;
+
+    match rx.recv_timeout(PROBE_TIMEOUT + Duration::from_millis(500)) {
+        Ok(result) => {
+            let _ = handle.join();
+            result
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Detach the worker. The native pipewiresrc wait has its own
+            // bounded timeout, so it exits on its own.
+            drop(handle);
+            Err(unavailable(format!(
+                "timed out after {}s waiting for video caps",
+                PROBE_TIMEOUT.as_secs()
+            )))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Err(unavailable("video probe terminated unexpectedly"))
+        }
+    }
+}
+
 /// Run a short pipeline against `node_id` and return the negotiated caps.
 ///
-/// When `dmabuf` is set the pipeline only accepts DMABuf memory, which proves
-/// the source can stay zero-copy. The capsfilter keeps negotiation in raw
-/// video, so `fakesink` never sees an audio stream from PipeWire.
-fn probe_caps(node_id: u32, dmabuf: bool) -> Result<gst::Caps, StartError> {
+/// The capsfilter carries exact raw-format/DMABuf constraints derived from the
+/// source node, so `pipewiresrc` can intersect them with the fixed caps from
+/// PipeWire without fixating empty caps.
+fn probe_caps(node_id: u32, filter_caps: gst::Caps) -> Result<gst::Caps, StartError> {
     ensure_gst()?;
 
     let src = gst::ElementFactory::make("pipewiresrc")
@@ -451,13 +653,6 @@ fn probe_caps(node_id: u32, dmabuf: bool) -> Result<gst::Caps, StartError> {
         .property("do-timestamp", true)
         .build()
         .map_err(|err| unavailable(format!("failed to create pipewiresrc: {err}")))?;
-    let filter_caps = if dmabuf {
-        gst::Caps::builder("video/x-raw")
-            .features(["memory:DMABuf"])
-            .build()
-    } else {
-        gst::Caps::builder("video/x-raw").build()
-    };
     let filter = gst::ElementFactory::make("capsfilter")
         .property("caps", filter_caps)
         .build()
@@ -536,20 +731,29 @@ fn video_info_from_caps(
     node_id: Option<u32>,
     zero_copy_hint: bool,
 ) -> Result<VideoInputInfo, StartError> {
-    // HDR is authoritative: report it before trying to interpret the raw
-    // format, so an unsupported HDR format never triggers a system-memory
-    // retry in `finish_probe`.
+    // HDR is authoritative: detect it before format parsing so a source
+    // cannot appear usable just because its raw format is unusual.
     if caps_are_hdr(caps) {
         return Err(StartError::VideoHdrUnsupported);
     }
 
-    let info = gst_video::VideoInfo::from_caps(caps)
-        .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
+    let (width, height, format) = if gst_video::is_dma_drm_caps(caps) {
+        let info = gst_video::VideoInfoDmaDrm::from_caps(caps)
+            .map_err(|err| unavailable(format!("unsupported DMA-BUF video caps: {err}")))?;
+        let format = gst_video::dma_drm_fourcc_to_format(info.fourcc())
+            .map(|format| format.to_string())
+            .unwrap_or_else(|_| "DMA_DRM".to_owned());
+        (info.width(), info.height(), format)
+    } else {
+        let info = gst_video::VideoInfo::from_caps(caps)
+            .map_err(|err| unavailable(format!("unsupported video caps: {err}")))?;
+        (info.width(), info.height(), info.format().to_string())
+    };
 
     Ok(VideoInputInfo {
-        width: info.width(),
-        height: info.height(),
-        format: info.format().to_string(),
+        width,
+        height,
+        format,
         node_id,
         zero_copy: zero_copy_hint || caps_have_dmabuf(caps),
     })
@@ -762,6 +966,107 @@ mod tests {
             PipeWireVideoInput::new(FakeRunner::ok(json)).signal_present(),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn discovery_prefers_the_pipewire_object_serial_for_targeting() {
+        let json = r#"[
+            {
+                "id": 77,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "spout2pw.VRChat.VRCSender1",
+                        "node.description": "Spout2PW (VRChat): VRCSender1",
+                        "object.serial": 4124
+                    }
+                }
+            }
+        ]"#;
+
+        let nodes = parse_video_nodes(json).unwrap();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, 4124);
+        assert_eq!(select_vrc_node(&nodes).unwrap().id, 4124);
+    }
+
+    #[test]
+    fn probe_filter_caps_match_spout2pw_dmabuf_modifier() {
+        gst::init().unwrap();
+        let json = r#"[
+            {
+                "id": 77,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "spout2pw.VRChat.VRCSender1",
+                        "node.description": "Spout2PW (VRChat): VRCSender1",
+                        "object.serial": 4124
+                    },
+                    "params": {
+                        "EnumFormat": [
+                            {
+                                "mediaType": "video",
+                                "mediaSubtype": "raw",
+                                "format": "BGRA",
+                                "modifier": 144115206334822913,
+                                "size": { "width": 1280, "height": 720 },
+                                "framerate": { "num": 60, "denom": 1 }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]"#;
+        let discovered = parse_discovered_video_nodes(json).unwrap();
+        let caps = probe_filter_caps(&discovered[0].formats).unwrap();
+
+        assert!(caps_have_dmabuf(&caps));
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.get::<&str>("format").unwrap(), "DMA_DRM");
+        let fourcc = gst_video::dma_drm_fourcc_from_format(gst_video::VideoFormat::Bgra).unwrap();
+        let expected = gst_video::dma_drm_fourcc_to_string(fourcc, 144115206334822913);
+        assert_eq!(
+            structure.get::<&str>("drm-format").unwrap(),
+            expected.as_str()
+        );
+    }
+
+    #[test]
+    fn probe_filter_caps_keep_system_memory_formats() {
+        gst::init().unwrap();
+        let json = r#"[
+            {
+                "id": 9,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Video/Source",
+                        "node.name": "camera",
+                        "object.serial": 22
+                    },
+                    "params": {
+                        "EnumFormat": [
+                            {
+                                "mediaType": "video",
+                                "mediaSubtype": "raw",
+                                "format": "YUY2",
+                                "size": { "width": 1280, "height": 720 }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]"#;
+        let discovered = parse_discovered_video_nodes(json).unwrap();
+        let caps = probe_filter_caps(&discovered[0].formats).unwrap();
+
+        assert!(!caps_have_dmabuf(&caps));
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.get::<&str>("format").unwrap(), "YUY2");
     }
 
     #[test]
@@ -1068,6 +1373,60 @@ mod tests {
     }
 
     #[test]
+    fn caps_info_parses_dmabuf_dma_drm_caps() {
+        gst::init().unwrap();
+        let caps = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .field("drm-format", "AR24:0x020000044051ba01")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build();
+
+        let info = video_info_from_caps(&caps, Some(42), false).unwrap();
+
+        assert_eq!(
+            info,
+            VideoInputInfo {
+                width: 1280,
+                height: 720,
+                format: "BGRA".to_owned(),
+                node_id: Some(42),
+                zero_copy: true,
+            }
+        );
+    }
+
+    #[test]
+    fn build_src_wraps_probed_dmabuf_caps_in_a_filter() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pipewiresrc").is_none() {
+            eprintln!("skipping: the pipewiresrc plugin is not installed");
+            return;
+        }
+        let input = PipeWireVideoInput::new(FakeRunner::ok("[]"));
+        let caps = gst::Caps::builder("video/x-raw")
+            .features(["memory:DMABuf"])
+            .field("format", "DMA_DRM")
+            .field("drm-format", "AR24:0x020000044051ba01")
+            .build();
+        *input.probed_caps.lock().unwrap() = Some(ProbedSourceCaps { node_id: 42, caps });
+
+        let src = input.build_src(&sample_info(1280, 720, true)).unwrap();
+
+        assert!(src.is::<gst::Bin>());
+        let caps = src.static_pad("src").unwrap().query_caps(None);
+        assert!(caps_have_dmabuf(&caps));
+        let children = src.downcast::<gst::Bin>().unwrap().children();
+        assert!(children.iter().any(|child| {
+            child
+                .factory()
+                .is_some_and(|factory| factory.name().as_str() == "pipewiresrc")
+        }));
+    }
+
+    #[test]
     fn caps_have_dmabuf_detects_the_dmabuf_feature() {
         gst::init().unwrap();
         let dmabuf = gst::Caps::builder("video/x-raw")
@@ -1080,53 +1439,6 @@ mod tests {
 
         assert!(caps_have_dmabuf(&dmabuf));
         assert!(!caps_have_dmabuf(&system_memory));
-    }
-
-    #[test]
-    fn finish_probe_returns_dmabuf_info_without_falling_back() {
-        let expected = sample_info(1920, 1080, true);
-        let called = std::cell::Cell::new(false);
-
-        let result = finish_probe(Ok(expected.clone()), || {
-            called.set(true);
-            Ok(sample_info(1280, 720, false))
-        });
-
-        assert_eq!(result.unwrap(), expected);
-        assert!(!called.get());
-    }
-
-    #[test]
-    fn finish_probe_does_not_retry_hdr_errors() {
-        let called = std::cell::Cell::new(false);
-
-        let result = finish_probe(Err(StartError::VideoHdrUnsupported), || {
-            called.set(true);
-            Ok(sample_info(1280, 720, false))
-        });
-
-        assert_eq!(result.unwrap_err(), StartError::VideoHdrUnsupported);
-        assert!(!called.get());
-    }
-
-    #[test]
-    fn finish_probe_falls_back_to_raw_after_other_errors() {
-        let fallback = sample_info(1280, 720, false);
-        let expected = fallback.clone();
-        let called = std::cell::Cell::new(false);
-
-        let result = finish_probe(
-            Err(StartError::VideoUnavailable(
-                "DMABuf unavailable".to_owned(),
-            )),
-            || {
-                called.set(true);
-                Ok(fallback)
-            },
-        );
-
-        assert!(called.get());
-        assert_eq!(result.unwrap(), expected);
     }
 
     #[test]
