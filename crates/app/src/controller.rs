@@ -587,7 +587,7 @@ impl Controller {
         log::warn!("recording start failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Start,
-            message_key: err.message_key(),
+            message_key: err.message_key().to_string(),
             detail: detail.clone(),
         };
         self.last_error = Some(error.clone());
@@ -686,7 +686,7 @@ impl Controller {
         log::error!("recording finalization failed: {detail}");
         let error = ErrorState {
             kind: ErrorKind::Finalize,
-            message_key: err.message_key(),
+            message_key: err.message_key().to_string(),
             detail: detail.clone(),
         };
         self.last_error = Some(error.clone());

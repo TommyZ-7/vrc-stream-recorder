@@ -248,7 +248,7 @@ fn tray_model_localizes_idle_recording_and_error_states() {
         &AppSnapshot {
             state: State::Error(ErrorState {
                 kind: ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()
@@ -297,7 +297,7 @@ fn tray_model_shows_immediate_mode_status_and_disables_manual_controls() {
             immediate_mode: true,
             state: State::Error(ErrorState {
                 kind: ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()

@@ -2659,7 +2659,7 @@ mod tests {
         *snapshot.write().unwrap() = AppSnapshot {
             state: State::Error(vrc_core::state::ErrorState {
                 kind: vrc_core::state::ErrorKind::Start,
-                message_key: "error.other",
+                message_key: "error.other".to_string(),
                 detail: "boom".to_owned(),
             }),
             ..AppSnapshot::default()

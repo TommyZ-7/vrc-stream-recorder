@@ -512,7 +512,7 @@ mod tests {
 
         snapshot.state = State::Error(vrc_core::state::ErrorState {
             kind: vrc_core::state::ErrorKind::Start,
-            message_key: "error.other",
+            message_key: "error.other".to_string(),
             detail: "boom".into(),
         });
         m.set_snapshot(&snapshot);

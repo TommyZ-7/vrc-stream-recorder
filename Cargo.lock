@@ -4341,6 +4341,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "vrc-core",
  "windows 0.61.3",
 ]
 
