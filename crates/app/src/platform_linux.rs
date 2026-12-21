@@ -663,6 +663,20 @@ mod tests {
     }
 
     #[test]
+    fn camera_status_recognizes_spout2pw_stream_output_node_names() {
+        let nodes = vec![VideoNode {
+            id: 42,
+            name: "spout2pw.VRChat.VRCSender1".to_owned(),
+            description: "Spout2PW (VRChat): VRCSender1".to_owned(),
+        }];
+
+        assert_eq!(
+            describe_camera(&nodes),
+            Some("spout2pw.VRChat.VRCSender1 (Spout2PW (VRChat): VRCSender1)".to_owned())
+        );
+    }
+
+    #[test]
     fn mic_status_prefers_the_default_device() {
         let devices = vec![
             AudioDevice {
