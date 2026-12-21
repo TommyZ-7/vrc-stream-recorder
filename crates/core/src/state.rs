@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Language;
 use crate::plan::RecordingPlan;
@@ -18,7 +19,7 @@ use crate::plan::RecordingPlan;
 // elements survive snapshot clones. Boxing it would add an allocation on every
 // update and complicate the public shape; the enum is not stored in bulk.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum State {
     Idle,
     Starting(StartStep),
@@ -36,7 +37,7 @@ impl State {
 }
 
 /// Progress step shown while a recording starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StartStep {
     CheckVideo,
     CheckAudio,
@@ -65,7 +66,7 @@ impl StartStep {
 }
 
 /// Why a recording stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StopReason {
     User,
     Osc,
@@ -79,7 +80,7 @@ pub enum StopReason {
 }
 
 /// Category of an error shown in the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorKind {
     Start,
     Runtime,
@@ -88,15 +89,15 @@ pub enum ErrorKind {
 }
 
 /// A user-facing error: a locale key for the summary plus diagnostic detail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorState {
     pub kind: ErrorKind,
-    pub message_key: &'static str,
+    pub message_key: String,
     pub detail: String,
 }
 
 /// One recording file in progress.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordingSession {
     pub path: PathBuf,
     pub started_at: DateTime<Local>,
@@ -106,7 +107,7 @@ pub struct RecordingSession {
 }
 
 /// Elements chosen at start time and shown in the settings status area.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedPath {
     pub video: String,
     pub convert: String,
@@ -116,7 +117,7 @@ pub struct ResolvedPath {
 }
 
 /// Snapshot of the recorder state for the tray and the settings window.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub state: State,
     pub last_error: Option<ErrorState>,
@@ -227,7 +228,7 @@ mod tests {
     fn error_state_keeps_kind_key_and_detail() {
         let error = ErrorState {
             kind: ErrorKind::Start,
-            message_key: "error.video_unavailable",
+            message_key: "error.video_unavailable".to_string(),
             detail: "VRCSender1 is unavailable".into(),
         };
         assert_eq!(error.kind, ErrorKind::Start);

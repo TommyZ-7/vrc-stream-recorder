@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 
 use crate::bitrate::{auto_bitrate_kbps, output_dimensions};
 use crate::config::{
@@ -19,7 +20,7 @@ use crate::config::{
 };
 
 /// Audio settings captured for one recording.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPlan {
     pub vrchat_enabled: bool,
     pub mic_enabled: bool,
@@ -47,7 +48,7 @@ impl AudioPlan {
 }
 
 /// Everything the pipeline needs to record one file.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordingPlan {
     pub output_dir: PathBuf,
     pub filename_template: String,
