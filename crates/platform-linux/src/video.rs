@@ -322,9 +322,10 @@ impl VideoInput for TestVideoInput {
 
 /// Parse the JSON printed by `pw-dump` into video source nodes.
 ///
-/// Only `PipeWire:Interface:Node` objects whose `media.class` is
-/// `Video/Source` are returned. A missing `node.description` falls back to the
-/// node name.
+/// `PipeWire:Interface:Node` objects with a video source media class are
+/// returned: both legacy `Video/Source` nodes and Spout2PW's
+/// `Stream/Output/Video` stream nodes. A missing `node.description` falls back
+/// to the node name.
 pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error> {
     let objects: Vec<serde_json::Value> = serde_json::from_str(json)?;
     let mut nodes = Vec::new();
@@ -338,7 +339,10 @@ pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error
         let Some(props) = object.pointer("/info/props") else {
             continue;
         };
-        if props.get("media.class").and_then(serde_json::Value::as_str) != Some("Video/Source") {
+        let Some(media_class) = props.get("media.class").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !is_video_source_class(media_class) {
             continue;
         }
 
@@ -369,6 +373,15 @@ pub fn parse_video_nodes(json: &str) -> Result<Vec<VideoNode>, serde_json::Error
     }
 
     Ok(nodes)
+}
+
+/// Whether a PipeWire `media.class` publishes video suitable for capture.
+///
+/// Spout2PW exposes the VRChat camera as a PipeWire `Stream/Output/Video`
+/// stream node (`spout2pw.VRChat.VRCSender1`), while older versions and other
+/// PipeWire video producers use `Video/Source`.
+fn is_video_source_class(media_class: &str) -> bool {
+    matches!(media_class, "Video/Source" | "Stream/Output/Video")
 }
 
 /// Pick the Spout2PW camera node, preferring `VRCSender1`.
@@ -720,6 +733,35 @@ mod tests {
         assert_eq!(nodes[0].id, 42);
         assert_eq!(nodes[0].name, "spout2pw-VRCSender1");
         assert_eq!(nodes[0].description, "Spout2PW VRCSender1");
+    }
+
+    #[test]
+    fn discovery_accepts_spout2pw_stream_output_video_nodes() {
+        let json = r#"[
+            {
+                "id": 77,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "spout2pw.VRChat.VRCSender1",
+                        "node.description": "Spout2PW (VRChat): VRCSender1"
+                    }
+                }
+            }
+        ]"#;
+
+        let nodes = parse_video_nodes(json).unwrap();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, 77);
+        assert_eq!(nodes[0].name, "spout2pw.VRChat.VRCSender1");
+        assert_eq!(nodes[0].description, "Spout2PW (VRChat): VRCSender1");
+        assert_eq!(select_vrc_node(&nodes).unwrap().id, 77);
+        assert_eq!(
+            PipeWireVideoInput::new(FakeRunner::ok(json)).signal_present(),
+            Ok(true)
+        );
     }
 
     #[test]

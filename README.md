@@ -213,7 +213,7 @@ cargo run -p vrc-app --features test-source -- --test-source
 
 リリース資産は `v<version>` タグで GitHub Actions の `release` ワークフローが
 生成する定義です。ファイル名と手順は [リリース手順](docs/release.md) を参照して
-ください。v0.2.3 まで pre-release として公開済みです。
+ください。v0.2.4 まで pre-release として公開済みです。
 
 | 形態 | ファイル | 導入 |
 |---|---|---|
