@@ -9,8 +9,8 @@
 
 use std::process::ExitCode;
 
+use vrc_app::args::{AppArgs, AppArgsError, AppMode, GuiArgs, LauncherArgs};
 use vrc_app::daemon::DaemonArgs;
-use vrc_app::shell::{AppArgs, AppArgsError};
 
 fn main() -> ExitCode {
     // A Windows GUI build has no console by default. Attach to the launching
@@ -31,19 +31,23 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(update) = &args.apply_update {
-        return run_update_helper(update);
-    }
+    let debug = args.debug;
+    let mode = match args.resolve_mode() {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("error: {error}");
+            eprintln!("{}", AppArgs::usage());
+            return ExitCode::from(2);
+        }
+    };
 
-    if args.check {
-        return run_check(args.debug);
+    match mode {
+        AppMode::Check => run_check(debug),
+        AppMode::UpdateHelper(update) => run_update_helper(&update),
+        AppMode::Daemon(args) => run_daemon(args),
+        AppMode::SettingsGui(args) => run_gui(args),
+        AppMode::Launcher(args) => run_launcher(args),
     }
-
-    run_daemon(DaemonArgs {
-        autostart: args.autostart,
-        test_source: args.test_source,
-        debug: args.debug,
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -119,6 +123,38 @@ fn run_daemon(_args: DaemonArgs) -> ExitCode {
     ExitCode::FAILURE
 }
 
+#[cfg(target_os = "linux")]
+fn run_gui(args: GuiArgs) -> ExitCode {
+    vrc_app::platform_linux::run_gui(args)
+}
+
+#[cfg(target_os = "windows")]
+fn run_gui(args: GuiArgs) -> ExitCode {
+    vrc_app::platform_windows::run_gui(args)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn run_gui(_args: GuiArgs) -> ExitCode {
+    eprintln!("VRC Stream Recorder is not supported on this platform yet");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn run_launcher(args: LauncherArgs) -> ExitCode {
+    vrc_app::platform_linux::run_launcher(args)
+}
+
+#[cfg(target_os = "windows")]
+fn run_launcher(args: LauncherArgs) -> ExitCode {
+    vrc_app::platform_windows::run_launcher(args)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn run_launcher(_args: LauncherArgs) -> ExitCode {
+    eprintln!("VRC Stream Recorder is not supported on this platform yet");
+    ExitCode::FAILURE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,10 +162,10 @@ mod tests {
     #[test]
     fn check_is_separate_from_daemon_launch() {
         let check = AppArgs::parse_from(["vrc-stream-recorder", "--check"]).unwrap();
-        assert!(check.check);
+        assert!(matches!(check.resolve_mode(), Ok(AppMode::Check)));
 
-        let gui = AppArgs::parse_from(["vrc-stream-recorder"]).unwrap();
-        assert!(!gui.check);
+        let launcher = AppArgs::parse_from(["vrc-stream-recorder"]).unwrap();
+        assert!(matches!(launcher.resolve_mode(), Ok(AppMode::Launcher(_))));
         let _ = DaemonArgs::default();
     }
 }

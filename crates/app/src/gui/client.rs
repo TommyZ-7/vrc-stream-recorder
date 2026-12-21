@@ -22,6 +22,7 @@ use vrc_ui::{
 };
 
 use crate::gui::actions::{RequestIds, RequestKind, TranslatedAction, translate_action};
+use crate::process::ensure_daemon;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -72,10 +73,18 @@ pub fn spawn_gui_session(
     let thread_state = Arc::clone(&state);
     let thread_i18n = Arc::clone(&i18n);
     let thread_endpoint = endpoint.clone();
+    let thread_paths = Arc::clone(&paths);
     let _session_thread = thread::Builder::new()
         .name("gui-ipc-session".to_owned())
         .spawn(move || {
-            session_worker(thread_state, thread_i18n, actions_rx, thread_endpoint);
+            session_worker(
+                thread_state,
+                thread_i18n,
+                actions_rx,
+                thread_endpoint,
+                thread_paths,
+                daemon_test_source,
+            );
         })
         .expect("failed to spawn the GUI IPC session worker");
 
@@ -100,9 +109,21 @@ fn session_worker(
     i18n: Arc<RwLock<I18n>>,
     actions_rx: Receiver<UiAction>,
     endpoint: PathBuf,
+    paths: Arc<dyn AppPaths>,
+    daemon_test_source: bool,
 ) {
     loop {
-        match attempt_connect(&endpoint, &state, &i18n) {
+        let mut connection_result = attempt_connect(&endpoint, &state, &i18n);
+        if connection_result.is_err() {
+            connection_result = ensure_and_retry_connect(
+                &state,
+                &i18n,
+                &endpoint,
+                paths.as_ref(),
+                daemon_test_source,
+            );
+        }
+        match connection_result {
             Ok(connection) => {
                 match run_connected(connection, &state, &i18n, &actions_rx) {
                     ConnectedExit::Shutdown | ConnectedExit::ActionsClosed => return,
@@ -121,6 +142,25 @@ fn session_worker(
         }
         set_connecting(&state);
     }
+}
+
+fn ensure_and_retry_connect(
+    state: &SharedGuiState,
+    i18n: &Arc<RwLock<I18n>>,
+    endpoint: &PathBuf,
+    paths: &dyn AppPaths,
+    daemon_test_source: bool,
+) -> Result<FrameConnection, String> {
+    let exe = std::env::current_exe().map_err(|err| format!("cannot locate executable: {err}"))?;
+    let runtime_dir = paths.runtime_dir();
+    ensure_daemon(
+        &exe,
+        &runtime_dir,
+        daemon_test_source,
+        Duration::from_secs(10),
+    )
+    .map_err(|err| format!("daemon could not be started: {err}"))?;
+    attempt_connect(endpoint, state, i18n)
 }
 
 fn set_connecting(state: &SharedGuiState) {

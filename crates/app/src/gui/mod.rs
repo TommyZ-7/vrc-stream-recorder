@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod client;
 pub mod focus;
+pub mod launcher;
 pub mod state;
 
 pub use client::{GuiSession, spawn_gui_session};

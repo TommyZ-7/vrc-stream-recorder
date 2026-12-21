@@ -2,6 +2,7 @@
 
 //! Asynchronous launching/focusing of the settings GUI process.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Opens or focuses the separate settings GUI process.
@@ -27,4 +28,24 @@ impl SettingsLauncher for UnavailableLauncher {
 /// failures so recording and tray commands keep working.
 pub fn placeholder_settings_launcher() -> Arc<dyn SettingsLauncher> {
     Arc::new(UnavailableLauncher)
+}
+
+/// Real launcher used by the daemon process: focuses an existing GUI or
+/// spawns the current executable with `--settings` detached.
+pub struct ProcessSettingsLauncher {
+    exe: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+impl ProcessSettingsLauncher {
+    pub fn new(exe: PathBuf, runtime_dir: PathBuf) -> Self {
+        Self { exe, runtime_dir }
+    }
+}
+
+impl SettingsLauncher for ProcessSettingsLauncher {
+    fn open_settings(&self) -> Result<(), String> {
+        crate::process::launch_or_focus_settings(&self.exe, &self.runtime_dir)
+            .map_err(|err| err.to_string())
+    }
 }

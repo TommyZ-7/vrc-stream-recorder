@@ -82,6 +82,9 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         log::warn!("failed to load config, using defaults: {err}");
     }
 
+    if let Err(err) = crate::process::ensure_runtime_dir(&paths.runtime_dir()) {
+        log::warn!("failed to prepare the runtime directory: {err}");
+    }
     let endpoint = vrc_ipc::daemon_endpoint(&paths.runtime_dir());
     let listener = match vrc_ipc::FrameListener::bind(&endpoint) {
         Ok(listener) => Some(listener),
@@ -146,6 +149,14 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
     let autostart_callback: crate::daemon::runtime::AutostartFn =
         Box::new(move |enabled| autostart_manager.set(enabled).map_err(|err| err.to_string()));
 
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("vrc-stream-recorder"));
+    let settings_launcher: Arc<dyn crate::daemon::SettingsLauncher> = Arc::new(
+        crate::daemon::settings_launcher::ProcessSettingsLauncher::new(
+            exe,
+            paths.runtime_dir(),
+        ),
+    );
     let parts = crate::daemon::DaemonParts {
         controller_deps: deps,
         paths: Box::new(paths),
@@ -155,7 +166,7 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         tray_rx,
         notifier: Some(notifier),
         autostart: Some(autostart_callback),
-        settings_launcher: crate::daemon::placeholder_settings_launcher(),
+        settings_launcher,
         listener,
         osc_service,
         osc_tx,
@@ -164,6 +175,26 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         install_signal_handlers: true,
     };
     crate::daemon::run(parts)
+}
+
+/// Run the settings GUI process on Linux.
+pub fn run_gui(args: crate::args::GuiArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+    let paths = LinuxPaths::from_env();
+    crate::gui::launcher::run_settings_process(&args, Arc::new(paths))
+}
+
+/// Run the no-role launch logic on Linux.
+pub fn run_launcher(args: crate::args::LauncherArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+    let paths = LinuxPaths::from_env();
+    crate::gui::launcher::run_launcher(&args, Arc::new(paths))
 }
 
 /// Forward SIGTERM/SIGINT to the controller as a graceful Quit command.
