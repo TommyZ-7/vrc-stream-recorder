@@ -582,6 +582,7 @@ fn client_save_rejected_or_write_failed_leaves_config_and_revision_unchanged() {
     let mut valid = h.config.clone();
     valid.system.language = Language::Ja;
     let config_file = h.config_path();
+    #[cfg(unix)]
     let config_dir = config_file.parent().unwrap().to_path_buf();
     #[cfg(unix)]
     {
@@ -615,9 +616,12 @@ fn client_save_rejected_or_write_failed_leaves_config_and_revision_unchanged() {
     }
     #[cfg(windows)]
     {
-        let mut perms = std::fs::metadata(&config_file).unwrap().permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(&config_file, perms).unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = std::fs::metadata(&config_file).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&config_file, perms).unwrap();
+        }
     }
 
     // The daemon state was never advanced by either failed save.
