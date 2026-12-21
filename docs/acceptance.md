@@ -30,7 +30,7 @@
 - AMD GPU / RADV。`vah264enc` の probe は成功するが、GPU encode の実録画は
   未検証
 - 実 VRChat / Spout2PW / PipeWire の VRChat 映像ノードは開発環境にない
-- トレイ / 通知 / 設定ウィンドウの実デスクトップ確認は未実施（ヘッドレス環境）
+- トレイ / 通知の実デスクトップ確認は未実施。設定ウィンドウは Linux の実 X11（`DISPLAY=:0`）で新構成の OS クローズ / kill / 初回起動を確認したが、UI ボタンの実クリックと Windows 実機は未確認
 - 実 VRChat の OSC 送受信は未確認。OSC はローカル UDP とコントローラの
   自動テストで確認
 - Plan 3 の Linux パッケージ（deb / AppImage / tar.gz / Arch）は開発ホスト
@@ -143,8 +143,8 @@ Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの�
 | 受け入れ項目 | 状態 | 自動テスト・確認した範囲 | 未確認・実機確認が必要な範囲 |
 |---|---|---|---|
 | IPC の版・フレーミング・バックプレッシャー | ✅ Linux / ○ Windows | `vrc-ipc` の単体・統合テスト（15 件）で、長い双方向フレーム、64 KiB 超ペイロード、0 長・上限超過フレーム拒否、プロトコル版不一致の拒否と他クライアント継続、不完全 / 無応答クライアントでサーバーが止まらないこと、低速クライアントの切断と状態合流、診断チャンク分割・再構築、重複 bind がフレームを送らないこと、フォーカス要求 → Ack を確認 | Windows 用コードは `x86_64-pc-windows-gnu` 向けコンパイル確認のみ。Windows 上での実行テストは未実施（CI 手順に追加） |
-| GUI の kill / 切断 / 起動失敗が録画に影響しない | ◐ Linux 自動 | `gui_client` 10 件、`process_split` の実プロセス試験（GUI スタブの kill・正常終了、実バイナリの GUI 起動失敗ヘッドレス、録画継続と MP4 確定）、`daemon_runtime` 13 件（停止・Quit・設定保存・診断・更新適用・GUI 接続登録）を Linux で確認 | Windows 実機、実デスクトップでの設定 GUI フリーズ、実 VRChat 入力での録画継続は未確認 |
-| 設定ウィンドウを閉じると GUI のみ終了 | ◐ 一部検証 | 旧構成の X11 実デスクトップ確認は §3.3。新構成ではヘッドレス UI の閉じるコマンド、`close_action_is_local...`、`shutdown_event_requests_window_close_without_sending_quit`、GUI プロセスの終了 / kill 後もデーモンが録画継続する実プロセス試験を確認 | 新構成の実デスクトップで画面の閉じるボタン / OS の閉じるボタンを操作した確認、Windows 実機は未確認 |
+| GUI の kill / 切断 / 起動失敗が録画に影響しない | ◐ Linux 自動 + 実 X11 | `gui_client` 10 件、`process_split` の実プロセス試験（GUI スタブの kill・正常終了、実バイナリの GUI 起動失敗ヘッドレス、録画継続と MP4 確定）、`daemon_runtime` 13 件（停止・Quit・設定保存・診断・更新適用・GUI 接続登録）、および実 X11 で録画中に実 GUI を SIGKILL 後もデーモンが録画を継続し Stop で MP4 確定（720,598 bytes）することを確認 | Windows 実機、実 X11 以外のデスクトップ環境、実 VRChat 入力での録画継続は未確認 |
+| 設定ウィンドウを閉じると GUI のみ終了 | ◐ 一部検証（Linux 実 X11 + 自動） | 新構成の実 X11 で録画中の OS クローズ（WM_DELETE_WINDOW）が 0.06 秒で GUI プロセスを終了し、デーモンは録画を継続して Stop で MP4 を確定（1,003,986 bytes）した。初回通常起動はデーモンを切り離して起動し既定設定 779 bytes を書き込み、二重起動はウィンドウ 1 枚のまま、閉じた後もデーモンが残り Quit でソケットが消えることを確認。ヘッドレス UI / プロセステストも確認 | 画面の「閉じる」ボタンの実クリック（ポインタ注入不可）、トレイの実操作、Windows 実機は未確認 |
 | トレイ終了 / Quit が録画を確定し GUI を待たない | ◐ Linux 自動 | `daemon_runtime` の `quit_while_stalled_client_connected_finalizes_and_exits_within_bound`、`tray_quit_requests_controller_quit_once_and_no_window_close_is_needed`、`process_split` の stall クライアント接続中 Quit で MP4 確定・2 秒以内終了を確認 | 実デスクトップのトレイ「終了」操作、Windows 実機のセッション終了は未確認 |
 | `--autostart` はデーモンのみ起動し画面を開かない | ◐ Linux 自動 / Windows スクリプト未実行 | `args` のモード解決テスト、ランチャーの初回判定テスト、`test-installer.ps1` の `--autostart` / ウィンドウなし検査（追加）、`acceptance-windows.ps1` はデーモンを直接起動 | Windows 実機でのインストーラー / ログイン自動起動、実デスクトップでのウィンドウ不在確認は未確認 |
 | 二重起動時の設定 GUI フォーカス・重複ウィンドウ防止 | ◐ Linux 自動 | `focus_ipc` 2 件、`gui_client::focus_listener_acks_and_sets_focus_flag_once`、プロセスの無応答 GUI に対する上限時間付きエラー終了テスト | 実デスクトップでのフォーカス / 最小化復帰、Windows 実機は未確認 |
@@ -161,6 +161,18 @@ Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの�
 - `cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`: 7 件 pass（Linux 実プロセス）
 - `cargo test -p vrc-updater -- --test-threads=1`: apply 11 件、installer_script 3 件を含む全件 pass
 - `cargo test -p vrc-app --lib -- --test-threads=1`: 76 件 pass（`wait_for_pids` の複数 PID・単一期限テストを含む）
+
+追加の実 X11 確認（2026-12-21、Linux 開発環境 `DISPLAY=:0`、隔離 XDG ディレクトリ、x264 / 720p30 / test-source）:
+
+- デーモンを `--daemon --test-source --debug` で起動し IPC で録画開始後、`--settings` で別プロセス GUI を起動。ウィンドウを OS の閉じる要求（`WM_DELETE_WINDOW`）で閉じると GUI は 0.06 秒で終了し、デーモンは録画中状態を維持した。その後 IPC で停止し、ffprobe 可能な MP4 1,003,986 bytes を確定、Quit で終了コード 0。
+- 同じ条件で録画中に GUI プロセスへ SIGKILL を送っても、デーモンは生存して録画を継続し、Stop で MP4 720,598 bytes を確定、Quit で終了コード 0。
+- 引数なしの初回通常起動（設定ファイルなし）は、デーモンを切り離して起動し設定 GUI を開き、初回接続で既定の `config.toml`（779 bytes）を書き込んだ。デーモン起動中の二重起動では GUI ウィンドウは 1 枚のままで、GUI を OS クローズした後もデーモンが応答し、Quit でソケットが消えることを確認した。
+
+最終検証（2026-12-21）:
+
+- `bash scripts/check-linux.sh` が成功: `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --test-threads=1`、`cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`（7 件）、`cargo run -p vrc-app -- --check`。`end_to_end_linux` 2 件、`vrc-ui` 45 件、`vrc-ipc` 15 件、`vrc-updater` 全件も同時に pass。
+- `cargo check -p vrc-ipc --target x86_64-pc-windows-gnu --all-targets` は pass。ただしこの環境には Windows 向け GStreamer / glib sysroot がないため、vrc-app 全体の Windows クロスコンパイルと Windows CI 実行は未実施。`.github/workflows/windows.yml` に `process_split` 実行手順を追加したが、CI での結果は未確認。
+- PowerShell スクリプトは `pwsh` がこの環境にないため未実行。Linux の `bash -n scripts/acceptance-linux.sh scripts/check-linux.sh` は pass。
 
 未検証項目は §5 と §7 に記録し、実機で確認するまで「検証済み」とはしません。
 
@@ -224,7 +236,7 @@ Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの�
 - Arch pkg、Windows インストーラー、Ubuntu 24.04 CI の GStreamer prefix を
   使った AppImage / tar.gz / deb
 
-- 新構成（別プロセス）での実デスクトップの設定ウィンドウ閉じる操作・フォーカス・トレイ終了
+- 実デスクトップでの設定画面 UI ボタンのクリック、トレイ終了・フォーカス、Windows のウィンドウ操作
 - Windows 実機でのデーモン / GUI プロセス分離、`process_split`、自動起動時のウィンドウ不在
 - 実リリース署名付き更新の適用、固まった設定 GUI を伴う更新ヘルパーの実動作
 - Linux / Windows の実 VRChat / Spout2PW 入力での録画開始・確定（Windows はテストソース含む）
