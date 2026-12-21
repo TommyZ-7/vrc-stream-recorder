@@ -29,8 +29,9 @@ pub use audio::{
 pub use autostart::{WindowsAutostart, autostart_command};
 pub use console::{attach_parent_console, install_quit_handler};
 pub use ipc::{
-    IpcError, IpcListener, IpcMessage, PIPE_NAME_PREFIX, default_socket_path, pipe_name, pipe_path,
-    send_message,
+    FrameConnection, FrameListener, GuiFocusReply, GuiFocusRequest, IpcError, MAX_FRAME_BYTES,
+    PIPE_NAME_PREFIX, PROTOCOL_VERSION, daemon_endpoint, gui_endpoint, pipe_name, pipe_path,
+    send_focus_request, serve_one_focus_request,
 };
 pub use notify::WindowsNotifier;
 pub use os::{
