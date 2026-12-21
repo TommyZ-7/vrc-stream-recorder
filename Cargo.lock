@@ -4433,7 +4433,6 @@ dependencies = [
  "log",
  "sys-locale",
  "vrc-core",
- "vrc-diagnostics",
 ]
 
 [[package]]

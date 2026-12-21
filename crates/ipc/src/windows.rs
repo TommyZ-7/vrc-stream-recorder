@@ -225,6 +225,12 @@ impl FrameListener {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Stop accepting new connections and wake the accept thread promptly.
+    pub fn close(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
+    }
 }
 
 impl Drop for FrameListener {

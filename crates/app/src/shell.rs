@@ -29,7 +29,7 @@ use vrc_osc::{OscError, OscEvent, OscInitialState, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
 use vrc_platform::tray::{TrayBackend, TrayCommand, TrayLabels, TrayModel};
-use vrc_ui::{SharedUiContext, UiAction, UiDeps};
+use vrc_ui::{SharedUiContext, UiAction};
 
 use crate::commands::{Command, StartOrigin, StopOrigin};
 use crate::controller::{Controller, SideEffect};
@@ -717,6 +717,7 @@ pub struct Shell {
     save_requested: Arc<AtomicBool>,
     ui_context: SharedUiContext,
     diagnostics: Arc<Diagnostics>,
+    #[allow(dead_code)]
     ui_actions: Sender<UiAction>,
     ui_actions_rx: Option<Receiver<UiAction>>,
     tray_bridge: Option<JoinHandle<()>>,
@@ -1121,21 +1122,7 @@ impl Shell {
     }
 
     fn open_settings(&mut self) {
-        let deps = UiDeps {
-            snapshot: self.snapshot.clone(),
-            actions: self.ui_actions.clone(),
-            i18n: self.i18n.clone(),
-            focus_requested: self.focus_requested.clone(),
-            context: self.ui_context.clone(),
-            diagnostics: self.diagnostics.clone(),
-        };
-
-        log::info!("opening the settings window");
-        if let Err(err) = vrc_ui::run_settings_with_config(deps, self.config.clone()) {
-            log::warn!("settings window failed: {err}");
-        }
-        log::info!("settings window closed; finishing close handling");
-
+        log::warn!("legacy shell does not launch the settings window; use the GUI process");
         self.finish_settings_window();
         log::info!("settings window close handling finished");
     }
@@ -1704,7 +1691,7 @@ fn spawn_ui_action_bridge(
                 UiAction::ApplyUpdate => Command::ApplyUpdate,
                 UiAction::OpenFolder => Command::OpenOutputFolder,
                 // eframe closes the window itself.
-                UiAction::Close => continue,
+                UiAction::Close | UiAction::Reconnect => continue,
             };
 
             if is_save {

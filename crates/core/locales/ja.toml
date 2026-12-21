@@ -148,6 +148,13 @@
 "settings.system.language.ja" = "日本語"
 "settings.system.language.en" = "English"
 
+"settings.connection.connecting" = "録画デーモンに接続中..."
+"settings.connection.disconnected" = "録画デーモンに接続できません: {reason}"
+"settings.connection.reconnect" = "再接続"
+"settings.save.pending" = "設定を保存中..."
+"settings.save.failed" = "設定を保存できませんでした: {detail}"
+"settings.operation.failed" = "操作に失敗しました: {detail}"
+
 "settings.diagnostics.state" = "状態"
 "settings.diagnostics.resolved_path" = "解決済みパイプライン"
 "settings.diagnostics.video" = "映像ソース"

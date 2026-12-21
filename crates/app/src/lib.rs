@@ -8,6 +8,7 @@
 pub mod commands;
 pub mod controller;
 pub mod daemon;
+pub mod gui;
 pub mod immediate;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
