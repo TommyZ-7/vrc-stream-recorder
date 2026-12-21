@@ -122,14 +122,13 @@ impl UpdateApplier for WindowsInstallerApplier {
             // the user without a running app.
             "/CLOSEAPPLICATIONS",
         ]);
-        let status = runner.run(&installer_text, &args)?;
-        if status.success() {
-            // The installer owns the relaunch. Keeping the setup executable on
-            // failure lets the user retry it manually.
-            Ok(())
-        } else {
-            Err(UpdateError::CommandFailed(installer_text))
-        }
+        // Launch without waiting: the daemon must be able to broadcast
+        // Shutdown and exit promptly so the installer can replace the
+        // executable. The detached installer owns the remainder of the update
+        // and relaunch; a spawn failure is still reported synchronously so
+        // the old instance can keep running.
+        runner.spawn(&installer_text, &args)?;
+        Ok(())
     }
 }
 

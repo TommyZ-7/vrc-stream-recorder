@@ -105,8 +105,9 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         Ok(listener) => Some(listener),
         Err(vrc_ipc::IpcError::AlreadyRunning) => return ExitCode::SUCCESS,
         Err(err) => {
-            log::warn!("daemon IPC listener unavailable: {err}");
-            None
+            log::error!("daemon IPC listener unavailable: {err}");
+            eprintln!("daemon IPC listener unavailable: {err}");
+            return ExitCode::FAILURE;
         }
     };
 

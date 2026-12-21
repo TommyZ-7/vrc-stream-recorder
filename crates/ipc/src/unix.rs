@@ -2,6 +2,7 @@
 
 //! Unix-domain socket transport for the versioned bidirectional IPC.
 
+use fs2::FileExt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -47,54 +48,10 @@ impl FrameListener {
     /// [`IpcError::AlreadyRunning`].
     pub fn bind(endpoint: &Path) -> Result<Self, IpcError> {
         require_private_parent(endpoint)?;
-
-        match fs::symlink_metadata(endpoint) {
-            Ok(metadata) => {
-                require_owned_path(endpoint, &metadata)?;
-                require_owned_socket_path(endpoint, &metadata)?;
-
-                // A live socket means another daemon/GUI owns the endpoint.
-                // Probe with a connect and send nothing on success.
-                match UnixStream::connect(endpoint) {
-                    Ok(stream) => {
-                        drop(stream);
-                        return Err(IpcError::AlreadyRunning);
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        fs::remove_file(endpoint)?;
-                    }
-                    Err(err) => return Err(IpcError::Io(err)),
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(IpcError::Io(err)),
-        }
-
-        let listener = UnixListener::bind(endpoint).map_err(|err| {
-            if err.kind() == io::ErrorKind::AddrInUse {
-                IpcError::AlreadyRunning
-            } else {
-                IpcError::Io(err)
-            }
-        })?;
-        listener.set_nonblocking(true)?;
-
-        if let Err(err) = secure_socket(endpoint) {
-            drop(listener);
-            let _ = fs::remove_file(endpoint);
-            return Err(err);
-        }
-
-        Ok(Self {
-            listener,
-            path: endpoint.to_path_buf(),
-            stop: Arc::new(AtomicBool::new(false)),
-        })
+        let lock = acquire_bind_lock(endpoint)?;
+        let result = bind_locked(endpoint);
+        let _ = FileExt::unlock(&lock);
+        result
     }
 
     /// Accept the next connection. Polling keeps shutdown prompt without
@@ -138,6 +95,117 @@ impl Drop for FrameListener {
         self.stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn acquire_bind_lock(endpoint: &Path) -> Result<fs::File, IpcError> {
+    let parent = endpoint.parent().ok_or_else(|| {
+        IpcError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", endpoint.display()),
+        ))
+    })?;
+    let name = endpoint
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no valid file name", endpoint.display()),
+            ))
+        })?;
+    let lock_path = parent.join(format!(".{name}.lock"));
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => {
+            require_owned_path(&lock_path, &metadata)?;
+            if !metadata.is_file() {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not a regular lock file", lock_path.display()),
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(IpcError::Io(err)),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let metadata = fs::symlink_metadata(&lock_path)?;
+    require_owned_path(&lock_path, &metadata)?;
+    if !metadata.is_file() {
+        return Err(IpcError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular lock file", lock_path.display()),
+        )));
+    }
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(SOCKET_MODE))?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn bind_locked(endpoint: &Path) -> Result<FrameListener, IpcError> {
+    for _ in 0..4 {
+        match fs::symlink_metadata(endpoint) {
+            Ok(metadata) => {
+                require_owned_path(endpoint, &metadata)?;
+                require_owned_socket_path(endpoint, &metadata)?;
+
+                // A live socket means another daemon/GUI owns the endpoint.
+                // Probe with a connect and send nothing on success.
+                match UnixStream::connect(endpoint) {
+                    Ok(stream) => {
+                        drop(stream);
+                        return Err(IpcError::AlreadyRunning);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        match fs::remove_file(endpoint) {
+                            Ok(()) => {}
+                            Err(remove_err) if remove_err.kind() == io::ErrorKind::NotFound => {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(remove_err) => return Err(IpcError::Io(remove_err)),
+                        }
+                    }
+                    Err(err) => return Err(IpcError::Io(err)),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(IpcError::Io(err)),
+        }
+
+        let listener = match UnixListener::bind(endpoint) {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                return Err(IpcError::AlreadyRunning);
+            }
+            Err(err) => return Err(IpcError::Io(err)),
+        };
+        listener.set_nonblocking(true)?;
+
+        if let Err(err) = secure_socket(endpoint) {
+            drop(listener);
+            let _ = fs::remove_file(endpoint);
+            return Err(err);
+        }
+
+        return Ok(FrameListener {
+            listener,
+            path: endpoint.to_path_buf(),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+    }
+    Err(IpcError::Io(io::Error::other(
+        "could not bind Unix IPC endpoint after repeated stale-socket races",
+    )))
 }
 
 impl FrameConnection {
@@ -420,5 +488,43 @@ mod tests {
         }
         let listener = FrameListener::bind(&path).unwrap();
         assert_eq!(listener.path(), path);
+    }
+    #[test]
+    fn concurrent_binds_over_stale_socket_yield_exactly_one_listener() {
+        use std::sync::Barrier;
+
+        let (_dir, path) = socket_in_tempdir();
+        {
+            let stale = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(SOCKET_MODE)).unwrap();
+            drop(stale);
+        }
+        assert!(fs::symlink_metadata(&path).is_ok());
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                barrier.wait();
+                FrameListener::bind(&path)
+            }));
+        }
+        let mut listeners = Vec::new();
+        let mut already_running = 0usize;
+        for thread in threads {
+            match thread.join().unwrap() {
+                Ok(listener) => listeners.push(listener),
+                Err(IpcError::AlreadyRunning) => already_running += 1,
+                Err(other) => panic!("unexpected concurrent bind error: {other}"),
+            }
+        }
+        assert_eq!(
+            listeners.len(),
+            1,
+            "exactly one process may own the endpoint"
+        );
+        assert_eq!(already_running, 3);
     }
 }

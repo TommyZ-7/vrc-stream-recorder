@@ -127,10 +127,12 @@ fn session_worker(
             Ok(connection) => match run_connected(connection, &state, &i18n, &actions_rx) {
                 ConnectedExit::Shutdown | ConnectedExit::ActionsClosed => return,
                 ConnectedExit::Disconnected(reason) => {
+                    resolve_lost_saves(&state, &actions_rx, &reason);
                     mark_disconnected(&state, &reason);
                 }
             },
             Err(reason) => {
+                resolve_lost_saves(&state, &actions_rx, &reason);
                 mark_disconnected(&state, &reason);
             }
         }
@@ -166,7 +168,33 @@ fn set_connecting(state: &SharedGuiState) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.connection = ConnectionState::Connecting;
+    guard.config_received = false;
     guard.operation_error = None;
+}
+
+/// Any save that was pending or still queued when the connection broke is
+/// explicitly failed so the UI can clear its pending state and allow retry.
+fn resolve_lost_saves(state: &SharedGuiState, actions_rx: &Receiver<UiAction>, reason: &str) {
+    let mut lost = matches!(
+        state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .save_status,
+        SaveStatus::Pending { .. }
+    );
+    for action in actions_rx.try_iter() {
+        if matches!(action, UiAction::SaveConfig(_)) {
+            lost = true;
+        }
+    }
+    if lost {
+        state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .save_status = SaveStatus::Failed {
+            message: format!("connection lost before settings were saved: {reason}"),
+        };
+    }
 }
 
 fn mark_disconnected(state: &SharedGuiState, reason: &str) {
@@ -189,6 +217,14 @@ fn wait_for_reconnect(state: &SharedGuiState, actions_rx: &Receiver<UiAction>) -
     loop {
         match actions_rx.recv_timeout(POLL_INTERVAL) {
             Ok(UiAction::Reconnect) => return true,
+            Ok(UiAction::SaveConfig(_)) => {
+                state
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .save_status = SaveStatus::Failed {
+                    message: "connection lost before settings could be saved".to_owned(),
+                };
+            }
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 let closing = state.read().map(|guard| guard.closing).unwrap_or(false);
@@ -235,6 +271,7 @@ fn attempt_connect(
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.connection = ConnectionState::Connected { daemon_pid };
+                guard.config_received = false;
                 guard.operation_error = None;
                 guard.closing = false;
             }
@@ -406,8 +443,13 @@ fn handle_server_frame(
                 let mut guard = state
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let changed =
-                    *first_state || guard.config.system.language != frame.config.system.language;
+                let first_state_for_connection = *first_state || !guard.config_received;
+                let changed = first_state_for_connection
+                    || guard.config.system.language != frame.config.system.language;
+                if first_state_for_connection {
+                    guard.config_epoch = guard.config_epoch.wrapping_add(1);
+                    guard.config_received = true;
+                }
                 guard.snapshot = frame.snapshot;
                 guard.config = frame.config.clone();
                 guard.config_revision = frame.config_revision;

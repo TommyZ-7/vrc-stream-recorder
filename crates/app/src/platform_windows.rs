@@ -81,6 +81,21 @@ pub fn build_platform_with_registry(
     })
 }
 
+/// Enforce the Windows 11 gate except in explicitly isolated test-source runs.
+fn windows_gate_ok() -> bool {
+    if cfg!(feature = "test-source") && std::env::var_os("VRC_TEST_SKIP_WINDOWS_GATE").is_some() {
+        return true;
+    }
+    if let Err(err) = ensure_windows_11() {
+        let detail =
+            format!("VRC Stream Recorder requires Windows 11 (build 22000 or later).\n\n{err}");
+        eprintln!("{detail}");
+        show_error_dialog("VRC Stream Recorder", &detail);
+        return false;
+    }
+    true
+}
+
 /// Run the headless recording daemon on Windows.
 pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
     if args.test_source && !cfg!(feature = "test-source") {
@@ -88,11 +103,7 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if let Err(err) = ensure_windows_11() {
-        let detail =
-            format!("VRC Stream Recorder requires Windows 11 (build 22000 or later).\n\n{err}");
-        eprintln!("{detail}");
-        show_error_dialog("VRC Stream Recorder", &detail);
+    if !windows_gate_ok() {
         return ExitCode::from(3);
     }
 
@@ -128,8 +139,9 @@ pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
         Ok(listener) => Some(listener),
         Err(vrc_ipc::IpcError::AlreadyRunning) => return ExitCode::SUCCESS,
         Err(err) => {
-            log::warn!("daemon IPC listener unavailable: {err}");
-            None
+            log::error!("daemon IPC listener unavailable: {err}");
+            eprintln!("daemon IPC listener unavailable: {err}");
+            return ExitCode::FAILURE;
         }
     };
 
@@ -230,11 +242,7 @@ pub fn run_gui(args: crate::args::GuiArgs) -> ExitCode {
         eprintln!("--test-source requires a build with the `test-source` feature");
         return ExitCode::from(2);
     }
-    if let Err(err) = ensure_windows_11() {
-        let detail =
-            format!("VRC Stream Recorder requires Windows 11 (build 22000 or later).\n\n{err}");
-        eprintln!("{detail}");
-        show_error_dialog("VRC Stream Recorder", &detail);
+    if !windows_gate_ok() {
         return ExitCode::from(3);
     }
     let paths = WindowsPaths::from_env();
@@ -247,11 +255,7 @@ pub fn run_launcher(args: crate::args::LauncherArgs) -> ExitCode {
         eprintln!("--test-source requires a build with the `test-source` feature");
         return ExitCode::from(2);
     }
-    if let Err(err) = ensure_windows_11() {
-        let detail =
-            format!("VRC Stream Recorder requires Windows 11 (build 22000 or later).\n\n{err}");
-        eprintln!("{detail}");
-        show_error_dialog("VRC Stream Recorder", &detail);
+    if !windows_gate_ok() {
         return ExitCode::from(3);
     }
     let paths = WindowsPaths::from_env();

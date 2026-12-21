@@ -142,23 +142,24 @@ Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの�
 
 | 受け入れ項目 | 状態 | 自動テスト・確認した範囲 | 未確認・実機確認が必要な範囲 |
 |---|---|---|---|
-| IPC の版・フレーミング・バックプレッシャー | ✅ Linux / ○ Windows | `vrc-ipc` の単体・統合テスト（15 件）で、長い双方向フレーム、64 KiB 超ペイロード、0 長・上限超過フレーム拒否、プロトコル版不一致の拒否と他クライアント継続、不完全 / 無応答クライアントでサーバーが止まらないこと、低速クライアントの切断と状態合流、診断チャンク分割・再構築、重複 bind がフレームを送らないこと、フォーカス要求 → Ack を確認 | Windows 用コードは `x86_64-pc-windows-gnu` 向けコンパイル確認のみ。Windows 上での実行テストは未実施（CI 手順に追加） |
-| GUI の kill / 切断 / 起動失敗が録画に影響しない | ◐ Linux 自動 + 実 X11 | `gui_client` 10 件、`process_split` の実プロセス試験（GUI スタブの kill・正常終了、実バイナリの GUI 起動失敗ヘッドレス、録画継続と MP4 確定）、`daemon_runtime` 13 件（停止・Quit・設定保存・診断・更新適用・GUI 接続登録）、および実 X11 で録画中に実 GUI を SIGKILL 後もデーモンが録画を継続し Stop で MP4 確定（720,598 bytes）することを確認 | Windows 実機、実 X11 以外のデスクトップ環境、実 VRChat 入力での録画継続は未確認 |
+| IPC の版・フレーミング・バックプレッシャー | ✅ Linux / ○ Windows | `vrc-ipc` の単体・統合テスト（16 件）で、長い双方向フレーム、64 KiB 超ペイロード、0 長・上限超過フレーム拒否、プロトコル版不一致の拒否と他クライアント継続、不完全 / 無応答クライアントでサーバーが止まらないこと、低速クライアントの切断と状態合流、診断チャンク分割・再構築、重複 bind がフレームを送らないこと、古いソケットを巡る並行 bind で 1 件だけ成功すること、フォーカス要求 → Ack を確認 | Windows 用コードは `x86_64-pc-windows-gnu` 向けコンパイル確認（test-endpoint-scope フィーチャーを含む）のみ。Windows 上での実行テストは未実施（CI 手順に追加） |
+| デーモン単一起動 / bind 失敗 | ✅ Linux 自動 / ○ Windows | `vrc-ipc` の並行 stale socket bind テスト、`process_split` の重複デーモン起動で録画継続・bind 失敗時に非ゼロ終了してヘッドレス常駐しないこと | Windows 実機の名前付きパイプ単一起動・bind 失敗は未確認 |
+| GUI の kill / 切断 / 起動失敗が録画に影響しない | ◐ Linux 自動 + 実 X11 | `gui_client` 13 件、`process_split` の実プロセス試験（GUI スタブの kill・正常終了、実バイナリの GUI 起動失敗ヘッドレス、録画継続と MP4 確定）、`daemon_runtime` 13 件（停止・Quit・設定保存・診断・更新適用・GUI 接続登録）、および実 X11 で録画中に実 GUI を SIGKILL 後もデーモンが録画を継続し Stop で MP4 確定（720,598 bytes）することを確認 | Windows 実機、実 X11 以外のデスクトップ環境、実 VRChat 入力での録画継続は未確認 |
 | 設定ウィンドウを閉じると GUI のみ終了 | ◐ 一部検証（Linux 実 X11 + 自動） | 新構成の実 X11 で録画中の OS クローズ（WM_DELETE_WINDOW）が 0.06 秒で GUI プロセスを終了し、デーモンは録画を継続して Stop で MP4 を確定（1,003,986 bytes）した。初回通常起動はデーモンを切り離して起動し既定設定 779 bytes を書き込み、二重起動はウィンドウ 1 枚のまま、閉じた後もデーモンが残り Quit でソケットが消えることを確認。ヘッドレス UI / プロセステストも確認 | 画面の「閉じる」ボタンの実クリック（ポインタ注入不可）、トレイの実操作、Windows 実機は未確認 |
 | トレイ終了 / Quit が録画を確定し GUI を待たない | ◐ Linux 自動 | `daemon_runtime` の `quit_while_stalled_client_connected_finalizes_and_exits_within_bound`、`tray_quit_requests_controller_quit_once_and_no_window_close_is_needed`、`process_split` の stall クライアント接続中 Quit で MP4 確定・2 秒以内終了を確認 | 実デスクトップのトレイ「終了」操作、Windows 実機のセッション終了は未確認 |
 | `--autostart` はデーモンのみ起動し画面を開かない | ◐ Linux 自動 / Windows スクリプト未実行 | `args` のモード解決テスト、ランチャーの初回判定テスト、`test-installer.ps1` の `--autostart` / ウィンドウなし検査（追加）、`acceptance-windows.ps1` はデーモンを直接起動 | Windows 実機でのインストーラー / ログイン自動起動、実デスクトップでのウィンドウ不在確認は未確認 |
 | 二重起動時の設定 GUI フォーカス・重複ウィンドウ防止 | ◐ Linux 自動 | `focus_ipc` 2 件、`gui_client::focus_listener_acks_and_sets_focus_flag_once`、プロセスの無応答 GUI に対する上限時間付きエラー終了テスト | 実デスクトップでのフォーカス / 最小化復帰、Windows 実機は未確認 |
-| 設定保存の成功 / 検証エラー / 書き込み失敗 / リビジョン | ✅ Linux 自動 | `daemon_runtime` の設定保存成功前の State 配信、検証拒否・書き込み失敗時の設定 / リビジョン不変、初回接続での既定設定 1 回書き込み、OSC 変更のリビジョン更新、`gui_client` の成功 / 拒否 / 失敗ステータス、`vrc-ui` の編集保持・未編集下書き追従 | Windows 実機、実デスクトップでの表示確認は未確認 |
-| 更新適用時のデーモン・GUI 協調と複数 PID 待機 | ◐ Linux 自動 / Windows 未実行 | `vrc-updater` の複数 PID 待機・AppImage / deb / Arch / tar.gz 引数検査・Windows `/CLOSEAPPLICATIONS` テスト、`update_helper::wait_for_pids` の単一期限テスト、`daemon_runtime` の更新成功時 Shutdown 配信・デーモン終了、GUI の `Shutdown` 受信テスト | 実リリース署名付き更新の適用、固まった実 GUI を伴う更新ヘルパー、Windows インストーラー実適用は未確認 |
+| 設定保存の成功 / 検証エラー / 書き込み失敗 / リビジョン | ✅ Linux 自動 | `daemon_runtime` の設定保存成功前の State 配信、検証拒否・書き込み失敗時の設定 / リビジョン不変、初回接続での既定設定 1 回書き込み、OSC 変更のリビジョン更新、`gui_client` の成功 / 拒否 / 失敗ステータス・デーモン再起動後の低いリビジョン採用・切断競合時の保存失敗確定、`vrc-ui` の編集保持・未編集下書き追従・初回 State 前の編集無効化 | Windows 実機、実デスクトップでの表示確認は未確認 |
+| 更新適用時のデーモン・GUI 協調と複数 PID 待機 | ◐ Linux 自動 / Windows 未実行 | `vrc-updater` の複数 PID 待機・AppImage / deb / Arch / tar.gz 引数検査・Windows インストーラーの非同期起動と `/CLOSEAPPLICATIONS` 引数検査、`update_helper::wait_for_pids` の単一期限テスト、`daemon_runtime` の更新成功時 Shutdown 配信・デーモン終了、GUI の `Shutdown` 受信テスト | 実リリース署名付き更新の適用、固まった実 GUI を伴う更新ヘルパー、Windows インストーラー実適用（非同期起動後の旧プロセス終了・置換・再起動）は未確認 |
 | Linux / Windows の録画開始・MP4 確定 | ◐ Linux 自動 / Windows 未検証 | Linux 実プロセス（`process_split`）で実 GStreamer + x264/AAC のテストソース録画を開始・停止・MP4 検証（ffprobe）。既存 `end_to_end_linux` も確認 | 実 VRChat / Spout2PW 入力での Linux 録画、Windows の実入力・テストソース録画は未確認 |
 
 自動テストの主な実行結果（2026-12-21、Linux）:
 
-- `cargo test -p vrc-ipc -- --test-threads=1`: 15 件 pass（Windows 向けはコンパイル確認のみ）
+- `cargo test -p vrc-ipc -- --test-threads=1`: 16 件 pass（Windows 向けはコンパイル確認のみ）
 - `cargo test -p vrc-app --test daemon_runtime -- --test-threads=1`: 13 件 pass
-- `cargo test -p vrc-app --test gui_client -- --test-threads=1`: 10 件 pass
-- `cargo test -p vrc-ui`: 45 件 pass
-- `cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`: 7 件 pass（Linux 実プロセス）
+- `cargo test -p vrc-app --test gui_client -- --test-threads=1`: 13 件 pass
+- `cargo test -p vrc-ui`: 49 件 pass
+- `cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`: 8 件 pass（Linux 実プロセス）
 - `cargo test -p vrc-updater -- --test-threads=1`: apply 11 件、installer_script 3 件を含む全件 pass
 - `cargo test -p vrc-app --lib -- --test-threads=1`: 76 件 pass（`wait_for_pids` の複数 PID・単一期限テストを含む）
 
@@ -170,7 +171,7 @@ Windows 実機・実デスクトップでの GUI ウィンドウ操作はこの�
 
 最終検証（2026-12-21）:
 
-- `bash scripts/check-linux.sh` が成功: `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --test-threads=1`、`cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`（7 件）、`cargo run -p vrc-app -- --check`。`end_to_end_linux` 2 件、`vrc-ui` 45 件、`vrc-ipc` 15 件、`vrc-updater` 全件も同時に pass。
+- `bash scripts/check-linux.sh` が成功: `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --test-threads=1`、`cargo test -p vrc-app --features test-source --test process_split -- --test-threads=1`（8 件）、`cargo run -p vrc-app -- --check`。`end_to_end_linux` 2 件、`vrc-ui` 49 件、`vrc-ipc` 16 件、`vrc-updater` 全件も同時に pass。
 - `cargo check -p vrc-ipc --target x86_64-pc-windows-gnu --all-targets` は pass。ただしこの環境には Windows 向け GStreamer / glib sysroot がないため、vrc-app 全体の Windows クロスコンパイルと Windows CI 実行は未実施。`.github/workflows/windows.yml` に `process_split` 実行手順を追加したが、CI での結果は未確認。
 - PowerShell スクリプトは `pwsh` がこの環境にないため未実行。Linux の `bash -n scripts/acceptance-linux.sh scripts/check-linux.sh` は pass。
 
@@ -361,7 +362,7 @@ Plan 3 の成果物は、コードと CI 定義の有無、ローカルで実行
 | 資産の SHA-256 / size | ダウンロード後の検証、不一致時の拒否 | ◐ 一部検証 | `crates/updater` のテストと `make-latest-json.sh --check` で確認。実リリースでは未実行 |
 | 更新確認（HTTP / オフライン） | ローカル HTTP サーバ、404 / 接続失敗 | ◐ 一部検証 | `crates/updater/tests/update_client.rs`。実 GitHub の redirect / TLS は未確認 |
 | 更新のダウンロード | 一時ファイル、SHA-256、サイズ、失敗時の削除 | ◐ 一部検証 | `update_client` のテスト。実リリースの大容量資産は未確認 |
-| 更新の適用（Windows / AppImage / deb / Arch / tar） | 各 `UpdateApplier` と実リリース | — 未実施 | D8 の適用実装と実リリースで確認する。本受け入れでは未実行 |
+| 更新の適用（Windows / AppImage / deb / Arch / tar） | 各 `UpdateApplier` と実リリース | ◐ 一部検証（引数・起動方法） | Linux 系は更新ヘルパーがデーモン / GUI の終了を待って再起動する引数を単体テストで確認。Windows はインストーラーを非同期起動してデーモンが Shutdown を送って終了する実装と引数テストまで。実リリースからの適用は未実施 |
 | 録画中の更新ガード | 録画開始 → 更新 → 停止後に適用 | — 未実施 | D8 の録画ガード。実機で未確認 |
 | GPL 対応ソース | `scripts/collect-third-party-source.sh` で GStreamer 1.28.8（Windows / Ubuntu portable）と Arch ネイティブ版 / x264 を収集 | ◐ 一部検証 | `--list` で対象を確認。実上流ソースのダウンロードとアーカイブは未実行 |
 | アプリの対応ソース | `git archive` で `VRCStreamRecorder-<version>-source.tar.gz` を生成 | ○ 定義済み・未実行 | `release.yml` の publish ジョブ。ローカルでは未生成 |

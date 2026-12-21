@@ -128,6 +128,8 @@ pub struct SettingsModel {
     log_text: String,
     last_saved: Config,
     config_revision: u64,
+    config_epoch: u64,
+    config_ready: bool,
     pending_save_config: Option<Config>,
 }
 
@@ -159,6 +161,8 @@ impl SettingsModel {
             log_text: String::new(),
             last_saved: config,
             config_revision: 0,
+            config_epoch: 0,
+            config_ready: true,
             pending_save_config: None,
         }
     }
@@ -171,6 +175,11 @@ impl SettingsModel {
     /// Whether the GUI is currently connected to the daemon.
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, ConnectionState::Connected { .. })
+    }
+
+    /// Whether the current daemon connection has provided its config state.
+    pub fn config_ready(&self) -> bool {
+        self.config_ready && self.is_connected()
     }
 
     /// Whether a save request is waiting for its IPC response.
@@ -206,9 +215,21 @@ impl SettingsModel {
     /// Apply one local GUI state cache snapshot.
     pub fn apply_gui_state(&mut self, state: &GuiState) {
         self.connection = state.connection.clone();
+        self.config_ready = state.config_received;
         self.operation_error = state.operation_error.clone();
         self.set_snapshot(&state.snapshot);
         self.set_diagnostics(state.diagnostics_text.clone());
+
+        // A local save click may have been queued just as the connection was
+        // lost. Resolve that local pending state instead of staying stuck.
+        if !self.is_connected() && self.pending_save_config.is_some() {
+            self.pending_save_config = None;
+            let message = "connection to the recording daemon was lost".to_owned();
+            self.save_status = SaveStatus::Failed {
+                message: message.clone(),
+            };
+            self.save_error = Some(message);
+        }
 
         let incoming = state.save_status.clone();
         if incoming != self.save_status {
@@ -238,6 +259,12 @@ impl SettingsModel {
                             self.validate();
                         }
                         self.save_status = incoming;
+                    } else {
+                        let message =
+                            "save acknowledgement did not match the pending settings".to_owned();
+                        self.pending_save_config = None;
+                        self.save_error = Some(message.clone());
+                        self.save_status = SaveStatus::Failed { message };
                     }
                 }
                 SaveStatus::Rejected { errors } => {
@@ -257,16 +284,18 @@ impl SettingsModel {
         if !matches!(state.save_status, SaveStatus::Pending { .. })
             && !matches!(self.save_status, SaveStatus::Pending { .. })
         {
+            let epoch_reset = state.config_epoch != self.config_epoch;
             let initial_adopt = self.config_revision == 0
                 && state.config_revision == 0
                 && state.config != self.last_saved
                 && self.draft == self.last_saved;
-            if state.config_revision > self.config_revision || initial_adopt {
+            if epoch_reset || state.config_revision > self.config_revision || initial_adopt {
                 if self.draft == self.last_saved {
                     self.draft = state.config.clone();
                 }
                 self.last_saved = state.config.clone();
                 self.config_revision = state.config_revision;
+                self.config_epoch = state.config_epoch;
                 self.validate();
             }
         }
@@ -358,7 +387,7 @@ impl SettingsModel {
 
     /// Whether `field` may be edited in the current recording state.
     pub fn is_pipeline_field_enabled(&self, field: Field) -> bool {
-        !self.pipeline_locked || !field.is_pipeline_field()
+        self.config_ready() && (!self.pipeline_locked || !field.is_pipeline_field())
     }
 
     /// Whether the application-only VRChat source selector is editable.
@@ -886,6 +915,151 @@ mod tests {
         assert_eq!(dirty.draft.output.dir, "/tmp/unsaved");
         assert_eq!(dirty.last_saved, remote);
         assert!(dirty.can_save(), "the preserved draft remains unsaved");
+    }
+
+    #[test]
+    fn reconnect_to_restarted_daemon_resets_baseline_even_with_lower_revision() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        let mut first_daemon = Config::default();
+        first_daemon.output.fps = Fps::Fps30;
+        m.apply_gui_state(&GuiState {
+            config: first_daemon.clone(),
+            config_revision: 5,
+            config_epoch: 1,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 10 },
+            ..GuiState::default()
+        });
+        assert_eq!(m.draft, first_daemon);
+        assert_eq!(m.last_saved, first_daemon);
+
+        m.apply_gui_state(&GuiState {
+            config: first_daemon.clone(),
+            config_revision: 5,
+            config_epoch: 1,
+            config_received: false,
+            connection: ConnectionState::Disconnected {
+                reason: "daemon exited".into(),
+            },
+            ..GuiState::default()
+        });
+        let mut restarted = Config::default();
+        restarted.output.fps = Fps::Fps30;
+        restarted.output.dir = "/tmp/restarted-daemon".into();
+        m.apply_gui_state(&GuiState {
+            config: restarted.clone(),
+            config_revision: 0,
+            config_epoch: 2,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 11 },
+            ..GuiState::default()
+        });
+        assert_eq!(m.draft, restarted, "new daemon state must be adopted");
+        assert_eq!(m.last_saved, restarted);
+        assert_eq!(m.config_revision, 0);
+        assert!(!m.can_save());
+    }
+
+    #[test]
+    fn fields_stay_disabled_until_first_daemon_state_and_baseline_resets() {
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.apply_gui_state(&GuiState {
+            config: Config::default(),
+            config_revision: 2,
+            config_epoch: 0,
+            config_received: false,
+            connection: ConnectionState::Connecting,
+            ..GuiState::default()
+        });
+        assert!(!m.is_pipeline_field_enabled(Field::OutputDir));
+        assert!(!m.is_pipeline_field_enabled(Field::Language));
+        assert!(!m.config_ready());
+
+        let mut daemon_config = Config::default();
+        daemon_config.output.dir = "/tmp/existing-daemon".into();
+        m.apply_gui_state(&GuiState {
+            config: daemon_config.clone(),
+            config_revision: 0,
+            config_epoch: 1,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 7 },
+            ..GuiState::default()
+        });
+        assert_eq!(m.draft, daemon_config);
+        assert_eq!(m.last_saved, daemon_config);
+        assert!(m.is_pipeline_field_enabled(Field::OutputDir));
+        assert!(m.config_ready());
+    }
+
+    #[test]
+    fn disconnect_clears_local_pending_save_and_allows_retry_after_reconnect() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.draft.output.fps = Fps::Fps30;
+        m.validate();
+        assert!(m.save(&actions));
+        let _ = rx.try_recv().unwrap();
+        assert!(m.save_pending());
+
+        m.apply_gui_state(&GuiState {
+            config: Config::default(),
+            config_revision: 0,
+            config_epoch: 1,
+            config_received: false,
+            connection: ConnectionState::Disconnected {
+                reason: "connection reset".into(),
+            },
+            save_status: SaveStatus::Failed {
+                message: "connection lost before settings were saved".into(),
+            },
+            ..GuiState::default()
+        });
+        assert!(!m.save_pending(), "pending state must clear on disconnect");
+        assert_eq!(m.draft.output.fps, Fps::Fps30);
+        assert!(m.save_error.is_some());
+        assert!(!m.can_save());
+
+        m.apply_gui_state(&GuiState {
+            config: Config::default(),
+            config_revision: 0,
+            config_epoch: 2,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 9 },
+            save_status: SaveStatus::Failed {
+                message: "connection lost before settings were saved".into(),
+            },
+            ..GuiState::default()
+        });
+        assert!(m.config_ready());
+        assert!(m.can_save(), "draft must be retryable after reconnect");
+        assert!(m.save(&actions));
+    }
+
+    #[test]
+    fn mismatched_success_clears_pending_as_failure() {
+        let (actions, rx) = unbounded();
+        let mut m = SettingsModel::new(Config::default(), false);
+        m.draft.output.fps = Fps::Fps30;
+        m.validate();
+        assert!(m.save(&actions));
+        let _ = rx.try_recv().unwrap();
+        m.apply_gui_state(&GuiState {
+            config: Config::default(),
+            config_revision: 0,
+            config_epoch: 1,
+            config_received: true,
+            connection: ConnectionState::Connected { daemon_pid: 1 },
+            save_status: SaveStatus::Succeeded {
+                config: Config::default(),
+                revision: 1,
+            },
+            ..GuiState::default()
+        });
+        assert!(!m.save_pending());
+        assert!(matches!(m.save_status, SaveStatus::Failed { .. }));
+        assert!(m.save_error.is_some());
+        assert_eq!(m.last_saved, Config::default());
+        assert!(m.can_save(), "the draft remains retryable");
     }
 
     #[test]

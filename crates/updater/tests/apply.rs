@@ -118,7 +118,13 @@ fn windows_applier_uses_silent_installer_args() {
         .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap();
 
-    assert_eq!(runner.calls[0].0, installer.to_string_lossy());
+    assert_eq!(
+        runner.calls.len(),
+        0,
+        "Windows apply must not block on setup"
+    );
+    assert_eq!(runner.spawns.len(), 1);
+    assert_eq!(runner.spawns[0].0, installer.to_string_lossy());
     for expected in [
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
@@ -126,27 +132,30 @@ fn windows_applier_uses_silent_installer_args() {
         "/CLOSEAPPLICATIONS",
     ] {
         assert!(
-            runner.calls[0].1.iter().any(|arg| arg == expected),
+            runner.spawns[0].1.iter().any(|arg| arg == expected),
             "missing {expected}: {:?}",
-            runner.calls[0].1
+            runner.spawns[0].1
         );
     }
 }
 
 #[test]
-fn windows_failure_keeps_the_installer_for_retry() {
+fn windows_spawn_failure_keeps_the_installer_for_retry() {
     let temp = tempfile::tempdir().unwrap();
     let installer = temp_file(temp.path(), "setup.exe", b"installer");
-    let mut runner = FakeRunner::with_statuses([1]);
+    let mut runner = FakeRunner {
+        fail_spawn: true,
+        ..FakeRunner::default()
+    };
 
     let error = WindowsInstallerApplier
         .apply(&info(), &installer, &mut runner, &[1001, 1002])
         .unwrap_err();
 
-    assert!(matches!(error, UpdateError::CommandFailed(_)));
+    assert!(matches!(error, UpdateError::Io(_)));
     assert!(
         installer.exists(),
-        "a failed installer must be kept for a manual retry"
+        "a setup that could not be started must be kept for a manual retry"
     );
 }
 
@@ -161,14 +170,14 @@ fn windows_applier_does_not_force_close_applications() {
         .unwrap();
 
     assert!(
-        runner.calls[0]
+        runner.spawns[0]
             .1
             .iter()
             .any(|arg| arg == "/CLOSEAPPLICATIONS"),
         "the old instance must close so setup can replace the executable"
     );
     assert!(
-        !runner.calls[0]
+        !runner.spawns[0]
             .1
             .iter()
             .any(|arg| arg == "/FORCECLOSEAPPLICATIONS"),

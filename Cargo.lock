@@ -4337,6 +4337,7 @@ name = "vrc-ipc"
 version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
+ "fs2",
  "libc",
  "log",
  "serde",

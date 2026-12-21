@@ -21,6 +21,7 @@ default = []
 test-source = [
     "vrc-platform-linux/test-source",
     "vrc-platform-windows/test-source",
+    "vrc-ipc/test-endpoint-scope",
     "dep:gstreamer",
 ]
 

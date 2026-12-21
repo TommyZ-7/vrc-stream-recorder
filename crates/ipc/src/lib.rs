@@ -24,6 +24,38 @@ pub use windows::{
     FrameConnection, FrameListener, PIPE_NAME_PREFIX, daemon_endpoint, gui_endpoint, pipe_name,
 };
 
+/// Test-isolated daemon endpoint. On Windows test-source builds the endpoint
+/// includes `scope`; on other builds/platforms it is the normal endpoint.
+pub fn daemon_endpoint_with_scope(
+    runtime_dir: &std::path::Path,
+    scope: &str,
+) -> std::path::PathBuf {
+    #[cfg(all(windows, feature = "test-endpoint-scope"))]
+    {
+        let _ = runtime_dir;
+        windows::daemon_endpoint_scoped(scope)
+    }
+    #[cfg(not(all(windows, feature = "test-endpoint-scope")))]
+    {
+        let _ = scope;
+        daemon_endpoint(runtime_dir)
+    }
+}
+
+/// Test-isolated GUI focus endpoint.
+pub fn gui_endpoint_with_scope(runtime_dir: &std::path::Path, scope: &str) -> std::path::PathBuf {
+    #[cfg(all(windows, feature = "test-endpoint-scope"))]
+    {
+        let _ = runtime_dir;
+        windows::gui_endpoint_scoped(scope)
+    }
+    #[cfg(not(all(windows, feature = "test-endpoint-scope")))]
+    {
+        let _ = scope;
+        gui_endpoint(runtime_dir)
+    }
+}
+
 pub use protocol::{
     ClientId, ClientKind, ClientRequest, CommandError, CommandOutcome, DaemonCommand,
     GuiFocusReply, GuiFocusRequest, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEvent, ServerFrame,

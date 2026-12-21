@@ -6,23 +6,28 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vrc_core::config::{Config, EncoderId, Fps, Language, ResolutionCap};
 use vrc_core::state::State;
 use vrc_ipc::{
     ClientKind, ClientRequest, CommandOutcome, DaemonCommand, FrameConnection, PROTOCOL_VERSION,
-    ServerFrame, StateFrame, daemon_endpoint,
+    ServerFrame, StateFrame, daemon_endpoint_with_scope,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_vrc-stream-recorder");
 const STUB: &str = env!("CARGO_BIN_EXE_vrc-gui-stub");
 
+static SCOPE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 struct IsolatedEnv {
     _temp: tempfile::TempDir,
     root: PathBuf,
     runtime_dir: PathBuf,
+    endpoint: PathBuf,
+    scope: String,
     config_file: PathBuf,
     output_dir: PathBuf,
 }
@@ -58,10 +63,23 @@ impl IsolatedEnv {
         config.osc.enabled = false;
         config.save_atomic(&config_file).unwrap();
         let _ = (config_home, cache_home, videos_home, home);
+        let scope = format!(
+            "{}:{}:{}:{}",
+            std::process::id(),
+            SCOPE_COUNTER.fetch_add(1, Ordering::SeqCst),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            output_dir.display()
+        );
+        let endpoint = daemon_endpoint_with_scope(&runtime_dir, &scope);
         Self {
             _temp: temp,
             root,
             runtime_dir,
+            endpoint,
+            scope,
             config_file,
             output_dir,
         }
@@ -75,6 +93,8 @@ impl IsolatedEnv {
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_VIDEOS_DIR", root.join("videos"))
             .env("HOME", root.join("home"))
+            .env("VRC_IPC_TEST_ENDPOINT_SCOPE", &self.scope)
+            .env("VRC_TEST_SKIP_WINDOWS_GATE", "1")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
         #[cfg(windows)]
         {
@@ -86,7 +106,7 @@ impl IsolatedEnv {
     }
 
     fn daemon_endpoint(&self) -> PathBuf {
-        daemon_endpoint(&self.runtime_dir)
+        self.endpoint.clone()
     }
 
     fn spawn_daemon(&self) -> RunningDaemon {
@@ -323,6 +343,22 @@ fn assert_valid_mp4(path: &Path) {
         let format = probe["format"]["format_name"].as_str().unwrap_or_default();
         assert!(format.contains("mp4"), "ffprobe format was {format}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_bind_failure_exits_nonzero_instead_of_running_headless() {
+    let env = IsolatedEnv::new();
+    fs::create_dir_all(env.daemon_endpoint()).unwrap();
+    let mut daemon = env.spawn_daemon();
+    let status = daemon
+        .wait_exit(Duration::from_secs(10))
+        .expect("daemon kept running after IPC bind failure");
+    assert!(
+        !status.success(),
+        "daemon bind failure must exit nonzero, not run headless"
+    );
+    assert!(env.output_files().is_empty());
 }
 
 #[test]

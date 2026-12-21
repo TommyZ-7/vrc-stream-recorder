@@ -70,11 +70,36 @@ pub fn pipe_name() -> String {
 }
 
 fn scoped_pipe_name(kind: &str) -> String {
+    #[cfg(feature = "test-endpoint-scope")]
+    if let Some(scope) =
+        std::env::var_os("VRC_IPC_TEST_ENDPOINT_SCOPE").filter(|value| !value.is_empty())
+    {
+        return scoped_pipe_name_with_scope(kind, &scope.to_string_lossy());
+    }
+    scoped_pipe_name_with_scope(kind, "")
+}
+
+fn scoped_pipe_name_with_scope(kind: &str, scope: &str) -> String {
+    let scope_part = if scope.is_empty() {
+        String::new()
+    } else {
+        format!("-scope-{:016x}", sid_hash(scope.as_bytes()))
+    };
     format!(
-        "{PIPE_NAME_PREFIX}-{kind}-session-{}-{:016x}",
+        "{PIPE_NAME_PREFIX}-{kind}{scope_part}-session-{}-{:016x}",
         current_session_id(),
         user_scope_hash()
     )
+}
+
+#[cfg(feature = "test-endpoint-scope")]
+pub(crate) fn daemon_endpoint_scoped(scope: &str) -> PathBuf {
+    PathBuf::from(scoped_pipe_name_with_scope("daemon", scope))
+}
+
+#[cfg(feature = "test-endpoint-scope")]
+pub(crate) fn gui_endpoint_scoped(scope: &str) -> PathBuf {
+    PathBuf::from(scoped_pipe_name_with_scope("gui", scope))
 }
 
 fn endpoint_pipe_name(endpoint: &Path) -> Result<String, IpcError> {

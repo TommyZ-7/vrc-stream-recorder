@@ -584,6 +584,144 @@ fn focus_listener_acks_and_sets_focus_flag_once() {
 }
 
 #[test]
+fn reconnect_after_daemon_restart_adopts_lower_revision_config() {
+    let (dir, endpoint) = test_endpoint();
+    let listener = FrameListener::bind(&endpoint).unwrap();
+    let (drop_tx, drop_rx) = unbounded::<()>();
+    let (release_tx, release_rx) = unbounded::<()>();
+    let server = thread::spawn(move || {
+        let mut first = accept_gui(&listener, 570);
+        let mut first_config = Config::default();
+        first_config.output.dir = "/tmp/first-daemon".into();
+        send_frame(
+            &mut first,
+            &state_frame(AppSnapshot::default(), first_config, 7),
+        );
+        let _ = drop_rx.recv();
+        drop(first);
+
+        let mut second = accept_gui(&listener, 571);
+        let mut second_config = Config::default();
+        second_config.output.dir = "/tmp/restarted-daemon".into();
+        send_frame(
+            &mut second,
+            &state_frame(AppSnapshot::default(), second_config, 0),
+        );
+        let _ = release_rx.recv();
+    });
+
+    let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
+    let before = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        state.config_received && state.config_revision == 7
+    });
+    assert_eq!(before.config.output.dir, "/tmp/first-daemon");
+    let first_epoch = before.config_epoch;
+    assert!(first_epoch >= 1);
+    let _ = drop_tx.send(());
+
+    let _ = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        matches!(state.connection, ConnectionState::Disconnected { .. })
+    });
+    session.actions.send(UiAction::Reconnect).unwrap();
+    let after = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        matches!(
+            state.connection,
+            ConnectionState::Connected { daemon_pid: 571 }
+        ) && state.config_received
+            && state.config.output.dir == "/tmp/restarted-daemon"
+    });
+    assert_eq!(after.config_revision, 0);
+    assert_eq!(after.config.output.dir, "/tmp/restarted-daemon");
+    assert!(after.config_epoch > first_epoch);
+
+    // A UI model applying this state must adopt the restarted daemon config
+    // rather than ignoring revision 0.
+    let mut model = vrc_ui::SettingsModel::new(Config::default(), false);
+    model.apply_gui_state(&before);
+    assert_eq!(model.draft.output.dir, "/tmp/first-daemon");
+    model.apply_gui_state(&after);
+    assert_eq!(model.draft.output.dir, "/tmp/restarted-daemon");
+    assert!(!model.can_save());
+
+    let _ = release_tx.send(());
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn save_request_lost_on_disconnect_becomes_failed_not_pending() {
+    let (dir, endpoint) = test_endpoint();
+    let listener = FrameListener::bind(&endpoint).unwrap();
+    let server = thread::spawn(move || {
+        let mut conn = accept_gui(&listener, 572);
+        send_frame(
+            &mut conn,
+            &state_frame(AppSnapshot::default(), Config::default(), 0),
+        );
+        let (_id, command) = next_command_ignoring_diagnostics(&mut conn);
+        assert!(matches!(command, DaemonCommand::SaveConfig { .. }));
+        drop(conn);
+    });
+
+    let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
+    wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        state.config_received
+    });
+    session
+        .actions
+        .send(UiAction::SaveConfig(Config::default()))
+        .unwrap();
+    let state = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        matches!(state.connection, ConnectionState::Disconnected { .. })
+            && matches!(state.save_status, SaveStatus::Failed { .. })
+    });
+    assert!(matches!(state.save_status, SaveStatus::Failed { .. }));
+    assert!(!matches!(state.save_status, SaveStatus::Pending { .. }));
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn save_action_while_disconnected_becomes_failed_not_pending() {
+    let (dir, endpoint) = test_endpoint();
+    let listener = FrameListener::bind(&endpoint).unwrap();
+    let (drop_tx, drop_rx) = unbounded::<()>();
+    let (release_tx, release_rx) = unbounded::<()>();
+    let server = thread::spawn(move || {
+        let mut conn = accept_gui(&listener, 573);
+        send_frame(
+            &mut conn,
+            &state_frame(AppSnapshot::default(), Config::default(), 0),
+        );
+        let _ = drop_rx.recv();
+        drop(conn);
+        let _ = release_rx.recv();
+    });
+
+    let session = spawn_gui_session(endpoint, false, paths_for(dir.path()), Config::default());
+    wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        state.config_received
+    });
+    let _ = drop_tx.send(());
+    // Server thread drops the connection after receiving drop signal.
+    let _ = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        matches!(state.connection, ConnectionState::Disconnected { .. })
+    });
+    session
+        .actions
+        .send(UiAction::SaveConfig(Config::default()))
+        .unwrap();
+    let state = wait_gui_state(&session.state, Duration::from_secs(2), |state| {
+        matches!(state.save_status, SaveStatus::Failed { .. })
+    });
+    assert!(!matches!(state.save_status, SaveStatus::Pending { .. }));
+
+    let _ = release_tx.send(());
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
 fn close_action_is_local_and_does_not_send_ipc_request() {
     let (dir, endpoint) = test_endpoint();
     let listener = FrameListener::bind(&endpoint).unwrap();

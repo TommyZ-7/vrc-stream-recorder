@@ -963,6 +963,8 @@ mod tests {
             },
             config: Config::default(),
             config_revision: 0,
+            config_epoch: 1,
+            config_received: true,
             connection: ConnectionState::Connected { daemon_pid: 1 },
             save_status: SaveStatus::Idle,
             operation_error: None,
