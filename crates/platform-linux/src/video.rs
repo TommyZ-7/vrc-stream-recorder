@@ -929,7 +929,8 @@ mod tests {
         let result = run_probe(&pipeline, &src, &filter);
         let _ = pipeline.set_state(gst::State::Null);
 
-        let caps = result.expect("a live source must negotiate caps without an ASYNC_DONE in PAUSED");
+        let caps =
+            result.expect("a live source must negotiate caps without an ASYNC_DONE in PAUSED");
         let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
         assert_eq!(info.width(), 1280);
         assert_eq!(info.height(), 720);
