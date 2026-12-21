@@ -817,12 +817,16 @@ mod tests {
     fn listener_roundtrips_frames_larger_than_old_buffer() {
         let endpoint = unique_pipe("roundtrip");
         let listener = FrameListener::bind(&endpoint).unwrap();
+        let server = thread::spawn(move || {
+            let mut server = listener.accept().unwrap();
+            let received = server.recv(Duration::from_secs(5)).unwrap();
+            server.send(b"reply").unwrap();
+            received
+        });
         let mut client = FrameConnection::connect(&endpoint, Duration::from_secs(2)).unwrap();
-        let mut server = listener.accept().unwrap();
         let payload = vec![b'a'; 200 * 1024];
         client.send(&payload).unwrap();
-        assert_eq!(server.recv(Duration::from_secs(2)).unwrap(), payload);
-        server.send(b"reply").unwrap();
+        assert_eq!(server.join().unwrap(), payload);
         assert_eq!(client.recv(Duration::from_secs(2)).unwrap(), b"reply");
     }
 
