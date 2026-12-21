@@ -1141,8 +1141,10 @@ impl Shell {
         if let Err(err) = vrc_ui::run_settings_with_config(deps, self.config.clone()) {
             log::warn!("settings window failed: {err}");
         }
+        log::info!("settings window closed; finishing close handling");
 
         self.finish_settings_window();
+        log::info!("settings window close handling finished");
     }
 
     /// Apply the post-window save wait, config reload, and queued effects.
@@ -1191,6 +1193,7 @@ impl Shell {
     /// thread. Reloading before the acknowledgement would read the old file,
     /// so queued snapshots and effects are applied while waiting.
     fn await_config_save_ack(&mut self) {
+        log::info!("settings window close: waiting for config save acknowledgement");
         match await_config_saved(&self.effects_rx, CONFIG_SAVE_TIMEOUT) {
             ConfigSaveWait::Acknowledged(events) => {
                 self.apply_shell_events(events);

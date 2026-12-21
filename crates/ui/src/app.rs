@@ -998,6 +998,61 @@ mod tests {
     }
 
     #[test]
+    fn close_button_emits_viewport_close_command() {
+        let ctx = egui::Context::default();
+        let (deps, actions) = test_deps();
+        let mut app = SettingsApp::with_context(&ctx, deps, Config::default(), true);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+
+        // First frame establishes the widget rectangles used for hit testing.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+
+        let pos = egui::pos2(863.0, 677.0);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "clicking Close must request the native window to close: {commands:?}"
+        );
+        assert!(
+            matches!(actions.try_recv(), Ok(UiAction::Close)),
+            "the Close button must forward its local Close action"
+        );
+        assert!(
+            actions.try_recv().is_err(),
+            "Close must not emit any additional controller action"
+        );
+    }
+
+    #[test]
     fn every_tab_renders_headlessly_in_japanese() {
         let ctx = egui::Context::default();
         let (deps, _actions) = test_deps();
