@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod controller;
+pub mod daemon;
 pub mod immediate;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
@@ -19,7 +20,9 @@ pub mod update;
 pub mod update_helper;
 
 pub use commands::{Command, StartOrigin, StopOrigin};
-pub use controller::{Controller, ControllerDeps, SideEffect};
+pub use controller::{
+    Controller, ControllerDeps, ControllerInput, SaveConfigOutcome, SideEffect,
+};
 pub use shell::{AppArgs, AppArgsError, Shell, ShellEvent, spawn_controller};
 pub use snapshot::AppSnapshot;
 pub use update::{ClientUpdateBackend, UpdateBackend};

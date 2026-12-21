@@ -25,7 +25,6 @@ use vrc_core::config::{Config, ConfigError, Language, OscConfig};
 use vrc_core::i18n::I18n;
 use vrc_core::state::{AppSnapshot, State};
 use vrc_diagnostics::Diagnostics;
-use vrc_ipc::{IpcListener, IpcMessage};
 use vrc_osc::{OscError, OscEvent, OscInitialState, OscService};
 use vrc_platform::AppPaths;
 use vrc_platform::audio::{Notification, Notifier};
@@ -521,7 +520,7 @@ pub fn map_tray_command(command: TrayCommand) -> Command {
 /// window is open. The watcher reads the shared snapshot and locale directly
 /// and applies coalesced model updates to a `Send + Sync` tray backend, so the
 /// tray never goes stale and a burst of snapshots cannot grow a queue.
-fn spawn_tray_watcher(
+pub(crate) fn spawn_tray_watcher(
     tray: Arc<dyn TrayBackend>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     i18n: Arc<RwLock<I18n>>,
@@ -698,7 +697,6 @@ type AutostartFn = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 pub struct Shell {
     config: Config,
     paths: Box<dyn AppPaths>,
-    ipc: Option<IpcListener>,
     commands: Sender<Command>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     tray: Option<Arc<dyn TrayBackend>>,
@@ -741,8 +739,7 @@ impl Shell {
     pub fn new(
         config: Config,
         paths: Box<dyn AppPaths>,
-        ipc: Option<IpcListener>,
-        commands: Sender<Command>,
+            commands: Sender<Command>,
         snapshot: Arc<RwLock<AppSnapshot>>,
         tray_rx: Receiver<TrayCommand>,
         effects_rx: Receiver<ShellEvent>,
@@ -756,7 +753,6 @@ impl Shell {
         Shell {
             config,
             paths,
-            ipc,
             commands,
             snapshot,
             tray: None,
@@ -820,7 +816,6 @@ impl Shell {
         let shell = Shell {
             config,
             paths,
-            ipc: None,
             commands,
             snapshot: Arc::new(RwLock::new(AppSnapshot::default())),
             tray: None,
@@ -1019,9 +1014,6 @@ impl Shell {
             ));
         }
         let _ = spawn_tick(self.commands.clone());
-        if let Some(ipc) = self.ipc.take() {
-            let _ = spawn_ipc_listener(ipc, self.commands.clone(), self.focus_requested.clone());
-        }
     }
 
     fn event_loop(&mut self) {
@@ -1076,6 +1068,7 @@ impl Shell {
                     self.quit = true;
                     return;
                 }
+                SideEffect::ConfigSaveFinished { .. } => {}
             }
         }
     }
@@ -1801,38 +1794,6 @@ fn spawn_tick(commands: Sender<Command>) -> JoinHandle<()> {
             thread::sleep(TICK_INTERVAL);
             if commands.send(Command::Tick).is_err() {
                 break;
-            }
-        }
-    })
-}
-
-/// Poll the single-instance listener and ask the controller to show settings.
-fn spawn_ipc_listener(
-    ipc: IpcListener,
-    commands: Sender<Command>,
-    focus_requested: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut last_forwarded = None;
-
-        loop {
-            match ipc.recv_blocking(Duration::from_millis(250)) {
-                Ok(Some(IpcMessage::ShowSettings)) => {
-                    let now = Instant::now();
-                    if !should_forward_show(last_forwarded, now) {
-                        continue;
-                    }
-                    last_forwarded = Some(now);
-                    focus_requested.store(true, Ordering::SeqCst);
-                    if commands.send(Command::ShowSettings).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    log::warn!("single-instance listener failed: {err}");
-                    thread::sleep(Duration::from_millis(100));
-                }
             }
         }
     })

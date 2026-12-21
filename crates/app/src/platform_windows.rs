@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -23,10 +23,11 @@ use vrc_platform::audio::{
 use vrc_platform::video::VideoInput;
 use vrc_platform_windows::spout::VRC_SENDER_NAME;
 use vrc_platform_windows::{
-    WindowsAutostart, WindowsMicInput, WindowsPaths, WindowsVideoInput, WindowsVrchatAudio,
-    bundled_plugin_dir, configure_plugin_path, expected_plugin_dir, find_vrchat_processes,
-    has_active_render_stream, has_spout2_plugin, install_quit_handler, plugin_search_paths,
-    probe_spout_sender, validate_sender,
+    WindowsAutostart, WindowsMicInput, WindowsNotifier, WindowsPaths, WindowsTray,
+    WindowsVideoInput, WindowsVrchatAudio, bundled_plugin_dir, configure_plugin_path,
+    ensure_windows_11, expected_plugin_dir, find_vrchat_processes, has_active_render_stream,
+    has_spout2_plugin, install_quit_handler, plugin_search_paths, probe_spout_sender,
+    show_error_dialog, validate_sender,
 };
 use vrc_ui::SharedUiContext;
 
@@ -63,6 +64,154 @@ pub fn build_platform(
         disk: Box::new(RealDiskSpace),
         update,
     })
+}
+
+/// Run the headless recording daemon on Windows.
+pub fn run_daemon(args: crate::daemon::DaemonArgs) -> ExitCode {
+    if args.test_source && !cfg!(feature = "test-source") {
+        eprintln!("--test-source requires a build with the `test-source` feature");
+        return ExitCode::from(2);
+    }
+
+    if let Err(err) = ensure_windows_11() {
+        let detail =
+            format!("VRC Stream Recorder requires Windows 11 (build 22000 or later).\n\n{err}");
+        eprintln!("{detail}");
+        show_error_dialog("VRC Stream Recorder", &detail);
+        return ExitCode::from(3);
+    }
+
+    let _bundled_plugins = configure_bundled_plugins();
+    if let Err(err) = vrc_gstpipe::init() {
+        eprintln!("GStreamer initialization failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    let diagnostics = Arc::new(vrc_diagnostics::Diagnostics::new(2000));
+    if let Err(err) = vrc_diagnostics::init_logging(diagnostics.clone(), args.debug) {
+        eprintln!("failed to install the diagnostics logger: {err}");
+    }
+    log::info!(
+        "GStreamer {} initialized (build API 1.24)",
+        vrc_gstpipe::runtime_version()
+    );
+
+    let paths = WindowsPaths::from_env();
+    let first_run = !paths.config_file().exists();
+    let (mut config, config_error) = Config::load_or_default(&paths.config_file());
+    if let Some(err) = config_error {
+        log::warn!("failed to load config, using defaults: {err}");
+    }
+    if first_run && autostart(paths.clone()).is_enabled() {
+        config.system.autostart = true;
+    }
+
+    let endpoint = vrc_ipc::daemon_endpoint(&paths.runtime_dir());
+    let listener = match vrc_ipc::FrameListener::bind(&endpoint) {
+        Ok(listener) => Some(listener),
+        Err(vrc_ipc::IpcError::AlreadyRunning) => return ExitCode::SUCCESS,
+        Err(err) => {
+            log::warn!("daemon IPC listener unavailable: {err}");
+            None
+        }
+    };
+
+    let deps = match build_platform(paths.clone(), config.clone(), args.test_source) {
+        Ok(deps) => deps,
+        Err(err) => {
+            eprintln!("failed to initialize the recording platform: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let language = vrc_core::config::Language::resolve(
+        config.system.language,
+        sys_locale::get_locale().as_deref(),
+    );
+    let i18n = Arc::new(RwLock::new(vrc_core::i18n::I18n::new(language)));
+
+    let (osc_tx, osc_rx) = crossbeam_channel::unbounded();
+    let osc_state = vrc_osc::OscInitialState::current(
+        false,
+        config.audio.mic_enabled,
+        config.audio.vrchat_enabled,
+        config.audio.vrchat_system_audio,
+        config.system.immediate_mode,
+    );
+    let (osc_service, osc_startup_error) = if config.osc.enabled {
+        match vrc_osc::OscService::start_with_state(config.osc.clone(), osc_tx.clone(), osc_state) {
+            Ok(service) => (Some(service), None),
+            Err(err) => {
+                log::warn!("OSC is unavailable: {err}");
+                (None, Some(err))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
+    let initial_model = {
+        let snapshot = vrc_core::state::AppSnapshot::default();
+        let i18n = i18n.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::shell::tray_model(&snapshot, &i18n)
+    };
+    let (tray, balloons): (Option<Box<dyn vrc_platform::tray::TrayBackend>>, _) =
+        match WindowsTray::new(Arc::new(Mutex::new(initial_model)), tray_tx) {
+            Ok(tray) => {
+                let balloons = tray.balloon_sender();
+                (Some(Box::new(tray)), Some(balloons))
+            }
+            Err(err) => {
+                log::warn!("system tray unavailable: {err}");
+                (None, None)
+            }
+        };
+
+    let notifier: Arc<dyn Notifier> =
+        Arc::new(WindowsNotifier::new(i18n.clone(), balloons));
+    let autostart_manager = autostart(paths.clone());
+    let autostart_callback: crate::daemon::runtime::AutostartFn =
+        Box::new(move |enabled| autostart_manager.set(enabled).map_err(|err| err.to_string()));
+
+    let parts = crate::daemon::DaemonParts {
+        controller_deps: deps,
+        paths: Box::new(paths),
+        diagnostics,
+        i18n,
+        tray,
+        tray_rx,
+        notifier: Some(notifier),
+        autostart: Some(autostart_callback),
+        settings_launcher: crate::daemon::placeholder_settings_launcher(),
+        listener,
+        osc_service,
+        osc_tx,
+        osc_rx,
+        osc_startup_error,
+        install_signal_handlers: true,
+    };
+    crate::daemon::run(parts)
+}
+
+/// Forward Windows session-end/quit control events to the controller.
+pub fn spawn_daemon_signal_bridge(
+    commands: Sender<crate::commands::Command>,
+) -> Option<JoinHandle<()>> {
+    let events = match install_quit_handler() {
+        Ok(events) => events,
+        Err(err) => {
+            log::warn!("console shutdown handling is unavailable: {err}");
+            return None;
+        }
+    };
+    Some(std::thread::spawn(move || {
+        while events.recv().is_ok() {
+            log::info!("received a session-end/quit event; finalizing and quitting");
+            if commands.send(crate::commands::Command::Quit).is_err() {
+                break;
+            }
+        }
+    }))
 }
 
 /// Autostart manager for the current executable.
