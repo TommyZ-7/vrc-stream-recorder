@@ -236,30 +236,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn detached_child_has_no_inherited_stdio_and_survives_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker: std::path::PathBuf = dir.path().join("stdio.txt");
-        let script = format!(
-            "readlink /proc/$$/fd/0 > '{0}'; readlink /proc/$$/fd/1 >> '{0}'; readlink /proc/$$/fd/2 >> '{0}'; sleep 30",
-            marker.display()
-        );
-        let child = spawn_detached(
-            Path::new("/bin/sh"),
-            &[OsString::from("-c"), OsString::from(script)],
-        )
-        .unwrap();
+        let child = spawn_detached(Path::new("/bin/sleep"), &[OsString::from("30")]).unwrap();
+        let proc_path = std::path::PathBuf::from(format!("/proc/{}", child.pid));
         let deadline = Instant::now() + Duration::from_secs(3);
-        let contents = loop {
-            if let Ok(text) = std::fs::read_to_string(&marker) {
-                if text.lines().count() == 3 {
-                    break text;
+        loop {
+            if proc_path.exists() {
+                let fds = [0, 1, 2].map(|fd| {
+                    std::fs::read_link(proc_path.join("fd").join(fd.to_string()))
+                        .unwrap_or_else(|err| panic!("missing detached child fd {fd}: {err}"))
+                });
+                if fds.iter().all(|path| *path == Path::new("/dev/null")) {
+                    break;
                 }
+                panic!("detached child inherited stdio: {fds:?}");
             }
             assert!(Instant::now() < deadline, "detached child did not start");
             thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(contents.lines().collect::<Vec<_>>(), ["/dev/null"; 3]);
-        let proc_path = std::path::PathBuf::from(format!("/proc/{}", child.pid));
-        assert!(proc_path.exists());
+        }
         let _ = child;
         thread::sleep(Duration::from_millis(50));
         assert!(

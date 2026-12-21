@@ -460,7 +460,7 @@ impl FrameConnection {
                             return Err(IpcError::Timeout);
                         }
                         let wait_ms =
-                            u32::try_from(remaining.as_millis().min(250).max(1)).unwrap_or(250);
+                            u32::try_from(remaining.as_millis().clamp(1, 250)).unwrap_or(250);
                         // SAFETY: `wide` is a valid pipe name.
                         let ready = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), wait_ms) };
                         if !ready.as_bool() {
