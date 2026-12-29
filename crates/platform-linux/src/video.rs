@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gstreamer as gst;
+use gstreamer::ClockTime;
 use gstreamer_video as gst_video;
 use vrc_core::error::StartError;
 use vrc_platform::{CommandRunner, PlatformError, VideoInput, VideoInputInfo, VideoNode};
@@ -158,7 +159,11 @@ fn join_reader(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeFormat {
     format: String,
-    modifier: Option<u64>,
+    /// Advertised DRM modifiers, or `None` when the entry has no modifier
+    /// field (system-memory format).
+    modifiers: Option<Vec<u64>>,
+    /// Preferred concrete frame rate selected from the node's range.
+    framerate: Option<gst::Fraction>,
 }
 
 /// Discovered node plus the format metadata needed to negotiate with it.
@@ -442,12 +447,93 @@ fn parse_enum_formats(object: &serde_json::Value) -> Vec<NodeFormat> {
                         return None;
                     }
                     let format = entry.get("format")?.as_str()?.to_owned();
-                    let modifier = entry.get("modifier").and_then(serde_json::Value::as_u64);
-                    Some(NodeFormat { format, modifier })
+                    let modifiers = parse_modifiers(entry);
+                    let framerate = parse_source_framerate(entry);
+                    Some(NodeFormat {
+                        format,
+                        modifiers,
+                        framerate,
+                    })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Parse a `{ "num": N, "denom": D }` fraction from `pw-dump`.
+fn parse_fraction(value: &serde_json::Value) -> Option<gst::Fraction> {
+    let numerator = value.get("num")?.as_i64()?;
+    let denominator = value.get("denom")?.as_i64()?;
+    if numerator <= 0
+        || denominator <= 0
+        || numerator > i64::from(i32::MAX)
+        || denominator > i64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some(gst::Fraction::new(numerator as i32, denominator as i32))
+}
+
+/// Pick a concrete source frame rate from a node's `framerate` field.
+///
+/// `pw-dump` reports a range as `{ "min": {...}, "max": {...} }` (often with
+/// an invalid `0/1` default). Leaving the rate unconstrained makes
+/// `pipewiresrc` negotiate `0/1`, which makes `videorate` assume a one-second
+/// frame period and breaks latency configuration. Prefer standard 60 fps when
+/// the advertised range allows it, then other common rates, then the nearest
+/// advertised bound.
+fn parse_source_framerate(entry: &serde_json::Value) -> Option<gst::Fraction> {
+    let framerate = entry.get("framerate")?;
+    if let Some(fixed) = parse_fraction(framerate) {
+        return Some(fixed);
+    }
+
+    let min = framerate.get("min").and_then(parse_fraction);
+    let max = framerate.get("max").and_then(parse_fraction);
+    for fps in [60, 30, 25, 24] {
+        let candidate = gst::Fraction::new(fps, 1);
+        if min.is_none_or(|min| candidate >= min) && max.is_none_or(|max| candidate <= max) {
+            return Some(candidate);
+        }
+    }
+
+    match (min, max) {
+        (Some(min), Some(max)) if max > gst::Fraction::new(60, 1) => Some(min),
+        (Some(_), Some(max)) => Some(max),
+        (Some(min), None) => Some(min),
+        (None, Some(max)) => Some(max),
+        (None, None) => None,
+    }
+}
+
+/// Read raw-video modifiers from one `EnumFormat` entry.
+///
+/// Older dumps and hand-written fixtures encode `modifier` as a bare integer.
+/// Real `pw-dump` output represents the SPA choice as an object with
+/// `default` and `altN` keys. Keep every advertised value, de-duplicated, so
+/// the caps list can prefer a transportable modifier such as linear.
+fn parse_modifiers(entry: &serde_json::Value) -> Option<Vec<u64>> {
+    let modifier = entry.get("modifier")?;
+    match modifier {
+        serde_json::Value::Object(choice) => {
+            let mut modifiers = Vec::new();
+            if let Some(default) = choice.get("default").and_then(serde_json::Value::as_u64) {
+                modifiers.push(default);
+            }
+            for (key, value) in choice {
+                if key == "default" {
+                    continue;
+                }
+                if let Some(value) = value.as_u64()
+                    && !modifiers.contains(&value)
+                {
+                    modifiers.push(value);
+                }
+            }
+            (!modifiers.is_empty()).then_some(modifiers)
+        }
+        other => other.as_u64().map(|modifier| vec![modifier]),
+    }
 }
 
 /// Build caps that match the raw formats advertised by a PipeWire node.
@@ -465,34 +551,56 @@ fn probe_filter_caps(formats: &[NodeFormat]) -> Option<gst::Caps> {
             continue;
         }
 
-        let single = match format.modifier {
-            None => gst::Caps::builder("video/x-raw")
-                .field("format", format.format.as_str())
-                .build(),
-            Some(DRM_FORMAT_MOD_INVALID) => {
-                gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:DMABuf"]))
-                    .structure(
-                        gst::Structure::builder("video/x-raw")
-                            .field("format", format.format.as_str())
-                            .build(),
-                    )
-                    .build()
+        let Some(modifiers) = format.modifiers.as_deref() else {
+            let mut builder =
+                gst::Structure::builder("video/x-raw").field("format", format.format.as_str());
+            if let Some(framerate) = format.framerate {
+                builder = builder.field("framerate", framerate);
             }
-            Some(modifier) => {
+            caps.merge(gst::Caps::from(builder.build()));
+            continue;
+        };
+
+        // Prefer linear first when advertised. Some producers advertise a
+        // non-linear modifier by default whose buffers cannot be imported by
+        // EGL/VA-API, while their linear buffers import reliably.
+        let mut ordered = Vec::with_capacity(modifiers.len());
+        if modifiers.contains(&0) {
+            ordered.push(0);
+        }
+        for &modifier in modifiers {
+            if modifier != 0 && !ordered.contains(&modifier) {
+                ordered.push(modifier);
+            }
+        }
+
+        for modifier in ordered {
+            let structure = if modifier == DRM_FORMAT_MOD_INVALID {
+                let mut builder =
+                    gst::Structure::builder("video/x-raw").field("format", format.format.as_str());
+                if let Some(framerate) = format.framerate {
+                    builder = builder.field("framerate", framerate);
+                }
+                builder.build()
+            } else {
                 let Ok(fourcc) = gst_video::dma_drm_fourcc_from_format(video_format) else {
                     continue;
                 };
                 let drm_format = gst_video::dma_drm_fourcc_to_string(fourcc, modifier);
-                let structure = gst::Structure::builder("video/x-raw")
+                let mut builder = gst::Structure::builder("video/x-raw")
                     .field("format", "DMA_DRM")
-                    .field("drm-format", drm_format.as_str())
-                    .build();
+                    .field("drm-format", drm_format.as_str());
+                if let Some(framerate) = format.framerate {
+                    builder = builder.field("framerate", framerate);
+                }
+                builder.build()
+            };
+            let single =
                 gst::Caps::builder_full_with_features(gst::CapsFeatures::new(["memory:DMABuf"]))
                     .structure(structure)
-                    .build()
-            }
-        };
-        caps.merge(single);
+                    .build();
+            caps.merge(single);
+        }
     }
 
     (caps.size() > 0).then_some(caps)
@@ -538,7 +646,8 @@ fn node_contains(node: &VideoNode, needle: &str) -> bool {
     node.name.to_lowercase().contains(needle) || node.description.to_lowercase().contains(needle)
 }
 
-/// Attach a non-blocking probe that records when a buffer arrives.
+/// Attach a non-blocking probe that records when a buffer arrives and repairs
+/// stale timestamps emitted by PipeWire producers such as Spout2PW.
 fn attach_frame_probe(
     src: &gst::Element,
     label: &str,
@@ -549,13 +658,53 @@ fn attach_frame_probe(
         .ok_or_else(|| pipeline_error(format!("{label} has no src pad")))?;
 
     let last_frame = Arc::clone(last_frame);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, _info| {
+    let last_pts = Mutex::new(None);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+        if let Some(buffer) = info.buffer_mut() {
+            repair_buffer_timestamps(buffer.make_mut(), &last_pts);
+        }
         store_frame_time(&last_frame);
         gst::PadProbeReturn::Ok
     })
     .ok_or_else(|| pipeline_error(format!("failed to attach a frame probe to {label}")))?;
 
     Ok(())
+}
+
+/// Ensure a live video buffer has a strictly increasing PTS.
+///
+/// Spout2PW publishes `SPA_META_Header.pts = 0`, which `pipewiresrc` copies
+/// into every buffer. With `do-timestamp=true`, GStreamer still fills a
+/// monotonic DTS and the right buffer duration. Reusing that DTS (or advancing
+/// by the buffer duration) keeps the downstream muxer on a real timeline.
+fn repair_buffer_timestamps(buffer: &mut gst::BufferRef, last_pts: &Mutex<Option<ClockTime>>) {
+    let mut state = last_pts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = *state;
+    let stale = match buffer.pts() {
+        None => true,
+        Some(pts) => previous.is_some_and(|previous| pts <= previous),
+    };
+
+    if stale {
+        let replacement = buffer
+            .dts()
+            .filter(|dts| previous.is_none_or(|previous| *dts > previous))
+            .or_else(|| {
+                let step = buffer
+                    .duration()
+                    .filter(|duration| *duration > ClockTime::ZERO)?;
+                previous.map(|previous| previous + step)
+            });
+        if let Some(replacement) = replacement {
+            buffer.set_pts(replacement);
+        }
+    }
+
+    if let Some(pts) = buffer.pts() {
+        *state = Some(pts);
+    }
 }
 
 fn store_frame_time(last_frame: &Mutex<Option<Instant>>) {
@@ -1033,6 +1182,114 @@ mod tests {
             structure.get::<&str>("drm-format").unwrap(),
             expected.as_str()
         );
+    }
+
+    #[test]
+    fn probe_filter_caps_prefer_linear_spout2pw_choice_modifier() {
+        gst::init().unwrap();
+        let json = r#"[
+            {
+                "id": 243,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "spout2pw.VRChat.VRCSender1",
+                        "node.description": "Spout2PW (VRChat): VRCSender1",
+                        "object.serial": 184728
+                    },
+                    "params": {
+                        "EnumFormat": [
+                            {
+                                "mediaType": "video",
+                                "mediaSubtype": "raw",
+                                "format": "BGRA",
+                                "modifier": {
+                                    "default": 144115188757872388,
+                                    "alt1": 144115188757872388,
+                                    "alt2": 144115188757856004,
+                                    "alt11": 0
+                                },
+                                "size": { "width": 1920, "height": 1080 },
+                                "framerate": { "default": { "num": 0, "denom": 1 }, "min": { "num": 1, "denom": 1 }, "max": { "num": 1000, "denom": 1 } }
+                            }
+                        ]
+                    }
+                }
+            }
+        ]"#;
+        let discovered = parse_discovered_video_nodes(json).unwrap();
+        let caps = probe_filter_caps(&discovered[0].formats).unwrap();
+
+        assert!(caps_have_dmabuf(&caps));
+        assert!(caps.size() >= 2);
+        let structure = caps.structure(0).unwrap();
+        assert_eq!(structure.get::<&str>("format").unwrap(), "DMA_DRM");
+        let fourcc = gst_video::dma_drm_fourcc_from_format(gst_video::VideoFormat::Bgra).unwrap();
+        let expected = gst_video::dma_drm_fourcc_to_string(fourcc, 0);
+        assert_eq!(
+            structure.get::<&str>("drm-format").unwrap(),
+            expected.as_str()
+        );
+        assert_eq!(
+            structure.get::<gst::Fraction>("framerate").unwrap(),
+            gst::Fraction::new(60, 1)
+        );
+    }
+
+    #[test]
+    fn buffer_timestamp_repair_replaces_stale_pts_with_monotonic_dts() {
+        gst::init().unwrap();
+        let last_pts = Mutex::new(None);
+        let duration = ClockTime::from_nseconds(16_666_666);
+        let make = |pts: u64, dts: u64| {
+            let mut buffer = gst::Buffer::new();
+            {
+                let buffer = buffer.make_mut();
+                buffer.set_pts(Some(ClockTime::from_nseconds(pts)));
+                buffer.set_dts(Some(ClockTime::from_nseconds(dts)));
+                buffer.set_duration(Some(duration));
+            }
+            buffer
+        };
+
+        let mut first = make(283_493, 566_986);
+        repair_buffer_timestamps(first.make_mut(), &last_pts);
+        assert_eq!(first.pts(), Some(ClockTime::from_nseconds(283_493)));
+
+        let mut second = make(283_493, 17_210_227);
+        repair_buffer_timestamps(second.make_mut(), &last_pts);
+        assert_eq!(second.pts(), Some(ClockTime::from_nseconds(17_210_227)));
+
+        let mut third = make(283_493, 33_895_587);
+        repair_buffer_timestamps(third.make_mut(), &last_pts);
+        assert_eq!(third.pts(), Some(ClockTime::from_nseconds(33_895_587)));
+    }
+
+    #[test]
+    fn buffer_timestamp_repair_preserves_monotonic_pts_and_uses_duration_fallback() {
+        gst::init().unwrap();
+        let last_pts = Mutex::new(None);
+        let duration = ClockTime::from_nseconds(16_666_666);
+
+        let mut valid = gst::Buffer::new();
+        {
+            let buffer = valid.make_mut();
+            buffer.set_pts(Some(ClockTime::from_nseconds(100)));
+            buffer.set_dts(Some(ClockTime::from_nseconds(200)));
+        }
+        repair_buffer_timestamps(valid.make_mut(), &last_pts);
+        assert_eq!(valid.pts(), Some(ClockTime::from_nseconds(100)));
+
+        let mut stale = gst::Buffer::new();
+        {
+            let buffer = stale.make_mut();
+            buffer.set_pts(Some(ClockTime::from_nseconds(100)));
+            buffer.set_dts(Some(ClockTime::from_nseconds(100)));
+            buffer.set_duration(Some(duration));
+        }
+        repair_buffer_timestamps(stale.make_mut(), &last_pts);
+        assert_eq!(stale.pts(), Some(ClockTime::from_nseconds(100) + duration));
     }
 
     #[test]
