@@ -68,6 +68,13 @@ const BYTES_PER_SAMPLE: usize = std::mem::size_of::<f32>();
 /// Node name of the private sink; also used in diagnostics.
 const SINK_NODE_NAME: &str = "vrc-stream-recorder-capture";
 
+/// Maximum latency advertised by the live VRChat `appsrc` (one second).
+///
+/// `GstAppSrc` otherwise reports its startup latency as both min and max,
+/// which is zero here. Mixing that with PulseAudio's 10–200 ms source makes
+/// `audiomixer` reject the latency intersection and stall the recording.
+const APPSRC_MAX_LATENCY_NS: i64 = 1_000_000_000;
+
 /// Upper bound for creating and connecting the capture session.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -406,6 +413,8 @@ fn build_appsrc() -> Result<gst_app::AppSrc, StartError> {
     appsrc.set_is_live(true);
     appsrc.set_format(gst::Format::Time);
     appsrc.set_block(true);
+    appsrc.set_min_latency(0);
+    appsrc.set_max_latency(APPSRC_MAX_LATENCY_NS);
     appsrc.set_caps(Some(
         &gst::Caps::builder("audio/x-raw")
             .field("format", "F32LE")
@@ -1860,6 +1869,8 @@ mod tests {
         assert!(appsrc.is_live());
         assert!(appsrc.is_block());
         assert_eq!(appsrc.format(), gst::Format::Time);
+        assert_eq!(appsrc.min_latency(), 0);
+        assert_eq!(appsrc.max_latency(), APPSRC_MAX_LATENCY_NS);
         let caps = appsrc.caps().unwrap();
         let structure = caps.structure(0).unwrap();
         assert_eq!(structure.get::<&str>("format").unwrap(), "F32LE");
