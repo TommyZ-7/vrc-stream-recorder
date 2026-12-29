@@ -29,6 +29,7 @@ libfftw3f.so.3                        fftw                         fftw3        
 libfreeaptx.so.0                      libfreeaptx                  libfreeaptx             LGPL-2.1-or-later                  https://github.com/regularhunter/libfreeaptx
 libgio-2.0.so.0, libglib-2.0.so.0     glib2                        glib2.0                  LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/glib
 libgmodule-2.0.so.0, libgobject-2.0.so.0 glib2                      glib2.0                  LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/glib
+libgraphene-1.0.so.0                  graphene                     graphene                 MIT                                https://gitlab.gnome.org/GNOME/graphene
 libgudev-1.0.so.0                     libgudev                     libgudev                 LGPL-2.1-or-later                  https://gitlab.gnome.org/GNOME/libgudev
 libjbig.so.2.2                        jbigkit                      jbigkit                  GPL-2.0-or-later                   https://www.cl.cam.ac.uk/~mgk25/jbigkit/
 libjpeg.so.8                          libjpeg-turbo                libjpeg-turbo            BSD-3-Clause/IJG                   https://libjpeg-turbo.org/
@@ -43,8 +44,10 @@ libogg.so.0                           libogg                       libogg       
 libopus.so.0                          opus                         opus                     BSD-3-Clause                       https://www.opus-codec.org/
 liborc-0.4.so.0                       orc                          orc                      BSD-3-Clause                       https://gstreamer.freedesktop.org/modules/orc.html
 libpcre2-8.so.0                       pcre2                        pcre2                    BSD-2/3-Clause                     https://github.com/PCRE2Project/pcre2
+libpng16.so.16                        libpng                       libpng1.6                libpng                             https://libpng.sourceforge.io/
 libpipewire-0.3.so.0                  libpipewire                  pipewire                 MIT                                https://pipewire.org
 libgstpipewire.so (plugin)            gst-plugin-pipewire          pipewire                 MIT                                https://pipewire.org
+libgstopengl.so (plugin)              gst-plugins-base-libs        gst-plugins-base         LGPL-2.1-or-later                  https://gstreamer.freedesktop.org/modules/gst-plugins-base.html
 spa-0.2/**/*.so (SPA modules)         libpipewire/pipewire         pipewire                 MIT                                https://pipewire.org
 libpulse.so.0, libpulsecommon        libpulse                     pulseaudio               LGPL-2.1-or-later                  https://www.freedesktop.org/wiki/Software/PulseAudio/
 libsbc.so.1                           sbc                          sbc                      GPL-2.0-or-later OR LGPL-2.1       https://git.kernel.org/pub/scm/bluetooth/sbc.git
@@ -75,7 +78,8 @@ libgstreamer-1.0, libgstbase-1.0, libgstapp-1.0, libgstaudio-1.0,
 libgstvideo-1.0, libgstpbutils-1.0, libgstallocators-1.0, libgstfft-1.0,
 libgstriff-1.0, libgstrtp-1.0, libgsttag-1.0, libgstcodecparsers-1.0,
 libgstcodecs-1.0, libgstgl-1.0, libgstcuda-1.0, libgstva-1.0,
-libgstvulkan-1.0.
+libgstvulkan-1.0. libgstopengl.so provides glupload/gldownload for Spout2PW
+DMA-BUF import/download.
 
 Host-provided, not bundled in the private runtime:
 - glibc (libc, libm, libmvec, libpthread, libdl, librt, ld-linux, libgcc_s,

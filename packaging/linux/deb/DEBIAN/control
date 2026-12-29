@@ -5,7 +5,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: TommyZ-7 <tommyz7@users.noreply.github.com>
 Installed-Size: __INSTALLED_SIZE__
-Depends: libva2, libdrm2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcursor1, libxrandr2, libxi6, libgl1, libegl1, libnotify4
+Depends: libva2, libdrm2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcursor1, libxrandr2, libxi6, libgl1, libegl1, libgbm1, libnotify4
 Recommends: pipewire, wireplumber
 Suggests: ffmpeg
 Homepage: https://github.com/TommyZ-7/vrc-stream-recorder

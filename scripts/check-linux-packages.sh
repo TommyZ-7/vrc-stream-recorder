@@ -148,14 +148,14 @@ check_required_plugins() {
     local label=$1
     local plugindir=$2
     local name
-    for name in libgstx264.so libgstva.so libgstfdkaac.so libgstpipewire.so libgstpulseaudio.so; do
+    for name in libgstx264.so libgstva.so libgstfdkaac.so libgstpipewire.so libgstpulseaudio.so libgstopengl.so; do
         if [[ -f "$plugindir/$name" ]]; then
             continue
         fi
         fail "$label: required bundled plugin missing: $name"
         return 1
     done
-    pass "$label: required x264/VA/FDK AAC/PipeWire/PulseAudio plugins present"
+    pass "$label: required x264/VA/FDK AAC/PipeWire/PulseAudio/OpenGL plugins present"
 }
 
 check_plugin_ldd() {

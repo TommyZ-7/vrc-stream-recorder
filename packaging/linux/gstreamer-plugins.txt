@@ -5,9 +5,11 @@
 # One .so file name per line. Files are copied from the supplied
 # GSTREAMER_PREFIX's gstreamer-1.0 plugin directory. The list covers every
 # element required by vrc_gstpipe::check(Platform::Linux):
-#   pipewiresrc, videoconvert, videoscale, videorate, x264enc, audioconvert,
-#   audioresample, audiomixer, volume, audiodynamic, audiotestsrc, pulsesrc,
-#   h264parse, aacparse, mp4mux, filesink, appsrc, appsink
+#   pipewiresrc, glupload, gldownload, videoconvert, videoscale, videorate,
+#   x264enc, audioconvert, audioresample, audiomixer, volume, audiodynamic,
+#   audiotestsrc, pulsesrc, h264parse, aacparse, mp4mux, filesink, appsrc,
+#   appsink
+# libgstopengl.so provides glupload/gldownload for Spout2PW DMA-BUF frames.
 # videotestsrc is included for test-source builds.
 # Upstream GStreamer 1.28 no longer ships libgstpipewire.so; the portable
 # prefix build installs the PipeWire project's plugin into the same prefix.
@@ -21,6 +23,7 @@ libgstvideotestsrc.so
 libgstvolume.so
 libgstaudiofx.so
 libgstvideoconvertscale.so
+libgstopengl.so
 libgstvideorate.so
 libgstisomp4.so
 libgstx264.so

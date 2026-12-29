@@ -96,7 +96,8 @@ sudo apt install -y \
   gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
   libpipewire-0.3-dev libdbus-1-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxkbcommon-x11-dev \
-  libgl1-mesa-dev libegl1-mesa-dev libxcursor-dev libxrandr-dev \
+  libgl1-mesa-dev libopengl-dev libegl1-mesa-dev libgraphene-1.0-dev \
+  libx11-xcb-dev libxcursor-dev libxrandr-dev \
   libxi-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   ffmpeg
 ```
