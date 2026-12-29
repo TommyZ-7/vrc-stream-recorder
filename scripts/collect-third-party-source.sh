@@ -17,8 +17,8 @@
 # patches) so the offer matches that package instead of advertising 1.28.8.
 #
 # Usage:
-#   scripts/collect-third-party-source.sh --output dist --app-version 0.2.6
-#   scripts/collect-third-party-source.sh --output dist --app-version 0.2.6 \
+#   scripts/collect-third-party-source.sh --output dist --app-version 0.2.7
+#   scripts/collect-third-party-source.sh --output dist --app-version 0.2.7 \
 #     --arch-gstreamer 1.28.9 --arch-gstreamer-package-version 1.28.9-3
 #   scripts/collect-third-party-source.sh --list
 #
