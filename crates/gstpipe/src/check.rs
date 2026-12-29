@@ -6,9 +6,9 @@
 //! Missing elements are not an initialization error; [`check`] reports them so
 //! the UI can explain what is unavailable on the current machine.
 //!
-//! [`required_elements`] always describes core software elements. Hardware
-//! encoders and GPU converters live in [`optional_elements`] and are never
-//! required to start a recording.
+//! [`required_elements`] describes core elements, including the Linux OpenGL
+//! upload/download path needed for DMA-BUF capture. Hardware encoders and
+//! optional GPU converters live in [`optional_elements`].
 
 use gstreamer as gst;
 use vrc_core::encoder::{ENCODERS, Platform};
@@ -17,6 +17,8 @@ use vrc_core::error::StartError;
 /// Core elements every recording pipeline needs on Linux.
 const LINUX_REQUIRED: &[&str] = &[
     "pipewiresrc",
+    "glupload",
+    "gldownload",
     "videoconvert",
     "videoscale",
     "videorate",
@@ -62,14 +64,7 @@ const WINDOWS_REQUIRED: &[&str] = &[
 ];
 
 /// Hardware encoders and GPU converters that improve Linux performance.
-const LINUX_OPTIONAL: &[&str] = &[
-    "vapostproc",
-    "vah264enc",
-    "nvh264enc",
-    "vulkanh264enc",
-    "glupload",
-    "gldownload",
-];
+const LINUX_OPTIONAL: &[&str] = &["vapostproc", "vah264enc", "nvh264enc", "vulkanh264enc"];
 
 /// Hardware encoders and GPU upload used by improved Windows paths.
 const WINDOWS_OPTIONAL: &[&str] = &["nvd3d11h264enc", "amfh264enc", "qsvh264enc", "d3d11upload"];
@@ -207,6 +202,8 @@ mod tests {
         assert!(required_elements(Platform::Linux).contains(&"mp4mux"));
         assert!(required_elements(Platform::Linux).contains(&"pipewiresrc"));
         assert!(required_elements(Platform::Linux).contains(&"pulsesrc"));
+        assert!(required_elements(Platform::Linux).contains(&"glupload"));
+        assert!(required_elements(Platform::Linux).contains(&"gldownload"));
         assert!(required_elements(Platform::Windows).contains(&"wasapi2src"));
         assert!(required_elements(Platform::Windows).contains(&"d3d11convert"));
         assert!(required_elements(Platform::Windows).contains(&"d3d11download"));
@@ -265,15 +262,7 @@ mod tests {
     fn optional_elements_are_listed_per_platform() {
         assert_eq!(
             optional_elements(Platform::Linux),
-            [
-                "vapostproc",
-                "vah264enc",
-                "nvh264enc",
-                "vulkanh264enc",
-                "glupload",
-                "gldownload",
-            ]
-            .as_slice()
+            ["vapostproc", "vah264enc", "nvh264enc", "vulkanh264enc"].as_slice()
         );
         assert_eq!(
             optional_elements(Platform::Windows),

@@ -12,9 +12,11 @@
 # client plugins into the prefix and verifies pipewiresrc there.
 #
 # The prefix is made self-contained by copying the non-excluded ELF
-# dependencies of its libraries, plugins, scanner, and SPA plugins. Vulkan
-# Video is disabled: Ubuntu 24.04's Vulkan-Headers cannot build the GStreamer
-# 1.28.8 Vulkan Video plugin, so the portable prefix does not claim it.
+# dependencies of its libraries, plugins, scanner, and SPA plugins. The
+# gst-plugins-base OpenGL plugin is required: Spout2PW DMA-BUF frames are
+# imported with glupload and downloaded with gldownload before conversion.
+# Vulkan Video is disabled: Ubuntu 24.04's Vulkan-Headers cannot build the
+# GStreamer 1.28.8 Vulkan Video plugin, so the portable prefix does not claim it.
 #
 # Usage:
 #   sudo apt-get install ...   # see the CI job / --check-deps output
@@ -168,7 +170,8 @@ check_deps() {
         glib-2.0 gobject-2.0 gmodule-2.0 gio-2.0 gio-unix-2.0 \
         libva x264 fdk-aac libpulse libpipewire-0.3 \
         libavcodec libavformat libavutil libavfilter libswscale libswresample \
-        libdrm x11 xext xfixes xi xrandr wayland-client gudev-1.0; do
+        libdrm x11 x11-xcb xext xfixes xi xrandr wayland-client gudev-1.0 \
+        egl glesv2 opengl gbm graphene-gobject-1.0; do
         require_pkg "$module"
     done
 
@@ -300,7 +303,7 @@ build_module gstreamer \
     -Dintrospection=disabled -Dtools=enabled
 build_module gst-plugins-base \
     -Ddoc=disabled -Dtests=disabled -Dexamples=disabled -Dintrospection=disabled \
-    -Dtools=disabled -Dx11=disabled -Dgl=disabled
+    -Dtools=disabled -Dx11=enabled -Dgl=enabled
 build_module gst-plugins-good \
     -Ddoc=disabled -Dtests=disabled -Dexamples=disabled \
     -Dpulse=enabled -Djack=disabled -Doss=disabled -Doss4=disabled \
@@ -436,7 +439,7 @@ verify_prefix() {
 
     local element missing=()
     for element in \
-        x264enc pipewiresrc pulsesrc mp4mux \
+        x264enc pipewiresrc glupload gldownload pulsesrc mp4mux \
         appsrc appsink videotestsrc audiotestsrc videoconvertscale \
         videorate audioresample audioconvert volume audiodynamic; do
         if ! "$inspect" --exists "$element" >/dev/null 2>&1; then
@@ -453,9 +456,9 @@ verify_prefix() {
     if ((${#missing[@]} > 0)); then
         die "required GStreamer elements missing from $plugin_dir: ${missing[*]} (check the matching build deps and plugin lists)"
     fi
-    echo "==> verified required elements: x264enc pipewiresrc pulsesrc mp4mux fdkaacenc appsrc appsink (vah264enc runtime-dependent)"
+    echo "==> verified required elements: x264enc pipewiresrc glupload gldownload pulsesrc mp4mux fdkaacenc appsrc appsink (vah264enc runtime-dependent)"
 
-    for dep in libgstreamer-1.0.so.0 libx264.so libfdk-aac.so libpipewire-0.3.so libpulse.so libglib-2.0.so.0; do
+    for dep in libgstreamer-1.0.so.0 libgstgl-1.0.so.0 libx264.so libfdk-aac.so libpipewire-0.3.so libpulse.so libglib-2.0.so.0; do
         if ! compgen -G "$prefix/lib/$dep*" >/dev/null; then
             die "bundled dependency missing from prefix: $dep"
         fi

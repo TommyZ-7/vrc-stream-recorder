@@ -24,6 +24,9 @@ is built natively against the Arch Linux GStreamer 1.28.x package (for example
    Project: https://gstreamer.freedesktop.org/
    Source:  https://gstreamer.freedesktop.org/src/
             https://gitlab.freedesktop.org/gstreamer/gstreamer
+   The bundled OpenGL plugin (libgstopengl.so) provides glupload/gldownload
+   for DMA-BUF frames. EGL/OpenGL, Wayland, X11, GBM, and the GPU driver are
+   provided by the host; graphene and libpng are bundled when linked.
 
 2. libx264 / x264 (libx264.so, libgstx264.so / x264enc)
    Copyright (C) 2003-2026 x264 project authors.
